@@ -5,7 +5,7 @@ edition = "2021"
 description = "cua - Windows computer-use CLI"
 
 [workspace]
-members = ["crates/browser-bridge"]
+members = ["crates/browser-bridge", "crates/rdp-viewer"]
 
 [features]
 default = ["candle"]
@@ -120,3 +120,5 @@ lto = false
 # narrows that dependency range (no code changes).
 [patch.crates-io]
 gpu-allocator = { path = "vendor-gpu-allocator" }
+ironrdp-connector = { path = "vendor/ironrdp-connector" }
+ironrdp-blocking = { path = "vendor/ironrdp-blocking" }

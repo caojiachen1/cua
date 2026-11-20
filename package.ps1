@@ -37,6 +37,8 @@ if (-not $SkipBuild) {
         cargo build --release --bin cua --bin cua-settings --bin testpad
     }
     if ($LASTEXITCODE -ne 0) { Pop-Location; throw "cargo build failed" }
+    cargo build --release -p cua-rdp-viewer
+    if ($LASTEXITCODE -ne 0) { Pop-Location; throw "cargo build failed (cua-rdp-viewer)" }
     Pop-Location
 
     Write-Host "== [2/4] build child-session host" -ForegroundColor Cyan
@@ -77,6 +79,8 @@ $hostExe = Join-Path $root "target\session-host\cua-session-host.exe"
 if (Test-Path $hostExe) { Copy-Item $hostExe (Join-Path $stage "cua-session-host.exe") -Force }
 $hostCfg = Join-Path $root "target\session-host\cua-session-host.exe.config"
 if (Test-Path $hostCfg) { Copy-Item $hostCfg (Join-Path $stage "cua-session-host.exe.config") -Force }
+$viewerExe = Join-Path $root "target\release\cua-rdp-viewer.exe"
+if (Test-Path $viewerExe) { Copy-Item $viewerExe (Join-Path $stage "cua-rdp-viewer.exe") -Force }
 foreach ($dll in @("DirectML.dll", "onnxruntime.dll")) {
     $src = Join-Path "$root\target\release" $dll
     if (Test-Path $src) { Copy-Item $src (Join-Path $stage $dll) -Force }

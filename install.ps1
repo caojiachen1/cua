@@ -73,6 +73,8 @@ if (-not $usePrebuilt) {
         cargo build --release --bin cua --bin cua-settings --bin testpad
     }
     if ($LASTEXITCODE -ne 0) { Pop-Location; throw "cargo build failed" }
+    cargo build --release -p cua-rdp-viewer
+    if ($LASTEXITCODE -ne 0) { Pop-Location; throw "cargo build failed (cua-rdp-viewer)" }
     Pop-Location
 
     Write-Host "== [2/6] build child-session host" -ForegroundColor Cyan
@@ -95,6 +97,7 @@ if (-not $usePrebuilt) {
     Copy-Item "$root\target\release\cua.exe" "$root\bin\cua.exe" -Force
     Copy-Item "$root\target\release\cua-settings.exe" "$root\bin\cua-settings.exe" -Force
     Copy-Item "$root\target\release\testpad.exe" "$root\bin\testpad.exe" -Force
+    Copy-Item "$root\target\release\cua-rdp-viewer.exe" "$root\bin\cua-rdp-viewer.exe" -Force
     $sessionHost = Join-Path $root "target\session-host\cua-session-host.exe"
     if (Test-Path $sessionHost) {
         Copy-Item $sessionHost "$root\bin\cua-session-host.exe" -Force
@@ -153,6 +156,7 @@ Write-Host "Installed:" -ForegroundColor Green
 Write-Host "  CLI      : $root\bin\cua.exe"
 Write-Host "  Skill    : $skillDir\SKILL.md"
 Write-Host "  Session  : $root\bin\cua-session-host.exe"
+Write-Host "  Viewer   : $root\bin\cua-rdp-viewer.exe"
 Write-Host "  Browser  : cua browser install -> load the extension once, then 'cua browser status'"
 Write-Host "  Try      : cua apps | cua state --window Notepad | cua sandbox start --exe notepad"
 Write-Host "  Child    : cua session setup (admin once) -> sign out/in -> cua session start"
