@@ -1,20 +1,24 @@
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use ironrdp_connector::sspi::{NetworkRequest, Result as SspiResult};
 use ironrdp_connector::{
-    ClientConnector, ClientConnectorState, Config, ConnectionResult, Credentials, DesktopSize, ServerName,
+    BitmapConfig, ClientConnector, ClientConnectorState, Config, ConnectionResult, Credentials, DesktopSize,
+    ServerName,
 };
+use ironrdp_pdu::geometry::InclusiveRectangle;
 use ironrdp_pdu::nego::SecurityProtocol;
 use ironrdp_graphics::image_processing::PixelFormat;
 use ironrdp_pdu::gcc::{ConnectionType, KeyboardType};
 use ironrdp_pdu::input::fast_path::{FastPathInput, FastPathInputEvent};
-use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
+use ironrdp_pdu::rdp::capability_sets::{
+    MajorPlatformType, RailSupportLevel, client_codecs_capabilities,
+};
 use ironrdp_pdu::rdp::client_info::PerformanceFlags;
 use ironrdp_session::image::DecodedImage;
 use ironrdp_session::{ActiveStageBuilder, ActiveStageOutput};
@@ -23,12 +27,107 @@ use tracing::{debug, error, info, warn};
 
 use crate::childsession::{ChildCredential, PipeCloser, PipeStream};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DirtyRect {
+    pub left: u16,
+    pub top: u16,
+    pub right: u16,
+    pub bottom: u16,
+}
+
+impl DirtyRect {
+    pub fn width(self) -> u16 {
+        self.right.saturating_sub(self.left)
+    }
+
+    pub fn height(self) -> u16 {
+        self.bottom.saturating_sub(self.top)
+    }
+
+    pub fn union(self, other: DirtyRect) -> DirtyRect {
+        if self.width() == 0 || self.height() == 0 {
+            return other;
+        }
+        if other.width() == 0 || other.height() == 0 {
+            return self;
+        }
+        DirtyRect {
+            left: self.left.min(other.left),
+            top: self.top.min(other.top),
+            right: self.right.max(other.right),
+            bottom: self.bottom.max(other.bottom),
+        }
+    }
+}
+
+/// The single surface shared by the RDP thread and the window. The protocol
+/// thread copies only damaged rectangles into it; the UI paints directly from
+/// it without cloning the whole framebuffer every frame.
 #[derive(Debug)]
-pub struct Frame {
+pub struct FrameSurface {
     pub width: u16,
     pub height: u16,
-    pub data: Arc<Vec<u8>>,
+    pixels: Mutex<Vec<u8>>,
+}
+
+impl FrameSurface {
+    pub fn new(width: u16, height: u16) -> Self {
+        Self {
+            width,
+            height,
+            pixels: Mutex::new(vec![0; width as usize * height as usize * 4]),
+        }
+    }
+
+    pub fn pixels(&self) -> std::sync::MutexGuard<'_, Vec<u8>> {
+        self.pixels.lock().unwrap()
+    }
+
+    fn apply(&self, source: &[u8], rect: DirtyRect) {
+        let width = self.width as usize;
+        let left = rect.left as usize;
+        let right = rect.right as usize;
+        let top = rect.top as usize;
+        let bottom = rect.bottom as usize;
+        if right <= left || bottom <= top || right > width {
+            return;
+        }
+        let mut pixels = self.pixels.lock().unwrap();
+        let row_bytes = (right - left) * 4;
+        for row in top..bottom {
+            let src_offset = (row * width + left) * 4;
+            let dst_offset = src_offset;
+            pixels[dst_offset..dst_offset + row_bytes]
+                .copy_from_slice(&source[src_offset..src_offset + row_bytes]);
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Frame {
+    pub surface: Arc<FrameSurface>,
+    pub dirty: Option<DirtyRect>,
     pub seq: u64,
+}
+
+impl Frame {
+    pub fn width(&self) -> u16 {
+        self.surface.width
+    }
+
+    pub fn height(&self) -> u16 {
+        self.surface.height
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct FocusRect {
+    pub left: u16,
+    pub top: u16,
+    pub width: u16,
+    pub height: u16,
+    pub title: String,
+    pub process: String,
 }
 
 #[derive(Debug)]
@@ -40,6 +139,8 @@ pub enum RdpEvent {
     PointerHidden,
     PointerPosition { x: u16, y: u16 },
     PointerBitmap(Arc<ironrdp_graphics::pointer::DecodedPointer>),
+    AppFocus(Option<FocusRect>),
+    AppFocusError(String),
     Error(String),
     Disconnected,
 }
@@ -205,6 +306,20 @@ fn run_session(
 
     let mut seq = 0u64;
     let mut last_frame = Instant::now() - Duration::from_secs(1);
+    let surface = Arc::new(FrameSurface::new(desktop_size.width, desktop_size.height));
+    let mut first_paint: Option<Instant> = None;
+    let mut display_ready = false;
+    let mut pending: Option<DirtyRect> = None;
+
+    // While the server is sending the initial desktop as a series of bitmap
+    // tiles, don't show a half-painted screen. Track 64x64 coverage and reveal
+    // the first frame only once the surface is complete (or the grace period
+    // expires, in case the server never touches an empty area).
+    let tile_cols = desktop_size.width.div_ceil(64);
+    let tile_rows = desktop_size.height.div_ceil(64);
+    let mut covered = vec![false; tile_cols as usize * tile_rows as usize];
+    let mut covered_count = 0usize;
+    let tile_total = covered.len();
 
     loop {
         if stop.load(Ordering::SeqCst) {
@@ -213,6 +328,34 @@ fn run_session(
 
         if drain_input(&mut framed, &input_rx)? {
             break;
+        }
+
+        {
+            let first_elapsed = first_paint.map_or(Duration::ZERO, |start| start.elapsed());
+            let ready = first_paint.is_some()
+                && ((covered_count == tile_total && first_elapsed >= Duration::from_millis(180))
+                    || first_elapsed >= Duration::from_millis(800));
+            if !display_ready && ready {
+                display_ready = true;
+                last_frame = Instant::now();
+                seq = seq.wrapping_add(1);
+                let _ = events.send(RdpEvent::Frame(Frame {
+                    surface: Arc::clone(&surface),
+                    dirty: pending.take(),
+                    seq,
+                }));
+            } else if display_ready
+                && pending.is_some()
+                && last_frame.elapsed() >= Duration::from_millis(16)
+            {
+                last_frame = Instant::now();
+                seq = seq.wrapping_add(1);
+                let _ = events.send(RdpEvent::Frame(Frame {
+                    surface: Arc::clone(&surface),
+                    dirty: pending.take(),
+                    seq,
+                }));
+            }
         }
 
         let pdu = match framed.read_pdu() {
@@ -235,22 +378,33 @@ fn run_session(
             .process(&mut image, action, &payload, framed.last_read_at())
             .context("process RDP PDU")?;
 
+        let mut copy_rect: Option<DirtyRect> = None;
         for output in outputs {
             match output {
                 ActiveStageOutput::ResponseFrame(frame) => {
                     framed.write_all(&frame).context("write RDP response")?;
                 }
-                ActiveStageOutput::GraphicsUpdate(_) => {
-                    if last_frame.elapsed() >= Duration::from_millis(16) {
-                        last_frame = Instant::now();
-                        seq = seq.wrapping_add(1);
-                        let frame = Frame {
-                            width: desktop_size.width,
-                            height: desktop_size.height,
-                            data: Arc::new(image.data().to_vec()),
-                            seq,
-                        };
-                        let _ = events.send(RdpEvent::Frame(frame));
+                ActiveStageOutput::GraphicsUpdate(update) => {
+                    let rect = normalize_rect(update, desktop_size.width, desktop_size.height);
+                    if rect.width() == 0 || rect.height() == 0 {
+                        continue;
+                    }
+                    copy_rect = Some(match copy_rect {
+                        Some(previous) => previous.union(rect),
+                        None => rect,
+                    });
+                    pending = Some(match pending {
+                        Some(previous) => previous.union(rect),
+                        None => rect,
+                    });
+
+                    if !display_ready {
+                        let now = Instant::now();
+                        if first_paint.is_none() {
+                            first_paint = Some(now);
+                            info!("first desktop bitmap received");
+                        }
+                        mark_coverage(rect, tile_cols, tile_rows, &mut covered, &mut covered_count);
                     }
                 }
                 ActiveStageOutput::PointerDefault => {
@@ -273,10 +427,52 @@ fn run_session(
                 _ => {}
             }
         }
+
+        if let Some(rect) = copy_rect {
+            surface.apply(image.data(), rect);
+        }
     }
 
     closer.close();
     Ok(())
+}
+
+fn normalize_rect(rect: InclusiveRectangle, width: u16, height: u16) -> DirtyRect {
+    let left = rect.left.min(width.saturating_sub(1));
+    let top = rect.top.min(height.saturating_sub(1));
+    let right = rect.right.saturating_add(1).min(width);
+    let bottom = rect.bottom.saturating_add(1).min(height);
+    DirtyRect {
+        left,
+        top,
+        right: right.max(left),
+        bottom: bottom.max(top),
+    }
+}
+
+fn mark_coverage(
+    rect: DirtyRect,
+    cols: u16,
+    rows: u16,
+    covered: &mut [bool],
+    covered_count: &mut usize,
+) {
+    if rect.width() == 0 || rect.height() == 0 {
+        return;
+    }
+    let first_col = rect.left / 64;
+    let last_col = (rect.right.saturating_sub(1)) / 64;
+    let first_row = rect.top / 64;
+    let last_row = (rect.bottom.saturating_sub(1)) / 64;
+    for row in first_row..=last_row.min(rows.saturating_sub(1)) {
+        for col in first_col..=last_col.min(cols.saturating_sub(1)) {
+            let index = row as usize * cols as usize + col as usize;
+            if !covered[index] {
+                covered[index] = true;
+                *covered_count += 1;
+            }
+        }
+    }
 }
 
 fn drain_input<S>(framed: &mut ironrdp_blocking::Framed<S>, input_rx: &Receiver<InputCommand>) -> Result<bool>
@@ -341,6 +537,10 @@ impl<S: std::io::Write> std::io::Write for LoggedStream<S> {
 }
 
 fn make_config(width: u16, height: u16, credential: ChildCredential) -> Config {
+    // Advertising RemoteFX is what makes the server offer SurfaceCommands +
+    // BitmapCodecs instead of legacy per-tile bitmap updates. The child-session
+    // host uses the same codec, and IronRDP decodes it in-process.
+    let codecs = client_codecs_capabilities(&["remotefx:on", "qoi:off"]).unwrap_or_default();
     Config {
         desktop_size: DesktopSize { width, height },
         monitor_layout: None,
@@ -366,7 +566,11 @@ fn make_config(width: u16, height: u16, credential: ChildCredential) -> Config {
         keyboard_layout: 0x409,
         connection_type: ConnectionType::Lan,
         ime_file_name: String::new(),
-        bitmap: None,
+        bitmap: Some(BitmapConfig {
+            lossy_compression: false,
+            color_depth: 32,
+            codecs,
+        }),
         dig_product_id: String::new(),
         client_dir: String::new(),
         alternate_shell: String::new(),
@@ -386,7 +590,7 @@ fn make_config(width: u16, height: u16, credential: ChildCredential) -> Config {
         enable_server_pointer: true,
         pointer_software_rendering: false,
         multitransport_flags: None,
-        support_dyn_vc_gfx_protocol: false,
+        support_dyn_vc_gfx_protocol: true,
     }
 }
 

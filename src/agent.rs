@@ -128,6 +128,7 @@ fn handle_request(request: &Value, session_id: u32, session_tag: &str, data_dir:
     match op {
         "ping" => json!({ "ok": true, "session_id": session_id, "agent": "cua" }),
         "stop" => json!({ "ok": true, "stopping": true }),
+        "foreground" => foreground_window(),
         "exec" => {
             let argv: Vec<String> = request["argv"]
                 .as_array()
@@ -141,6 +142,45 @@ fn handle_request(request: &Value, session_id: u32, session_tag: &str, data_dir:
             }
         }
         other => json!({ "ok": false, "error": format!("unknown op: {other}"), "code": 1 }),
+    }
+}
+
+fn foreground_window() -> Value {
+    let foreground = crate::win::foreground_hwnd();
+    let windows = crate::win::list_windows(false);
+    let eligible = |w: &&crate::win::WinInfo| {
+        !w.desktop_area
+            && !w.minimized
+            && w.rect[2] >= 80
+            && w.rect[3] >= 60
+            && w.class != "Progman"
+            && w.class != "WorkerW"
+    };
+    let chosen = windows
+        .iter()
+        .find(|w| w.hwnd == foreground.0 as isize && eligible(&w))
+        .or_else(|| {
+            windows
+                .iter()
+                .filter(eligible)
+                .max_by_key(|w| w.rect[2].saturating_mul(w.rect[3]))
+        });
+
+    match chosen {
+        Some(w) => {
+            let (_, _, _, _, desktop_width, desktop_height) = crate::win::screen_metrics();
+            json!({
+                "ok": true,
+                "hwnd": w.hwnd,
+                "title": w.title,
+                "class": w.class,
+                "process": w.process,
+                "rect": w.rect,
+                "desktop": [desktop_width, desktop_height],
+                "foreground": w.hwnd == foreground.0 as isize,
+            })
+        }
+        None => json!({ "ok": false, "error": "no foreground application window" }),
     }
 }
 
