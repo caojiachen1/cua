@@ -153,6 +153,8 @@ namespace CuaSessionHost
         private System.Windows.Forms.Timer _appFocus;
         private DateTime _lastCursorAt = DateTime.MinValue;
         private bool _interrupted;
+        private int _glowTicks;
+        private string _glowError = "";
         private DateTime _reconnectAt = DateTime.MinValue;
         private bool _vncAutoDone;
         private uint? _lastChildId;
@@ -338,9 +340,16 @@ namespace CuaSessionHost
             _fx = new System.Windows.Forms.Timer { Interval = 33 };
             _fx.Tick += delegate
             {
-                _fxPhase += 33;
-                if (Visible && _connected && _viewOnly) UpdateGlow(); else _glow?.Hide();
-                UpdateTip();
+                try
+                {
+                    _fxPhase += 33;
+                    if (Visible && _connected && _viewOnly) UpdateGlow(); else _glow?.Hide();
+                    UpdateTip();
+                }
+                catch (Exception ex)
+                {
+                    _glowError = "fx: " + ex.GetBaseException().Message;
+                }
             };
             _fx.Start();
             _appFocus = new System.Windows.Forms.Timer { Interval = 320 };
@@ -1828,13 +1837,13 @@ namespace CuaSessionHost
         /// </summary>
         private void UpdateGlow()
         {
+            _glowTicks++;
             if (_content == null || _rdp == null)
             {
                 _glow?.Hide();
                 return;
             }
             Rectangle v = _videoRect.Width > 0 ? _videoRect : _content.ClientRectangle;
-            int thickness = Math.Max(3, (int)Math.Round(12 * _uiScale));
             try
             {
                 if (_glow == null || !_glow.IsAlive)
@@ -1842,16 +1851,18 @@ namespace CuaSessionHost
                     _glow?.Dispose();
                     _glow = new BorderGlow(_content.Handle);
                 }
-                _glow.Move(v.Left, v.Top, v.Width, v.Height, thickness);
-                double t = (_fxPhase % 900.0) / 900.0;
-                double a = 0.35 + 0.30 * (0.5 - 0.5 * Math.Cos(t * Math.PI * 2));
-                _glow.SetAlpha(a);
-                _glow.Show();
+                // agent/浏览器 shield 双相位：呼吸 2.8s（透明度+亮度）、
+                // 色相循环 9s（青→紫→粉→金）
+                double breatheT = (_fxPhase % 2800.0) / 2800.0;
+                double tintT = (_fxPhase % 9000.0) / 9000.0;
+                _glow.Render(_content.Handle, v, breatheT, tintT, _uiScale);
+                _glow.Show();   // ULW 只合成不显示：隐藏窗口必须显式 Show
             }
             catch (Exception ex)
             {
-                SetError("border glow: " + ex.GetBaseException().Message);
+                _glowError = ex.GetBaseException().Message;
             }
+            WriteState();
         }
 
         /// <summary>
@@ -1887,7 +1898,7 @@ namespace CuaSessionHost
                     return;
                 }
                 _appRect = new Rectangle(l, t, r - l, b - t);
-                bool changed = !_appRectValid || _appRect != _appRect;
+                
                 _appRectValid = true;
                 LayoutContent();
             }
@@ -2884,6 +2895,9 @@ namespace CuaSessionHost
                 { "cursor_visible", _cursor != null && _cursor.IsShown },
                 { "cursor_idle_ms", _cursor != null ? _cursor.IdleAgeMs : 0 },
                 { "cursor_events", _cursorEvents },
+                { "glow_ticks", _glowTicks },
+                { "glow_err", _glowError },
+                { "glow_alive", _glow != null && _glow.IsAlive },
                 { "credential_saved", _credential != null },
                 { "credential_user", _credential != null ? _credential.UserName : "" },
                 { "startup_quarantined", _startup != null && !_startupReleased },
