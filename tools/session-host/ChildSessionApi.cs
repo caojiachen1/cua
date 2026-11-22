@@ -146,6 +146,15 @@ namespace CuaSessionHost
             if (input != IntPtr.Zero) Native.EnableWindow(input, !blocked);
         }
 
+        /// <summary>
+        /// mstscax 的隐藏 "Input Capture Window"。宿主自己拿它做程序化转发；
+        /// ActiveX 只负责渲染，真实鼠标不再命中它。
+        /// </summary>
+        public static IntPtr InputHandle(IntPtr host)
+        {
+            return FindInput(host);
+        }
+
         public static bool FocusInput(IntPtr host)
         {
             IntPtr input = FindInput(host);

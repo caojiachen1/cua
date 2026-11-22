@@ -11,6 +11,17 @@ using System.Windows.Forms;
 
 namespace CuaSessionHost
 {
+    /// <summary>
+    /// 观察窗宿主，按agent PiP 的层级组织：
+    ///   宿主 Form（原生 HWND / 无边框 chrome）
+    ///     ├─ _bar：标题栏与按钮（WinForms 子控件）
+    ///     └─ _content：视频宿主面板
+    ///          ├─ SessionRdp：RDP ActiveX 子窗口，只做渲染
+    ///          ├─ InputShield：覆盖内容区的输入路由层，真实鼠标先命中这里
+    ///          └─ BorderGlow / TipWindow / CursorOverlay：同级分层子窗口
+    /// 布局、拖动、缩放、边框和提示全部由宿主决定；RDP 子窗口只按
+    /// MoveWindow 的矩形绘制，不参与窗口手势。
+    /// </summary>
     internal sealed class HostForm : Form
     {
         private const int WsMinimizeBox = 0x00020000;
@@ -26,6 +37,10 @@ namespace CuaSessionHost
         private const int HtTopRight = 14;
         private const int HtBottomLeft = 16;
         private const int HtBottomRight = 17;
+        private const int HtLeft = 10;
+        private const int HtRight = 11;
+        private const int HtTop = 12;
+        private const int HtBottom = 15;
         private const int WmSetCursor = 0x0020;
         private const int HtCaption = 2;
         private const int WmEnterSizeMove = 0x0231;
@@ -75,6 +90,15 @@ namespace CuaSessionHost
 
             protected override void WndProc(ref Message m)
             {
+                // 标题栏/黑边不在 InputShield 覆盖范围内（shield 只盖内容区），
+                // 四边/四角在 bar 上的那一段必须由 host surface 自己接住，
+                // 否则只有内容区三边能缩放，顶边和上角是死的。
+                if (m.Msg == 0x0201 /* WM_LBUTTONDOWN */ && Owner != null &&
+                    Owner.TryBeginFrameGesture(Cursor.Position))
+                {
+                    m.Result = IntPtr.Zero;
+                    return;
+                }
                 if (m.Msg == WmSetCursor && Owner != null && Owner.RelayCursor())
                 {
                     m.Result = (IntPtr)1;
@@ -137,8 +161,8 @@ namespace CuaSessionHost
         private bool _nativeSizeMove;
         /// <summary>只读显示不抢前台：下一次 Show 用 SW_SHOWNOACTIVATE 语义。</summary>
         private bool _showNoActivate;
-        /// <summary>头顶提示（agent tipWindow/statusTip 式）。</summary>
-        private Label _tip;
+        /// <summary>头顶提示（agent tipWindow/statusTip 式，分层窗口）。</summary>
+        private TipWindow _tipWnd;
         /// <summary>控制遮罩（agent screenBorder 式脉动辉光）。</summary>
         private BorderGlow _glow;
         /// <summary>只看应用（画中画跟随前台应用，pan/zoom）。</summary>
@@ -150,6 +174,8 @@ namespace CuaSessionHost
         private Rectangle _videoRect;
         private System.Windows.Forms.Timer _fx;
         private double _fxPhase;
+        // 相位按真实时间推进；若按 tick 累加 33ms，UI 掉帧时呼吸/换色会整体变慢。
+        private readonly Stopwatch _fxClock = Stopwatch.StartNew();
         private System.Windows.Forms.Timer _appFocus;
         private DateTime _lastCursorAt = DateTime.MinValue;
         private bool _interrupted;
@@ -184,7 +210,7 @@ namespace CuaSessionHost
         private int _scalePercent = 100;
         private float _uiScale = 1f;
 
-        // 画中画：画面贴边，没有外框留白；只有四个角是可缩放热区
+        // 画中画：画面贴边，没有外框留白；四角大热区、四边窄热区都可缩放
         private Rectangle _pipBounds = Rectangle.Empty;
         private int _grip = 24;   // 四角缩放热区边长（吸附范围）
         private double _aspect = 16.0 / 9.0;
@@ -285,7 +311,7 @@ namespace CuaSessionHost
             _tips.SetToolTip(_settings, "子会话设置");
             _tips.SetToolTip(_edge, "在子会话中打开独立浏览器（CuaEdge / CuaChrome）");
             _tips.SetToolTip(_mode, "在 RDP（老式直连）与 VNC（自研抓屏）观察模式间切换");
-            _tips.SetToolTip(_statusPill, "画中画：任意位置拖动移动小窗，拖四角自由缩放（Shift 锁比例），双击画面最大化");
+            _tips.SetToolTip(_statusPill, "画中画：任意位置拖动移动小窗，拖四边/四角自由缩放（Shift 锁比例），双击画面最大化");
 
             // 无边框窗口：按住标题栏空白处拖动 = 原生移动（含 Aero 贴边）；
             // 双击标题栏 = 最大化/还原。原生拖动会吃掉第二次点击，所以双击
@@ -342,7 +368,7 @@ namespace CuaSessionHost
             {
                 try
                 {
-                    _fxPhase += 33;
+                    _fxPhase = _fxClock.Elapsed.TotalMilliseconds;
                     if (Visible && _connected && _viewOnly) UpdateGlow(); else _glow?.Hide();
                     UpdateTip();
                 }
@@ -374,18 +400,8 @@ namespace CuaSessionHost
             _rdp = new SessionRdp();
             _rdp.Dock = DockStyle.None;
             _content.Controls.Add(_rdp);
-            // 头顶提示：中心提示视图（agent statusTip/tipWindow 式），
-            // 文案随状态切换（正在控制/用户接管/已被打断），显示在画面顶端。
-            _tip = new Label
-            {
-                BackColor = Color.FromArgb(215, 18, 20, 24),
-                ForeColor = Color.White,
-                Font = Theme.Ui(9.5f, FontStyle.Bold),
-                AutoSize = true,
-                Padding = new Padding(12, 6, 12, 6),
-                Visible = false,
-            };
-            _content.Controls.Add(_tip);
+            // 头顶提示：TipWindow（分层窗口，见 TipWindow.cs），随状态切换文案
+            // （正在控制/用户接管/已被打断），由 _fx 计时渲染。
             Controls.Add(_content);
             Controls.Add(_bar);
 
@@ -633,7 +649,6 @@ namespace CuaSessionHost
             if (frozen) return;
             UpdateShield();
             if (_cursor != null) _cursor.SyncLayout();
-            LayoutTip();
         }
 
         /// <summary>
@@ -643,7 +658,8 @@ namespace CuaSessionHost
         /// </summary>
         private void UpdateShield()
         {
-            if (_content == null || _rdp == null || !_viewOnly || _vncMode && _rfbCtl == null)
+            if (_content == null || _rdp == null || !Visible ||
+                (_vncMode && _rfbCtl == null))
             {
                 _shield?.Hide();
                 return;
@@ -663,7 +679,9 @@ namespace CuaSessionHost
                 {
                     _shield?.Dispose();
                     _shield = new InputShield(_content.Handle);
-                    // 屏蔽层事件接管只读手势：与旧轮询同一套语义，但零延迟
+                    // 只读 = 屏蔽层接住手势；接管 = 屏蔽层做输入路由，把鼠标
+                    // 映射后交给 RDP 的 Input Capture Window（ActiveX 不再作为
+                    // 真实命中目标，和agent "UI 捕获 → 程序化输入" 同构）。
                     _shield.Press = delegate
                     {
                         Point p = PointToClient(Cursor.Position);
@@ -671,14 +689,71 @@ namespace CuaSessionHost
                         if (zone != PipZone.None)
                         {
                             StartSystemDrag(HitTestOf(zone), Cursor.Position);
+                            return true;
+                        }
+                        if (_viewOnly)
+                        {
+                            if (!_isMaximized) StartSystemDrag(HtCaption, Cursor.Position);
+                            return true;   // 只读态画面中心也由宿主接管，绝不透给 RDP
+                        }
+                        return false;      // 接管态：交给 InputShield 转发给 RDP
+                    };
+                    _shield.DoubleClick = delegate
+                    {
+                        if (!_viewOnly) return false;   // 接管态双击要送给远端
+                        ToggleMaximize();
+                        return true;
+                    };
+                    // 屏蔽层铺满整个内容区（不只是视频矩形）：这样画面外的黑边、
+                    // 四边热区也都由它接住，不会因为落在 PipSurface 上而漏掉缩放。
+                    _shield.Hover = delegate
+                    {
+                        if (_inSizeMove && _sizeZone != PipZone.None)
+                        {
+                            Cursor.Current = GestureCursor(_sizeZone);
                             return;
                         }
-                        if (_isMaximized) return;
-                        StartSystemDrag(HtCaption, Cursor.Position);
+                        PipZone hz = ZoneOf(PointToClient(Cursor.Position));
+                        Cursor.Current = hz == PipZone.None
+                            ? Cursors.Default
+                            : GestureCursor(hz);
                     };
-                    _shield.DoubleClick = delegate { ToggleMaximize(); };
                 }
-                _shield.Move(video.X, video.Y, video.Width, video.Height);
+                if (_vncMode && !_viewOnly)
+                {
+                    // RFB 模式没有 mstscax 的 Input Capture Window；接管时退回
+                    // 原生 RFB 控件输入，屏蔽层只负责只读手势。
+                    _shield.RouteInput = false;
+                    _shield.InputTarget = IntPtr.Zero;
+                    _shield.Hide();
+                    return;
+                }
+                IntPtr inputTarget = IntPtr.Zero;
+                if (!_viewOnly)
+                {
+                    try
+                    {
+                        ChildSessionApi.ClearCache(_rdp.Handle);
+                        inputTarget = ChildSessionApi.InputHandle(_rdp.Handle);
+                    }
+                    catch { }
+                    if (inputTarget == IntPtr.Zero)
+                    {
+                        // 输入窗口尚未建好/被重建：不要留一张挡住 RDP 的透明层，
+                        // 先退回让 ActiveX 自己接真实输入，等下一次 Layout 再挂。
+                        _shield.RouteInput = false;
+                        _shield.InputTarget = IntPtr.Zero;
+                        _shield.Hide();
+                        return;
+                    }
+                }
+                _shield.RouteInput = !_viewOnly;
+                _shield.InputTarget = inputTarget;
+                _shield.EnsureInputFocus = inputTarget == IntPtr.Zero
+                    ? (Action)null
+                    : delegate { try { _rdp.FocusInput(); } catch { } };
+                _shield.Move(0, 0, Math.Max(1, _content.ClientSize.Width),
+                    Math.Max(1, _content.ClientSize.Height));
                 _shield.RaiseAbove(_rfbCtl != null && _rfbCtl.Visible ? _rfbCtl.Handle : _rdp.Handle);
                 _shield.Show();
             }
@@ -1705,11 +1780,13 @@ namespace CuaSessionHost
             if (Visible && !_viewOnly) Activate();
         }
 
-        /// <summary>画中画悬浮在其他窗口之上；最大化时退回普通窗口。</summary>
+        /// <summary>
+        /// 观察窗是普通窗口：不置顶、不悬浮在其他应用之上。agent PiP 的宿主
+        /// 窗口由前台应用切换/最小化自然决定 z 序，cua 这里保持同样语义。
+        /// </summary>
         private void ApplyTopMost()
         {
-            bool top = Visible && !_isMaximized && WindowState == FormWindowState.Normal;
-            if (TopMost != top) TopMost = top;
+            if (TopMost) TopMost = false;
         }
 
         private void UpdateWindowGlyph()
@@ -1760,6 +1837,7 @@ namespace CuaSessionHost
                 if (viewOnly && _viewerShown) _pipWatch.Start();
                 else _pipWatch.Stop();
             }
+            UpdateShield();   // ReassertInput 可能重建了 Input Capture Window，重新绑定目标
             UpdateButtons();
             LayoutBar();
             WriteState();
@@ -1787,7 +1865,7 @@ namespace CuaSessionHost
         private bool AgentCursorFresh()
         {
             return _opt.Cursor && _childId.HasValue &&
-                   (DateTime.UtcNow - _lastCursorAt).TotalSeconds < 3;
+                   (DateTime.UtcNow - _lastCursorAt).TotalSeconds < 8;
         }
 
         /// <summary>
@@ -1796,39 +1874,25 @@ namespace CuaSessionHost
         /// </summary>
         private void UpdateTip()
         {
-            if (_tip == null || _content == null) return;
+            if (_content == null || _rdp == null) return;
             string text = null;
+            bool alert = false;
             if (!_viewOnly)
             {
                 text = _interrupted ? "已被用户打断 · 自动操作暂停" : "用户接管中";
+                alert = true;
             }
             else if (_connected && AgentCursorFresh())
             {
                 text = "cua 正在控制子会话 · 点击「接管控制」暂停";
             }
-            if (text == null)
+            if (_tipWnd == null || !_tipWnd.IsAlive)
             {
-                if (_tip.Visible) _tip.Visible = false;
-                return;
+                _tipWnd?.Dispose();
+                _tipWnd = new TipWindow(_content.Handle);
             }
-            if (_tip.Text != text)
-            {
-                _tip.Text = text;
-                _tip.Visible = true;
-                LayoutTip();
-                _tip.BringToFront();
-            }
-            LayoutTip();
-        }
-
-        private void LayoutTip()
-        {
-            if (_tip == null || !_tip.Visible || _content == null) return;
-            Rectangle v = _videoRect.Width > 0 ? _videoRect : _content.ClientRectangle;
-            int x = v.Left + Math.Max(8, (v.Width - _tip.Width) / 2);
-            int y = v.Top + Math.Max(6, (int)Math.Round(10 * _uiScale));
-            Point want = _content.PointToScreen(new Point(x, y));
-            if (_tip.PointToScreen(Point.Empty) != want) _tip.Location = new Point(x, y);
+            bool blink = (_fxPhase % 1200.0) < 600.0;
+            _tipWnd.Render(_content.Handle, _videoRect, text, blink, alert, _uiScale);
         }
 
         /// <summary>
@@ -2042,20 +2106,27 @@ namespace CuaSessionHost
         }
 
         /// <summary>
-        /// 只有四个角可以缩放（斜着拖），四边不做缩放——边缘留给"拖动移动窗口"。
+        /// 命中热区：四角用较大的 _grip 做斜向缩放，四边用较窄的 edge 带；
+        /// 其余区域留给拖动移动。最大化时不进入任何缩放热区。
         /// </summary>
         private PipZone ZoneOf(Point p)
         {
-            if (OverBarButton(p)) return PipZone.None;   // 标题栏按钮优先，别被角热区吃掉
-            int grip = _grip;
-            bool left = p.X < grip;
-            bool right = p.X >= ClientSize.Width - grip;
-            bool top = p.Y < grip;
-            bool bottom = p.Y >= ClientSize.Height - grip;
-            if (left && top) return PipZone.Left | PipZone.Top;
-            if (right && top) return PipZone.Right | PipZone.Top;
-            if (left && bottom) return PipZone.Left | PipZone.Bottom;
-            if (right && bottom) return PipZone.Right | PipZone.Bottom;
+            if (OverBarButton(p)) return PipZone.None;   // 标题栏按钮优先，别被热区吃掉
+            if (_isMaximized) return PipZone.None;
+            int corner = _grip;
+            int edge = Math.Max(4, (int)Math.Round(8 * _uiScale));
+            bool cLeft = p.X < corner;
+            bool cRight = p.X >= ClientSize.Width - corner;
+            bool cTop = p.Y < corner;
+            bool cBottom = p.Y >= ClientSize.Height - corner;
+            if (cLeft && cTop) return PipZone.Left | PipZone.Top;
+            if (cRight && cTop) return PipZone.Right | PipZone.Top;
+            if (cLeft && cBottom) return PipZone.Left | PipZone.Bottom;
+            if (cRight && cBottom) return PipZone.Right | PipZone.Bottom;
+            if (p.X < edge) return PipZone.Left;
+            if (p.X >= ClientSize.Width - edge) return PipZone.Right;
+            if (p.Y < edge) return PipZone.Top;
+            if (p.Y >= ClientSize.Height - edge) return PipZone.Bottom;
             return PipZone.None;
         }
 
@@ -2141,6 +2212,10 @@ namespace CuaSessionHost
         {
             switch (hitTest)
             {
+                case HtLeft: return PipZone.Left;
+                case HtRight: return PipZone.Right;
+                case HtTop: return PipZone.Top;
+                case HtBottom: return PipZone.Bottom;
                 case HtTopLeft: return PipZone.Left | PipZone.Top;
                 case HtTopRight: return PipZone.Right | PipZone.Top;
                 case HtBottomLeft: return PipZone.Left | PipZone.Bottom;
@@ -2152,11 +2227,31 @@ namespace CuaSessionHost
         private static int HitTestOf(PipZone zone)
         {
             bool left = (zone & PipZone.Left) != 0;
+            bool right = (zone & PipZone.Right) != 0;
             bool top = (zone & PipZone.Top) != 0;
+            bool bottom = (zone & PipZone.Bottom) != 0;
             if (left && top) return HtTopLeft;
-            if (!left && top) return HtTopRight;
-            if (left) return HtBottomLeft;
-            return HtBottomRight;
+            if (right && top) return HtTopRight;
+            if (left && bottom) return HtBottomLeft;
+            if (right && bottom) return HtBottomRight;
+            if (left) return HtLeft;
+            if (right) return HtRight;
+            if (top) return HtTop;
+            if (bottom) return HtBottom;
+            return 0 /* HTNOWHERE */;
+        }
+
+        /// <summary>
+        /// 标题栏/内容区表面的边框手势入口。InputShield 只盖内容区，
+        /// 顶边、上角和 bar 左右边要靠这里的 WM_LBUTTONDOWN 接住。
+        /// </summary>
+        internal bool TryBeginFrameGesture(Point screenPoint)
+        {
+            if (!Visible || IsDisposed) return false;
+            PipZone zone = ZoneOf(PointToClient(screenPoint));
+            if (zone == PipZone.None) return false;
+            StartSystemDrag(HitTestOf(zone), screenPoint);
+            return true;
         }
 
         /// <summary>

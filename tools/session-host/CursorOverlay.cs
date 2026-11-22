@@ -17,8 +17,9 @@ namespace CuaSessionHost
     /// and mstscax draws the *remote cursor* as a local cursor that Windows
     /// only displays while the user's own mouse is over the client area. The
     /// result: a user watching the PIP sees clicks land with no cursor leading
-    /// up to them. This overlay is owned by the host process, is topmost and
-    /// click-through, and therefore stays visible regardless of where the
+    /// up to them. This overlay is owned by the host process, is a click-through
+    /// layered child of the viewer (clipped/stacked with it, never a desktop-wide
+    /// topmost popup), and therefore stays visible regardless of where the
     /// user's physical mouse is.
     ///
     /// Two layered windows: a small arrow sprite (moved with SetWindowPos, no
@@ -344,7 +345,7 @@ namespace CuaSessionHost
 
         // ------------------------------------------------------------- layered
 
-        /// <summary>One borderless topmost layered window. No WndProc work:
+        /// <summary>One borderless layered child window. No WndProc work:
         /// UpdateLayeredWindow owns every pixel and the window never paints.</summary>
         private sealed class SpriteWindow : IDisposable
         {
@@ -352,7 +353,6 @@ namespace CuaSessionHost
             private const int WS_EX_TRANSPARENT = 0x00000020;
             private const int WS_EX_TOOLWINDOW = 0x00000080;
             private const int WS_EX_NOACTIVATE = 0x08000000;
-            private const int WS_EX_TOPMOST = 0x00000008;
             private const int WS_POPUP = unchecked((int)0x80000000);
             private const int WS_CHILD = 0x40000000;
             private const int SW_HIDE = 0;
