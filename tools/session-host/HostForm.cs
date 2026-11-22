@@ -137,6 +137,22 @@ namespace CuaSessionHost
         private bool _nativeSizeMove;
         /// <summary>只读显示不抢前台：下一次 Show 用 SW_SHOWNOACTIVATE 语义。</summary>
         private bool _showNoActivate;
+        /// <summary>头顶提示（agent tipWindow/statusTip 式）。</summary>
+        private Label _tip;
+        /// <summary>控制遮罩（agent screenBorder 式脉动辉光）。</summary>
+        private BorderGlow _glow;
+        /// <summary>只看应用（画中画跟随前台应用，pan/zoom）。</summary>
+        private FluentButton _appOnlyButton;
+        private bool _appOnly;
+        private Rectangle _appRect;
+        private bool _appRectValid;
+        /// <summary>当前可见视频区（内容区坐标）：屏蔽层/提示/遮罩的基准。</summary>
+        private Rectangle _videoRect;
+        private System.Windows.Forms.Timer _fx;
+        private double _fxPhase;
+        private System.Windows.Forms.Timer _appFocus;
+        private DateTime _lastCursorAt = DateTime.MinValue;
+        private bool _interrupted;
         private DateTime _reconnectAt = DateTime.MinValue;
         private bool _vncAutoDone;
         private uint? _lastChildId;
@@ -254,6 +270,12 @@ namespace CuaSessionHost
                 Ghost = true,
                 Danger = true
             };
+            _appOnlyButton = new FluentButton
+            {
+                Text = "只看应用",
+                CornerRadius = 8,
+                Ghost = true
+            };
             _tips = new ToolTip();
             _tips.SetToolTip(_minimize, "最小化到任务栏");
             _tips.SetToolTip(_maximize, "最大化 / 还原（双击画面也可以）");
@@ -291,7 +313,7 @@ namespace CuaSessionHost
 
             // 统一紧凑尺寸：同宽同高、小一号字体、圆角收紧
             // 尺寸统一交给 LayoutBar（规避 DPI 自动缩放不一致）；这里只设字体
-            foreach (var b in new FluentButton[] { _takeover, _release, _settings, _edge, _mode })
+            foreach (var b in new FluentButton[] { _takeover, _release, _appOnlyButton, _settings, _edge, _mode })
             {
                 b.Font = Theme.Ui(8f);
             }
@@ -303,11 +325,27 @@ namespace CuaSessionHost
 
             _takeover.Click += delegate { SetViewOnly(false); };
             _release.Click += delegate { SetViewOnly(true); };
+            _appOnlyButton.Click += delegate { SetAppOnly(!_appOnly); };
+            _tips.SetToolTip(_appOnlyButton, "画中画只跟随前台应用（app-only）；再点一次看整个桌面");
             _settings.Click += delegate { OpenSettings(); };
             _edge.Click += delegate { OpenChildEdge(); };
             _minimize.Click += delegate { MinimizeViewer(); };
             _maximize.Click += delegate { ToggleMaximize(); };
             _close.Click += delegate { HideViewer(); };
+
+            // 实现（agent 900ms 脉动 + tipWindow 提示）：33ms 计时驱动遮罩透明度
+            // 与提示文案；app-only 模式另有 320ms 前台轮询。
+            _fx = new System.Windows.Forms.Timer { Interval = 33 };
+            _fx.Tick += delegate
+            {
+                _fxPhase += 33;
+                if (Visible && _connected && _viewOnly) UpdateGlow(); else _glow?.Hide();
+                UpdateTip();
+            };
+            _fx.Start();
+            _appFocus = new System.Windows.Forms.Timer { Interval = 320 };
+            _appFocus.Tick += delegate { PollAppFocus(); };
+            _appFocus.Enabled = false;
 
             _bar.Controls.Add(_title);
             _bar.Controls.Add(_statusPill);
@@ -317,6 +355,7 @@ namespace CuaSessionHost
             _bar.Controls.Add(_mode);
             _bar.Controls.Add(_takeover);
             _bar.Controls.Add(_release);
+            _bar.Controls.Add(_appOnlyButton);
             _bar.Controls.Add(_minimize);
             _bar.Controls.Add(_maximize);
             _bar.Controls.Add(_close);
@@ -326,6 +365,18 @@ namespace CuaSessionHost
             _rdp = new SessionRdp();
             _rdp.Dock = DockStyle.None;
             _content.Controls.Add(_rdp);
+            // 头顶提示：中心提示视图（agent statusTip/tipWindow 式），
+            // 文案随状态切换（正在控制/用户接管/已被打断），显示在画面顶端。
+            _tip = new Label
+            {
+                BackColor = Color.FromArgb(215, 18, 20, 24),
+                ForeColor = Color.White,
+                Font = Theme.Ui(9.5f, FontStyle.Bold),
+                AutoSize = true,
+                Padding = new Padding(12, 6, 12, 6),
+                Visible = false,
+            };
+            _content.Controls.Add(_tip);
             Controls.Add(_content);
             Controls.Add(_bar);
 
@@ -515,7 +566,27 @@ namespace CuaSessionHost
             // agent式去抖：拖拽/缩放循环里冻结 RDP 控件尺寸（mstscax 逐帧重排
             // 正是"四边拖拽不跟手"的根源），循环结束再一次性吸附到位。
             bool frozen = _inSizeMove || _nativeSizeMove;
-            if (_opt.Width > 0 && _opt.Height > 0)
+            Rectangle video;
+            if (_appOnly && _appRectValid && _opt.Width > 0 && _opt.Height > 0)
+            {
+                // 实现（agent"只显示被控应用"）：pan/zoom —— 桌面按 zoom 缩放并
+                // 平移，让前台应用区域恰好铺满内容区。控件保持桌面纵横比，
+                // SmartSizing 下桌面铺满控件，映射无黑边；交互输入由 mstscax
+                // 自己按缩放映射，无需换算。
+                double zoom = Math.Min(area.Width / (double)_appRect.Width,
+                                        area.Height / (double)_appRect.Height);
+                double cx = _appRect.Left + _appRect.Width / 2.0;
+                double cy = _appRect.Top + _appRect.Height / 2.0;
+                int x = (int)Math.Round(area.X + area.Width / 2.0 - cx * zoom);
+                int y = (int)Math.Round(area.Y + area.Height / 2.0 - cy * zoom);
+                video = new Rectangle(
+                    x, y,
+                    Math.Max(1, (int)Math.Round(_opt.Width * zoom)),
+                    Math.Max(1, (int)Math.Round(_opt.Height * zoom)));
+                if (!frozen) _rdp.Bounds = video;
+                _videoRect = area;
+            }
+            else if (_opt.Width > 0 && _opt.Height > 0)
             {
                 double aspect = (double)_opt.Width / _opt.Height;
                 int width = area.Width;
@@ -527,27 +598,33 @@ namespace CuaSessionHost
                 }
                 width = Math.Max(1, width);
                 height = Math.Max(1, height);
+                video = new Rectangle(
+                    area.X + (area.Width - width) / 2,
+                    area.Y + (area.Height - height) / 2,
+                    width,
+                    height);
                 if (!frozen)
                 {
-                    _rdp.Bounds = new Rectangle(
-                        area.X + (area.Width - width) / 2,
-                        area.Y + (area.Height - height) / 2,
-                        width,
-                        height);
+                    _rdp.Bounds = video;
                     if (_rfbCtl != null) _rfbCtl.Bounds = _rdp.Bounds;
                 }
+                _videoRect = _rdp.Visible || _rfbCtl == null ? _rdp.Bounds
+                    : (_rfbCtl.Visible ? _rfbCtl.Bounds : video);
             }
             else
             {
+                video = area;
                 if (!frozen)
                 {
                     _rdp.Bounds = area;
                     if (_rfbCtl != null) _rfbCtl.Bounds = area;
                 }
+                _videoRect = area;
             }
             if (frozen) return;
             UpdateShield();
             if (_cursor != null) _cursor.SyncLayout();
+            LayoutTip();
         }
 
         /// <summary>
@@ -562,7 +639,10 @@ namespace CuaSessionHost
                 _shield?.Hide();
                 return;
             }
-            Rectangle video = _rfbCtl != null && _rfbCtl.Visible ? _rfbCtl.Bounds : _rdp.Bounds;
+            // 视频区基准：app-only 时可见画面=整个内容区；其余模式=控件 bounds
+            Rectangle video = _appOnly && _appRectValid
+                ? _content.ClientRectangle
+                : (_rfbCtl != null && _rfbCtl.Visible ? _rfbCtl.Bounds : _rdp.Bounds);
             if (video.Width <= 0 || video.Height <= 0)
             {
                 _shield?.Hide();
@@ -644,6 +724,7 @@ namespace CuaSessionHost
             _cursorPipe = new CursorPipe(_cursorPipeName, delegate(int x, int y, bool click)
             {
                 _cursorEvents++;
+                _lastCursorAt = DateTime.UtcNow;
                 if (IsDisposed || !IsHandleCreated) return;
                 try
                 {
@@ -735,7 +816,7 @@ namespace CuaSessionHost
             // 统一尺寸必须在布局时强制覆写：控件在构造期设置的 Size 会被
             // WinForms 按 DPI 逐个自动缩放，加入父容器的时机不同导致高低不一。
             int ubw = 0;
-            foreach (var b in new FluentButton[] { _takeover, _release, _settings, _edge, _mode })
+            foreach (var b in new FluentButton[] { _takeover, _release, _appOnlyButton, _settings, _edge, _mode })
             {
                 ubw = Math.Max(ubw, TextRenderer.MeasureText(b.Text, b.Font).Width + 14);
             }
@@ -743,7 +824,7 @@ namespace CuaSessionHost
                 _bar.Height - (int)Math.Round(8 * _uiScale));
             ubh = Math.Max(18, ubh);
             int wbw = (int)Math.Round(ubh * 1.15); // 左右钮（窗口控制）更窄
-            foreach (var b in new FluentButton[] { _takeover, _release, _settings, _edge, _mode })
+            foreach (var b in new FluentButton[] { _takeover, _release, _appOnlyButton, _settings, _edge, _mode })
             {
                 b.Size = new Size(ubw, ubh);
             }
@@ -771,7 +852,7 @@ namespace CuaSessionHost
             var stack = new FluentButton[]
             {
                 _close, _maximize, _minimize, _mode,
-                _viewOnly ? _takeover : _release, _settings, _edge
+                _viewOnly ? _takeover : _release, _appOnlyButton, _settings, _edge
             };
             foreach (var b in stack)
             {
@@ -1648,16 +1729,22 @@ namespace CuaSessionHost
             UpdateShield();
             if (viewOnly)
             {
+                _interrupted = false;
                 _statusPill.SetState("只读观察", Theme.Warn);
             }
             else
             {
-                _statusPill.SetState("正在控制", Theme.Accent);
+                // 实现（agent"被打断提示"）：agent 光标遥测仍新鲜时用户接管 =
+                // 打断了正在进行的自动操作。
+                _interrupted = AgentCursorFresh();
+                _statusPill.SetState(
+                    _interrupted ? "已被用户打断" : "正在控制", Theme.Accent);
                 if (Visible)
                 {
                     Activate();
                     ReassertInput();
                 }
+                HideSessionCursorPreview();
             }
             if (_pipWatch != null)
             {
@@ -1685,6 +1772,188 @@ namespace CuaSessionHost
             }
             catch { }
         }
+
+        // ---------------- 实现（agent）：控制遮罩 / 头顶提示 / 被打断提示 / app-only ----------------
+
+        private bool AgentCursorFresh()
+        {
+            return _opt.Cursor && _childId.HasValue &&
+                   (DateTime.UtcNow - _lastCursorAt).TotalSeconds < 3;
+        }
+
+        /// <summary>
+        /// 头顶提示（agent tipWindow/statusTip 式）：
+        /// 接管 = 用户接管/被打断提示；只读 + agent 光标遥测新鲜 = 正在控制。
+        /// </summary>
+        private void UpdateTip()
+        {
+            if (_tip == null || _content == null) return;
+            string text = null;
+            if (!_viewOnly)
+            {
+                text = _interrupted ? "已被用户打断 · 自动操作暂停" : "用户接管中";
+            }
+            else if (_connected && AgentCursorFresh())
+            {
+                text = "cua 正在控制子会话 · 点击「接管控制」暂停";
+            }
+            if (text == null)
+            {
+                if (_tip.Visible) _tip.Visible = false;
+                return;
+            }
+            if (_tip.Text != text)
+            {
+                _tip.Text = text;
+                _tip.Visible = true;
+                LayoutTip();
+                _tip.BringToFront();
+            }
+            LayoutTip();
+        }
+
+        private void LayoutTip()
+        {
+            if (_tip == null || !_tip.Visible || _content == null) return;
+            Rectangle v = _videoRect.Width > 0 ? _videoRect : _content.ClientRectangle;
+            int x = v.Left + Math.Max(8, (v.Width - _tip.Width) / 2);
+            int y = v.Top + Math.Max(6, (int)Math.Round(10 * _uiScale));
+            Point want = _content.PointToScreen(new Point(x, y));
+            if (_tip.PointToScreen(Point.Empty) != want) _tip.Location = new Point(x, y);
+        }
+
+        /// <summary>
+        /// 控制遮罩（agent screenBorder）：agent 在控制时沿视频区
+        /// 四边画 12px 辉光，透明度按 900ms 周期 0.35↔0.65 正弦脉动。
+        /// </summary>
+        private void UpdateGlow()
+        {
+            if (_content == null || _rdp == null)
+            {
+                _glow?.Hide();
+                return;
+            }
+            Rectangle v = _videoRect.Width > 0 ? _videoRect : _content.ClientRectangle;
+            int thickness = Math.Max(3, (int)Math.Round(12 * _uiScale));
+            try
+            {
+                if (_glow == null || !_glow.IsAlive)
+                {
+                    _glow?.Dispose();
+                    _glow = new BorderGlow(_content.Handle);
+                }
+                _glow.Move(v.Left, v.Top, v.Width, v.Height, thickness);
+                double t = (_fxPhase % 900.0) / 900.0;
+                double a = 0.35 + 0.30 * (0.5 - 0.5 * Math.Cos(t * Math.PI * 2));
+                _glow.SetAlpha(a);
+                _glow.Show();
+            }
+            catch (Exception ex)
+            {
+                SetError("border glow: " + ex.GetBaseException().Message);
+            }
+        }
+
+        /// <summary>
+        /// 只看应用（app-only）：经 agent 管道轮询子会话前台窗口 rect，
+        /// LayoutContent 据此 pan/zoom 让应用铺满画面。
+        /// </summary>
+        private void PollAppFocus()
+        {
+            if (!_appOnly || !_childId.HasValue || !_connected) return;
+            string reply = QueryAgentForeground();
+            if (string.IsNullOrEmpty(reply))
+            {
+                if (_appRectValid) { _appRectValid = false; LayoutContent(); }
+                return;
+            }
+            try
+            {
+                var ser = new System.Web.Script.Serialization.JavaScriptSerializer();
+                var dict = ser.Deserialize<Dictionary<string, object>>(reply);
+                var rect = dict != null && dict.ContainsKey("rect") ? dict["rect"] as System.Collections.ArrayList : null;
+                if (rect == null || rect.Count < 4)
+                {
+                    if (_appRectValid) { _appRectValid = false; LayoutContent(); }
+                    return;
+                }
+                int l = Convert.ToInt32(rect[0]);
+                int t = Convert.ToInt32(rect[1]);
+                int r = Convert.ToInt32(rect[2]);
+                int b = Convert.ToInt32(rect[3]);
+                if (r - l <= 0 || b - t <= 0)
+                {
+                    if (_appRectValid) { _appRectValid = false; LayoutContent(); }
+                    return;
+                }
+                _appRect = new Rectangle(l, t, r - l, b - t);
+                bool changed = !_appRectValid || _appRect != _appRect;
+                _appRectValid = true;
+                LayoutContent();
+            }
+            catch { }
+        }
+
+        private string QueryAgentForeground()
+        {
+            try
+            {
+                if (!_childId.HasValue) return null;
+                using (var pipe = new System.IO.Pipes.NamedPipeClientStream(
+                    ".", "cua-child-agent-" + _childId.Value,
+                    System.IO.Pipes.PipeDirection.InOut, System.IO.Pipes.PipeOptions.None))
+                {
+                    pipe.Connect(200);
+                    var bytes = Encoding.UTF8.GetBytes("{\"op\":\"foreground\"}\n");
+                    pipe.Write(bytes, 0, bytes.Length);
+                    pipe.Flush();
+                    using (var reader = new StreamReader(pipe, Encoding.UTF8))
+                    {
+                        return reader.ReadToEnd();
+                    }
+                }
+            }
+            catch { return null; }
+        }
+
+        private void SetAppOnly(bool on)
+        {
+            _appOnly = on;
+            _appOnlyButton.Text = on ? "看整个桌面" : "只看应用";
+            _appFocus.Enabled = on && _childId.HasValue;
+            if (!on) _appRectValid = false;
+            LayoutContent();
+            UpdateTip();
+            WriteState();
+        }
+
+        /// <summary>
+        /// 用户接管时通知子会话 preview 宿主收起持久 AI 光标（agent行为：
+        /// 接管后 AI 光标让位给真实光标）。UDP 一次性送达，失败即忽略。
+        /// </summary>
+        private void HideSessionCursorPreview()
+        {
+            try
+            {
+                if (!_childId.HasValue) return;
+                string sf = Path.Combine(_opt.DataDir, "preview",
+                    "preview-" + _childId.Value + ".json");
+                if (!File.Exists(sf)) return;
+                var ser = new System.Web.Script.Serialization.JavaScriptSerializer();
+                var dict = ser.Deserialize<Dictionary<string, object>>(File.ReadAllText(sf));
+                if (dict == null || !dict.ContainsKey("port")) return;
+                int port = Convert.ToInt32(dict["port"]);
+                using (var udp = new System.Net.Sockets.UdpClient())
+                {
+                    udp.Connect("127.0.0.1", port);
+                    var bytes = Encoding.UTF8.GetBytes("{\"phase\":\"cursor_hide\"}");
+                    udp.Send(bytes, bytes.Length);
+                }
+            }
+            catch { }
+        }
+
+        // ---------------- 画中画：默认几何 / 手势 ----------------
 
         // ---------------- 画中画：默认几何 / 手势 ----------------
 
