@@ -21,6 +21,7 @@ mod session;
 mod uia;
 mod util;
 mod win;
+mod wgc_shared;
 
 use anyhow::{anyhow, bail, Result};
 use clap::{Parser, Subcommand};
@@ -823,6 +824,20 @@ enum Cmd {
         #[command(subcommand)]
         op: SessionOp,
     },
+    /// Native Rust child-session viewer (new, no ActiveX)
+    #[command(name = "viewer")]
+    Viewer {
+        /// Enable keyboard/mouse from the start (no read-only mask)
+        #[arg(long)]
+        interactive: bool,
+        #[arg(long)]
+        width: Option<u16>,
+        #[arg(long)]
+        height: Option<u16>,
+        /// Attach to an existing child-session transport pipe instead of creating one
+        #[arg(long)]
+        pipe: Option<String>,
+    },
     /// Internal: child-session agent (named pipe server inside the child)
     #[command(name = "__agent", hide = true)]
     Agent {
@@ -1476,6 +1491,12 @@ fn dispatch(cmd: Cmd) -> i32 {
             },
             Cmd::Settings => cmd_settings(),
             Cmd::Session { op } => session::dispatch(op),
+            Cmd::Viewer {
+                interactive,
+                width,
+                height,
+                pipe,
+            } => session::cmd_viewer_native(interactive, width, height, pipe),
             Cmd::Agent { data_dir } => agent::run(data_dir),
             Cmd::Browser { rest } => browser::cmd_browser(&rest),
             Cmd::Edge {

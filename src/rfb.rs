@@ -24,6 +24,10 @@ use windows::Win32::Foundation::HWND;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub fn cmd_rfb_server(port: u16) -> Result<i32> {
+    // The server is started through Task Scheduler in the child session.  A
+    // console-subsystem exe launched that way gets a visible console window on
+    // the child desktop; detach it so the watched desktop stays clean.
+    let _ = unsafe { windows::Win32::System::Console::FreeConsole() };
     let listener = TcpListener::bind(("127.0.0.1", port))
         .with_context(|| format!("bind 127.0.0.1:{port}"))?;
     log_line(&format!("listening 127.0.0.1:{port}"));
@@ -120,11 +124,12 @@ fn serve_client(mut stream: TcpStream) -> Result<()> {
                 send_update(&mut stream, &mut prev_frame)?;
             }
             4 => {
-                // KeyEvent：down(1)+pad(3)+keysym(4)
-                let mut k = [0u8; 8];
+                // KeyEvent: down(1)+pad(2)+keysym(4), total 8 bytes including
+                // the type byte already consumed above.
+                let mut k = [0u8; 7];
                 stream.read_exact(&mut k)?;
                 let down = k[0] & 1 == 1;
-                let keysym = u32::from_be_bytes([k[4], k[5], k[6], k[7]]);
+                let keysym = u32::from_be_bytes([k[3], k[4], k[5], k[6]]);
                 inject_key(keysym, down);
             }
             5 => {

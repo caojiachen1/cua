@@ -17,7 +17,9 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_BUSY, GetLastError, HANDLE};
 use windows::Win32::System::Pipes::CallNamedPipeW;
-use windows::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+use windows::Win32::System::Threading::{
+    INFINITE, OpenProcess, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+};
 use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
@@ -76,6 +78,21 @@ fn load_state() -> Option<SessionState> {
     std::fs::read(state_path())
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
+}
+
+/// Patch fields in `session.json` without dropping fields the Rust struct does
+/// not model (`child_owned`, cursor/viewer geometry, etc.).
+fn patch_state(patch: Value) {
+    let path = state_path();
+    let mut state = load_json(&path).unwrap_or_else(|| serde_json::json!({}));
+    if let (Some(target), Some(patch)) = (state.as_object_mut(), patch.as_object()) {
+        for (key, value) in patch {
+            target.insert(key.clone(), value.clone());
+        }
+    }
+    if let Ok(text) = serde_json::to_string_pretty(&state) {
+        let _ = std::fs::write(path, text);
+    }
 }
 
 /// Session id of the running child session, when one exists. Used to reject
@@ -601,6 +618,96 @@ fn cmd_view(interactive: bool) -> Result<i32> {
     };
     let v = host_call(&st, "view", json!({ "view_only": !interactive }))?;
     print_value(&v);
+    Ok(0)
+}
+
+fn viewer_exe() -> Result<PathBuf> {
+    if let Some(path) = std::env::var_os("CUA_VIEWER_EXE") {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return Ok(path);
+        }
+    }
+    let current = std::env::current_exe().context("current_exe")?;
+    let dir = current.parent().unwrap_or_else(|| Path::new("."));
+    for candidate in [
+        dir.join("cua-rdp-viewer.exe"),
+        dir.join("target").join("release").join("cua-rdp-viewer.exe"),
+        PathBuf::from(r"D:\Codebase\cua\target\release\cua-rdp-viewer.exe"),
+    ] {
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    bail!("cua-rdp-viewer.exe was not found; build it with `cargo build --release -p cua-rdp-viewer`")
+}
+
+pub fn cmd_viewer_native(
+    interactive: bool,
+    width: Option<u16>,
+    height: Option<u16>,
+    pipe: Option<String>,
+) -> Result<i32> {
+    // The .NET host owns the ActiveX child-session transport. A native viewer
+    // cannot create a second transport while that host is alive, but the child
+    // session and its agent keep running after the host process exits. Detach
+    // the legacy host so `cua viewer` is a standalone entry point.
+    let mut detached_legacy_host = false;
+    if pipe.is_none() {
+        if let Some(state) = load_state() {
+            if state.host_pid > 0 {
+                let host = unsafe { OpenProcess(PROCESS_TERMINATE, false, state.host_pid) };
+                if let Ok(handle) = host {
+                    unsafe {
+                        let _ = TerminateProcess(handle, 1);
+                        let _ = CloseHandle(handle);
+                    }
+                    detached_legacy_host = true;
+                    std::thread::sleep(Duration::from_millis(350));
+                }
+            }
+        }
+    }
+    let exe = viewer_exe()?;
+    let data_dir = crate::util::ensure_data_dir();
+    let mut cmd = Command::new(&exe);
+    if !interactive {
+        cmd.arg("--read-only");
+    }
+    cmd.args(["--data-dir", &data_dir.display().to_string()]);
+    if let Some(width) = width {
+        cmd.args(["--width", &width.to_string()]);
+    }
+    if let Some(height) = height {
+        cmd.args(["--height", &height.to_string()]);
+    }
+    if let Some(pipe) = pipe {
+        cmd.args(["--pipe", &pipe]);
+    }
+    let child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("start {}", exe.display()))?;
+    let viewer_pid = child.id();
+    let pipe_name = format!("cua-session-viewer-{viewer_pid}");
+    patch_state(serde_json::json!({
+        "host_pid": viewer_pid,
+        "host_pipe": pipe_name,
+        "host_alive": true,
+        "view_only": !interactive,
+        "viewer_visible": true,
+        "viewer_shown": true
+    }));
+    print_value(&json!({
+        "ok": true,
+        "pid": viewer_pid,
+        "viewer": exe.display().to_string(),
+        "host_pipe": pipe_name,
+        "interactive": interactive,
+        "detached_legacy_host": detached_legacy_host
+    }));
     Ok(0)
 }
 

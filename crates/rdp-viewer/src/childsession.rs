@@ -17,30 +17,78 @@ use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
     FILE_SHARE_MODE, OPEN_EXISTING, ReadFile, WriteFile,
 };
+use windows::Win32::Foundation::{BOOL, HANDLE as WtsHandle};
 use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+use windows::Win32::System::RemoteDesktop::{
+    WTSEnableChildSessions, WTSGetChildSessionId, WTSIsChildSessionsEnabled, WTSLogoffSession,
+};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::PCWSTR;
 
-#[link(name = "wtsapi32")]
-extern "system" {
-    fn WTSEnableChildSessions(enable: i32) -> i32;
-    fn WTSIsChildSessionsEnabled(enabled: *mut i32) -> i32;
+type CreateChildSessionTransportFn = unsafe extern "system" fn(*mut u16, u32) -> i32;
+
+pub const NO_CHILD_SESSION_ID: u32 = u32::MAX;
+
+/// The child session attached to this console, if Windows reports one.
+pub fn child_session_id() -> Option<u32> {
+    let mut session_id = 0u32;
+    let ok = unsafe { WTSGetChildSessionId(&mut session_id) };
+    if ok.as_bool() && session_id != NO_CHILD_SESSION_ID && session_id != 0 {
+        Some(session_id)
+    } else {
+        None
+    }
 }
 
-type CreateChildSessionTransportFn = unsafe extern "system" fn(*mut u16, u32) -> i32;
+pub fn child_sessions_enabled() -> bool {
+    let mut enabled = BOOL(0);
+    let ok = unsafe { WTSIsChildSessionsEnabled(&mut enabled) };
+    ok.as_bool() && enabled.as_bool()
+}
+
+pub fn logoff_child_session(session_id: u32) -> Result<()> {
+    unsafe { WTSLogoffSession(WtsHandle::default(), session_id, true) }
+        .with_context(|| format!("WTSLogoffSession({session_id})"))
+}
+
+/// Create the child session when none exists. Existing sessions are reused so
+/// "start" never tears down a live desktop.
+pub fn start_child_session(
+    credential: Option<&ChildCredential>,
+    parent_session_id: u32,
+) -> Result<u32> {
+    if let Some(session_id) = child_session_id() {
+        return Ok(session_id);
+    }
+    let mut enabled = BOOL(0);
+    unsafe {
+        if WTSIsChildSessionsEnabled(&mut enabled) == BOOL(0) {
+            bail!("WTSIsChildSessionsEnabled failed");
+        }
+        if !enabled.as_bool() && WTSEnableChildSessions(BOOL(1)) == BOOL(0) {
+            bail!("child sessions are disabled and WTSEnableChildSessions failed (run `cua session setup` once)");
+        }
+    }
+    let session_id = create_headless_child_session(credential, 1, parent_session_id)
+        .context("create headless child session")?;
+    if session_id <= 0 {
+        bail!("child session creation returned session id {session_id}");
+    }
+    Ok(session_id as u32)
+}
 
 /// Creates the undocumented loopback transport used by Windows child sessions.
 /// This is the same primitive FreeRDP uses for `/connect-child-session`.
 pub fn create_child_session_transport() -> Result<Vec<u16>> {
-    let mut enabled = 0i32;
+    let mut enabled = BOOL(0);
     unsafe {
-        if WTSIsChildSessionsEnabled(&mut enabled) == 0 {
+        if WTSIsChildSessionsEnabled(&mut enabled) == BOOL(0) {
             bail!("WTSIsChildSessionsEnabled failed");
         }
     }
-    if enabled == 0 {
+    if !enabled.as_bool() {
         unsafe {
-            if WTSEnableChildSessions(1) == 0 {
+            if WTSEnableChildSessions(BOOL(1)) == BOOL(0) {
                 bail!(
                     "child sessions are disabled and WTSEnableChildSessions failed (run elevated once)"
                 );
@@ -387,7 +435,20 @@ extern "system" {
         flags: u32,
         credential: *mut *mut CredentialW,
     ) -> i32;
+    fn CredWriteW(credential: *const CredentialW, flags: u32) -> i32;
+    fn CredDeleteW(target_name: *const u16, type_: u32, flags: u32) -> i32;
     fn CredFree(buffer: *const c_void);
+}
+
+const CREDENTIAL_TARGET: &str = "cua-child-session";
+const CRED_TYPE_GENERIC: u32 = 1;
+const CRED_PERSIST_LOCAL_MACHINE: u32 = 2;
+const ERROR_NOT_FOUND: u32 = 1168;
+
+fn credential_target_wide() -> Vec<u16> {
+    let mut target: Vec<u16> = CREDENTIAL_TARGET.encode_utf16().collect();
+    target.push(0);
+    target
 }
 
 #[repr(C)]
@@ -501,11 +562,18 @@ pub struct ChildCredential {
 }
 
 pub fn load_child_credential() -> Option<ChildCredential> {
-    let target: Vec<u16> = "cua-child-session\0".encode_utf16().collect();
+    load_saved_child_credential().or_else(fallback_credential)
+}
+
+/// Reads only the credential saved by the viewer, without falling back to the
+/// current Windows account. The credential dialog uses this to decide whether
+/// to show "clear saved credential" and to prefill the account field.
+pub fn load_saved_child_credential() -> Option<ChildCredential> {
+    let target = credential_target_wide();
     let mut raw: *mut CredentialW = ptr::null_mut();
-    let ok = unsafe { CredReadW(target.as_ptr(), 1, 0, &mut raw) };
+    let ok = unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut raw) };
     if ok == 0 || raw.is_null() {
-        return fallback_credential();
+        return None;
     }
 
     let credential = unsafe { &*raw };
@@ -531,8 +599,8 @@ pub fn load_child_credential() -> Option<ChildCredential> {
 
     unsafe { CredFree(raw as *const c_void) };
 
-    if username.is_empty() {
-        return fallback_credential();
+    if username.is_empty() || password.is_empty() {
+        return None;
     }
 
     let (domain, username) = match username.split_once('\\') {
@@ -559,6 +627,62 @@ fn fallback_credential() -> Option<ChildCredential> {
         password: String::new(),
         domain: std::env::var("USERDOMAIN").ok().filter(|d| !d.is_empty()),
     })
+}
+
+/// Saves the automatic-logon secret in Windows Credential Manager, encrypted
+/// for the current Windows user. The password never goes through argv, pipes or
+/// logs, matching the old .NET CredentialStore.
+pub fn save_child_credential(username: &str, password: &str) -> Result<()> {
+    let username = username.trim();
+    if username.is_empty() || password.is_empty() {
+        bail!("account and password must not be empty");
+    }
+
+    let target = credential_target_wide();
+    let comment: Vec<u16> = "cua child session automatic logon"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let user: Vec<u16> = username.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut secret: Vec<u16> = password.encode_utf16().collect();
+    let blob_size = secret.len() * std::mem::size_of::<u16>();
+
+    let credential = CredentialW {
+        flags: 0,
+        type_: CRED_TYPE_GENERIC,
+        target_name: target.as_ptr() as *mut u16,
+        comment: comment.as_ptr() as *mut u16,
+        last_written: FILETIME::default(),
+        credential_blob_size: blob_size as u32,
+        credential_blob: secret.as_mut_ptr() as *mut u8,
+        persist: CRED_PERSIST_LOCAL_MACHINE,
+        attribute_count: 0,
+        attributes: ptr::null_mut(),
+        target_alias: ptr::null_mut(),
+        user_name: user.as_ptr() as *mut u16,
+    };
+
+    let ok = unsafe { CredWriteW(&credential, 0) };
+    for unit in secret.iter_mut() {
+        *unit = 0;
+    }
+    if ok == 0 {
+        let error = unsafe { windows::Win32::Foundation::GetLastError() };
+        bail!("CredWrite failed: {error:?}");
+    }
+    Ok(())
+}
+
+pub fn delete_child_credential() -> Result<()> {
+    let target = credential_target_wide();
+    let ok = unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) };
+    if ok == 0 {
+        let error = unsafe { windows::Win32::Foundation::GetLastError() };
+        if error.0 != ERROR_NOT_FOUND {
+            bail!("CredDelete failed: {error:?}");
+        }
+    }
+    Ok(())
 }
 
 fn wide_ptr_to_string(ptr: *const u16) -> Option<String> {

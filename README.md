@@ -65,6 +65,8 @@ cua session start --no-cursor                          # no fake cursor in the v
 cua session login                                      # optional: save Windows password for PIN/Hello logon
 cua session start --hide                               # background; no viewer
 cua session view                                       # reopen the viewer from the CLI (tray icon also works)
+cua viewer --width 1280 --height 800                  # native Rust viewer, no ActiveX; auto-starts the child agent
+cua viewer --interactive                              # start with keyboard/mouse control instead of read-only
 cua session takeover                                   # user takes over the mouse/keyboard
 cua child state --window Notepad                       # any normal command inside the child session
 cua child edge https://example.com                      # independent CuaEdge profile in the child session

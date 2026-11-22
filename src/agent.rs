@@ -129,6 +129,32 @@ fn handle_request(request: &Value, session_id: u32, session_tag: &str, data_dir:
         "ping" => json!({ "ok": true, "session_id": session_id, "agent": "cua" }),
         "stop" => json!({ "ok": true, "stopping": true }),
         "foreground" => foreground_window(),
+        "wgc_start" => {
+            let hwnd = request["hwnd"].as_i64().unwrap_or(0);
+            let fps = request["fps"].as_u64().unwrap_or(30).min(60) as u32;
+            match crate::wgc_shared::start(hwnd as isize, fps) {
+                Ok(info) => json!({
+                    "ok": true,
+                    "path": info.path,
+                    "width": info.width,
+                    "height": info.height,
+                    "origin": [info.origin_x, info.origin_y]
+                }),
+                Err(e) => json!({ "ok": false, "error": e.to_string(), "code": 1 }),
+            }
+        }
+        "wgc_stop" => {
+            crate::wgc_shared::stop();
+            json!({ "ok": true })
+        }
+        "open_edge" => match open_edge() {
+            Ok(pid) => json!({ "ok": true, "pid": pid }),
+            Err(e) => json!({ "ok": false, "error": e.to_string(), "code": 1 }),
+        },
+        "edge_status" => match edge_status() {
+            Ok(value) => value,
+            Err(e) => json!({ "ok": false, "error": e.to_string(), "code": 1 }),
+        },
         "exec" => {
             let argv: Vec<String> = request["argv"]
                 .as_array()
@@ -143,6 +169,42 @@ fn handle_request(request: &Value, session_id: u32, session_tag: &str, data_dir:
         }
         other => json!({ "ok": false, "error": format!("unknown op: {other}"), "code": 1 }),
     }
+}
+
+fn open_edge() -> Result<u32> {
+    let exe = std::env::current_exe()?;
+    let child = Command::new(exe)
+        .arg("edge")
+        .arg("--wait-ms")
+        .arg("20000")
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("spawn cua edge in child session")?;
+    Ok(child.id())
+}
+
+fn edge_status() -> Result<Value> {
+    let exe = std::env::current_exe()?;
+    let output = Command::new(exe)
+        .arg("edge")
+        .arg("--status")
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .context("run cua edge --status")?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut value: Value = serde_json::from_str(stdout.trim()).with_context(|| {
+        format!(
+            "edge status returned no JSON (stderr: {})",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+    })?;
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("ok".into(), json!(output.status.success()));
+    }
+    Ok(value)
 }
 
 fn foreground_window() -> Value {

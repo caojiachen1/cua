@@ -1,7 +1,11 @@
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::ptr;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -9,9 +13,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use ironrdp_pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags};
 use ironrdp_pdu::input::mouse::{MousePdu, PointerFlags};
+use serde_json::Value;
 use tracing::info;
 use windows::Win32::Foundation::{
-    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR,
@@ -19,49 +24,61 @@ use windows::Win32::Graphics::Dwm::{
     DWMWCP_ROUND, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, AlphaBlend, BLENDFUNCTION, BeginPaint, BI_RGB, BITMAPINFO,
-    BITMAPINFOHEADER, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLORONCOLOR,
+    AC_SRC_ALPHA, AC_SRC_OVER, AlphaBlend, BLENDFUNCTION, BeginPaint, BI_RGB, BITMAPINFO,    BITMAPINFOHEADER, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLORONCOLOR,
     ClientToScreen, CreateCompatibleBitmap,
-    CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateRoundRectRgn, CreateSolidBrush,
-    DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DeleteDC, DeleteObject, DrawTextW, EndPaint,
-    FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, FillRect, FillRgn, FrameRgn, GetMonitorInfoW, HALFTONE,
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush,
+    DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint,
+    FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, FillRect, FillRgn, FrameRgn, GetMonitorInfoW,
+    GetTextExtentPoint32W, HALFTONE, SetDIBitsToDevice,
     HBRUSH, HDC, HFONT, HGDIOBJ, HBITMAP, InvalidateRect, IntersectClipRect,
     MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, OUT_DEFAULT_PRECIS,
-    PAINTSTRUCT, SRCCOPY, SaveDC, RestoreDC,
+    PAINTSTRUCT, SRCCOPY, SaveDC, RestoreDC, PS_SOLID,
     SelectObject, SetBkMode, SetStretchBltMode, SetTextColor, StretchDIBits, TRANSPARENT,
-    ScreenToClient, UpdateWindow,
+    ScreenToClient, UpdateWindow, SetWindowRgn,
 };
+use windows::Win32::Media::timeBeginPeriod;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Shell::{
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW, Shell_NotifyIconW,
+};
 use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, GetDpiForWindow,
     SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, MapVirtualKeyW, ReleaseCapture, SetFocus, MAPVK_VK_TO_VSC_EX, VK_CONTROL,
-    VK_ESCAPE, VK_F11, VK_F4, VK_SHIFT,
+    GetAsyncKeyState, GetKeyState, MapVirtualKeyW, ReleaseCapture, SetCapture, SetFocus,
+    TrackMouseEvent, TRACKMOUSEEVENT, TME_LEAVE,
+    MAPVK_VK_TO_VSC_EX, VK_CAPITAL, VK_CONTROL, VK_ESCAPE, VK_F11, VK_F4, VK_SHIFT,
 };
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, DefWindowProcW,
-    DestroyWindow, DispatchMessageW, DI_NORMAL, DrawIconEx, GWLP_USERDATA,
-    GetClientRect, GetMessageW, GetSystemMetrics, GetWindowRect,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW,
+    CS_VREDRAW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, DI_NORMAL,
+    DrawIconEx, GWLP_USERDATA, GetClientRect, GetMessageW, GetSystemMetrics, GetWindowRect,
     GetWindowLongPtrW, GetCursorPos, GWL_STYLE, HCURSOR, HICON, HTCLIENT, HTCAPTION,
     HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
-    HWND_NOTOPMOST,
-    HWND_TOP, HWND_TOPMOST, ICON_BIG, IsZoomed,
+    HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, ICON_BIG, IsIconic, IsWindowVisible, IsZoomed,
     ICON_SMALL, IDC_ARROW, IMAGE_ICON, KillTimer, LR_SHARED, LoadCursorW, LoadImageW,
-    MINMAXINFO, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-    SM_CXICON, SM_CXSCREEN, SM_CXSMICON,
-    SM_CYSCREEN, SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    MF_CHECKED, MF_GRAYED, MF_OWNERDRAW, MF_STRING, MINMAXINFO, MSG,
+    MIM_BACKGROUND, MIM_APPLYTOSUBMENUS, MENUINFO, SetMenuInfo,
+    MessageBoxW, MB_YESNO, MB_ICONWARNING, MB_DEFBUTTON2, IDYES,
+    FindWindowW, PostMessageW,
+    PostQuitMessage, RegisterClassW, SetForegroundWindow, SM_CXICON, SM_CXSCREEN,
+    SM_CXSMICON, SM_CYSCREEN, SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    SW_SHOWNORMAL,
     SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TranslateMessage, WM_CLOSE,
-    WM_CREATE, WM_DESTROY, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
+    SystemParametersInfoW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenuEx, TranslateMessage, WM_CLOSE,
+    WM_CREATE, WM_CAPTURECHANGED, WM_DESTROY, WM_DPICHANGED,
+    WM_DRAWITEM, WM_MEASUREITEM, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
     WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE,
     WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_NCCREATE, WM_NCDESTROY, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT,
     WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON,
-    WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW,
+    WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_SYSCOMMAND, WM_TIMER, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW,
+    WM_SIZING, WM_EXITSIZEMOVE,
     WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
@@ -70,44 +87,128 @@ use crate::childsession::{
     ChildCredential, PipeCloser, create_child_session_transport, load_child_credential,
     open_child_session_pipe,
 };
-use crate::appfocus::AppFocusWatcher;
-use crate::rdp::{DirtyRect, FocusRect, Frame, InputCommand, RdpEvent, RdpHandle};
+use crate::appfocus::{AppFocusWatcher, WgcStream};
+use crate::wgc::{WgcFrame, WgcReader};
+use crate::rdp::{DirtyRect, FocusRect, Frame, InputCommand, RdpCodec, RdpEvent, RdpHandle, WM_APP_FRAME};
+use crate::hostpipe::{HostCommand, HostPipeHandle};
+use crate::cursorpipe::CursorPipeHandle;
 
-pub const APP_TITLE: &str = "CUA Local Session";
+pub const APP_TITLE: &str = "Cua 观察窗";
 
-fn windowed_style() -> WINDOW_STYLE {
-    WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU
+fn wgc_log(message: &str) {
+    use std::io::Write;
+    let path = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("cua")
+        .join("viewer-wgc.log");
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(
+            file,
+            "{} {message}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+        );
+    }
 }
 
-const HEADER_H: i32 = 64;
-const FOOTER_H: i32 = 28;
+fn windowed_style() -> WINDOW_STYLE {
+    // No WS_THICKFRAME: the shell paints a light 1px sizing frame around a
+    // thick-frame window even when the caption is dark, and that is the white
+    // outline around the picture-in-picture. Edge resizing is handled in
+    // WM_NCLBUTTONDOWN / WM_MOUSEMOVE instead.
+    WS_POPUP | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU
+}
+
+const HEADER_H: i32 = 32;
+const FOOTER_H: i32 = 26;
 const CONTENT_CHROME_H: i32 = HEADER_H + FOOTER_H;
-const MIN_CLIENT_W: i32 = 900;
-const MIN_CLIENT_H: i32 = 500;
+const MIN_CLIENT_W: i32 = 720;
+const MIN_CLIENT_H: i32 = 480;
+// Keep this clear of WM_APP_FRAME (0x8001), which the RDP client posts for
+// every frame. Sharing that value made Explorer's tray callbacks land in the
+// frame handler, so right-clicking the tray icon never opened the menu.
+const WM_TRAY: u32 = 0x8003;
+const WM_TRAY_REFRESH: u32 = 0x8002;
+const TRAY_MENU_SCALE: f32 = 0.92;
+
+#[repr(C)]
+struct MenuMeasureItem {
+    ctl_type: u32,
+    ctl_id: u32,
+    item_id: u32,
+    item_width: u32,
+    item_height: u32,
+    item_data: usize,
+}
+
+#[repr(C)]
+struct MenuDrawItem {
+    ctl_type: u32,
+    ctl_id: u32,
+    item_id: u32,
+    item_action: u32,
+    item_state: u32,
+    hwnd_item: HWND,
+    hdc: HDC,
+    rc_item: RECT,
+    item_data: usize,
+}
+
+const ODS_SELECTED: u32 = 0x0001;
+const ODS_GRAYED: u32 = 0x0002;
+const ODS_DISABLED: u32 = 0x0004;
+const ODS_CHECKED: u32 = 0x0008;
 
 #[derive(Clone, Debug)]
 pub struct Args {
     pub width: u16,
     pub height: u16,
+    pub window_width: i32,
+    pub window_height: i32,
+    pub scale_factor: u32,
     pub title: String,
     pub pipe: Option<Vec<u16>>,
     pub username: Option<String>,
     pub password: Option<String>,
     pub domain: Option<String>,
     pub read_only: bool,
+    pub codec: RdpCodec,
+    pub host_pipe: Option<String>,
+    pub data_dir: Option<PathBuf>,
+    pub window_width_explicit: bool,
+    pub codec_explicit: bool,
+    pub start_maximized: bool,
+    pub fit_desktop_to_window: bool,
 }
 
 impl Args {
     pub fn parse() -> Result<Self> {
         let mut args = Self {
-            width: 1280,
-            height: 800,
+            width: 0,
+            height: 0,
+            window_width: 1280,
+            window_height: 900,
+            scale_factor: 100,
             title: APP_TITLE.to_owned(),
             pipe: None,
             username: None,
             password: None,
             domain: None,
             read_only: false,
+            codec: RdpCodec::Clear,
+            host_pipe: None,
+            data_dir: None,
+            window_width_explicit: false,
+            codec_explicit: false,
+            start_maximized: true,
+            fit_desktop_to_window: true,
         };
 
         let mut iter = std::env::args().skip(1);
@@ -126,6 +227,21 @@ impl Args {
                         .context("missing value for --height")?
                         .parse()
                         .context("invalid --height")?;
+                }
+                "--window-width" => {
+                    args.window_width = iter
+                        .next()
+                        .context("missing value for --window-width")?
+                        .parse()
+                        .context("invalid --window-width")?;
+                    args.window_width_explicit = true;
+                }
+                "--window-height" => {
+                    args.window_height = iter
+                        .next()
+                        .context("missing value for --window-height")?
+                        .parse()
+                        .context("invalid --window-height")?;
                 }
                 "--title" => {
                     args.title = iter.next().context("missing value for --title")?;
@@ -146,16 +262,43 @@ impl Args {
                 "--read-only" => {
                     args.read_only = true;
                 }
+                "--host-pipe" => {
+                    args.host_pipe = Some(iter.next().context("missing value for --host-pipe")?);
+                }
+                "--data-dir" => {
+                    args.data_dir = Some(PathBuf::from(
+                        iter.next().context("missing value for --data-dir")?,
+                    ));
+                }
+                "--codec" => {
+                    let value = iter.next().context("missing value for --codec")?;
+                    args.codec = RdpCodec::parse(&value)
+                        .ok_or_else(|| anyhow!("invalid --codec (expected clear or smooth): {value}"))?;
+                    args.codec_explicit = true;
+                }
+                "--no-maximize" | "--windowed" => {
+                    args.start_maximized = false;
+                }
+                "--keep-desktop" => {
+                    args.fit_desktop_to_window = false;
+                }
                 "--help" | "-h" => {
                     println!(
                         "{APP_TITLE}\n\n\
-                         --width <px>       remote desktop width (default 1280)\n\
-                         --height <px>      remote desktop height (default 800)\n\
+                         --width <px>       remote desktop width (default: console width)\n\
+                         --height <px>      remote desktop height (default: console height)\n\
+                         --no-maximize      start as a restored window instead of maximized\n\
+                         --keep-desktop     do not fit the remote desktop to the window content\n\
+                         --window-width <px>  viewer window width (default 1280)\n\
+                         --window-height <px> viewer window height (default 900)\n\
                          --title <text>     window title\n\
                          --pipe <path>      attach to an existing child-session pipe\n\
                          --username <name>  override child-session credential\n\
                          --password <pass>  override child-session credential\n\
                          --domain <domain>  override credential domain\n\
+                         --host-pipe <name> named pipe used by `cua session ...`\n\
+                         --data-dir <path>  directory holding session.json\n\
+                         --codec <mode>     clear (H.264 4:4:4, default) or smooth (RemoteFX 60 fps)\n\
                          --read-only        observe without sending mouse or keyboard"
                     );
                     std::process::exit(0);
@@ -164,9 +307,33 @@ impl Args {
             }
         }
 
+        if !args.codec_explicit {
+            if let Some(codec) = load_viewer_codec() {
+                args.codec = codec;
+            }
+        }
+
+        if args.width == 0 || args.height == 0 {
+            // No explicit remote size: mirror the console session exactly. The
+            // window stays smaller and letterboxes the frame, but the child
+            // desktop itself must be the real panel resolution or apps render
+            // at half size.
+            let (width, height) = unsafe {
+                (
+                    GetSystemMetrics(SM_CXSCREEN).max(640),
+                    GetSystemMetrics(SM_CYSCREEN).max(480),
+                )
+            };
+            args.width = width as u16;
+            args.height = height as u16;
+        }
         if args.width < 640 || args.height < 480 {
             bail!("desktop size must be at least 640x480");
         }
+        let dpi = unsafe { GetDpiForSystem() }.max(96);
+        args.scale_factor = ((u32::from(dpi) * 100 + 48) / 96).clamp(100, 500);
+        args.window_width = args.window_width.clamp(MIN_CLIENT_W, 4096);
+        args.window_height = args.window_height.clamp(MIN_CLIENT_H, 4096);
         Ok(args)
     }
 
@@ -194,10 +361,18 @@ impl Args {
 pub fn run(args: Args) -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        // Without this the default 15.6 ms timer coalescing turns the 4 ms
+        // WM_TIMER used for mouse sampling into a 15 ms tick. That alone adds
+        // more input latency than the whole RDP transport.
+        let _ = timeBeginPeriod(1);
     }
 
-    let window_width = args.width as i32;
-    let window_height = args.height as i32;
+    let window_width = args.window_width;
+    let window_height = args.window_height;
+    let window_width_explicit = args.window_width_explicit;
+    let remote_width = i32::from(args.width).max(1);
+    let remote_height = i32::from(args.height).max(1);
+    force_dark_menu_theme();
     let app = Box::new(ViewerApp::new(args));
     let app_ptr = Box::into_raw(app);
 
@@ -242,11 +417,48 @@ pub fn run(args: Args) -> Result<()> {
         let work_height = (work.bottom - work.top).max(MIN_CLIENT_H);
         let fitted_width = outer_width.min(work_width);
         let fitted_height = outer_height.min(work_height);
-        let x = work.left + (work_width - fitted_width) / 2;
-        let y = work.top + (work_height - fitted_height) / 2;
+        let saved = load_viewer_geometry();
+        let (x, y, fitted_width, fitted_height) = if let Some((sx, sy, sw, sh)) = saved {
+            let width = sw.clamp(MIN_CLIENT_W, work_width);
+            // The window is WS_POPUP: outer == client. Earlier builds added
+            // CONTENT_CHROME_H here, which grew the window by 82px on every
+            // restart. The geometry file stores the window size directly.
+            let height = sh.clamp(MIN_CLIENT_H, work_height);
+            let x = sx.clamp(work.left, (work.right - width).max(work.left));
+            let y = sy.clamp(work.top, (work.bottom - height).max(work.top));
+            (x, y, width, height)
+        } else if window_width_explicit {
+            (
+                work.left + (work_width - fitted_width) / 2,
+                work.top + (work_height - fitted_height) / 2,
+                fitted_width,
+                fitted_height,
+            )
+        } else {
+            // Same first-run geometry as HostForm.DefaultPipBounds: 28% of the
+            // work area width, child aspect ratio, bottom-right margin.
+            let width = ((work_width as f32 * 0.28).round() as i32)
+                .max(720)
+                .min(work_width - 16);
+            let height = ((width as f32 * remote_height as f32 / remote_width as f32).round()
+                as i32
+                + CONTENT_CHROME_H)
+                .max(MIN_CLIENT_H)
+                .min(work_height);
+            let margin = 24;
+            (
+                (work.right - width - margin).max(work.left + margin),
+                (work.bottom - height - margin).max(work.top + margin),
+                width,
+                height,
+            )
+        };
 
         let hwnd = CreateWindowExW(
-            WINDOW_EX_STYLE(0x0000_0100), // WS_EX_APPWINDOW: keep it in taskbar/Alt+Tab
+            // WS_EX_APPWINDOW: the viewer is a normal top-level app, so
+            // Windows gives it a taskbar button and Alt+Tab entry whenever it
+            // is visible. Closing still parks it in the tray.
+            WINDOW_EX_STYLE(0x0001_0000),
             class_name,
             PCWSTR::from_raw(wide(&APP_TITLE).as_ptr()),
             windowed_style() | WS_VISIBLE,
@@ -261,18 +473,16 @@ pub fn run(args: Args) -> Result<()> {
         )
         .context("CreateWindowExW")?;
 
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        if (*app_ptr).always_on_top {
-            let _ = SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-        }
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOP,
+            x,
+            y,
+            fitted_width,
+            fitted_height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
         let _ = UpdateWindow(hwnd);
 
         let small_icon = app_icon(instance, GetSystemMetrics(SM_CXSMICON));
@@ -295,11 +505,28 @@ pub fn run(args: Args) -> Result<()> {
         }
 
         if let Some(app) = app_from_window(hwnd) {
+            app.init_tray();
+            app.start_host_pipe();
+            if app.args.start_maximized {
+                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+            }
+            // The maximized client is the only size that can be shown 1:1 on
+            // this monitor. Header/footer are part of the window, so the RDP
+            // desktop is the client content, not the raw monitor size.
+            app.update_scale();
+            if app.args.fit_desktop_to_window {
+                if let Some(content) = app.content_rect() {
+                    let width = (content.right - content.left).clamp(640, 8192);
+                    let height = (content.bottom - content.top).clamp(480, 8192);
+                    app.args.width = (width & !1) as u16;
+                    app.args.height = (height & !1) as u16;
+                }
+            }
             if let Err(error) = app.start_rdp() {
                 app.set_error(format!("{error:#}"));
                 let _ = InvalidateRect(hwnd, None, false);
             }
-            let _ = SetTimer(hwnd, 1, 16, None);
+            let _ = SetTimer(hwnd, 1, 2, None);
         }
 
         let mut msg = MSG::default();
@@ -326,18 +553,32 @@ struct ViewerApp {
     fps: f32,
     last_fps_at: Instant,
     frames_since: u32,
+    rx_fps: f32,
+    last_rx_fps_at: Instant,
+    frames_rx_since: u32,
+    last_frame_age_ms: u64,
+    paint_us: u64,
+    wgc_fps: f32,
+    wgc_fps_at: Instant,
+    wgc_frames_since: u32,
     dpi: u32,
+    ui_scale: f32,
     font_title: HFONT,
     font_body: HFONT,
     font_small: HFONT,
+    font_menu: HFONT,
     font_tiny: HFONT,
+    font_icon: HFONT,
     back_dc: HDC,
     back_bmp: HBITMAP,
     back_old: HGDIOBJ,
     back_width: i32,
     back_height: i32,
     pressed_keys: HashSet<u16>,
+    vnc_pressed: HashSet<u32>,
     last_mouse: Option<(u16, u16)>,
+    pending_move: Option<(u16, u16)>,
+    last_move_sent: Instant,
     pointer_bitmap: Option<Arc<ironrdp_graphics::pointer::DecodedPointer>>,
     pointer_dc: HDC,
     pointer_bmp: HBITMAP,
@@ -353,25 +594,86 @@ struct ViewerApp {
     right_down: bool,
     middle_down: bool,
     always_on_top: bool,
+    /// Bounds of the picture-in-picture window before it was maximized. A
+    /// popup window has no normal placement, so SW_RESTORE otherwise falls
+    /// back to a Windows default size and destroys the saved geometry.
+    pip_bounds: Option<RECT>,
+    resize_hit: Option<u32>,
+    resize_origin: Option<(i32, i32, RECT)>,
+    tray_added: bool,
     app_mode: bool,
     app_focus: Option<FocusRect>,
     app_watcher: Option<AppFocusWatcher>,
     app_message: Option<String>,
     app_error: Option<String>,
+    read_only_before_app: bool,
+    shield: bool,
+    shield_at: Instant,
+    wgc_reader: Option<WgcReader>,
+    wgc_frame: Option<WgcFrame>,
+    wgc_stream: Option<WgcStream>,
+    wgc_error: Option<String>,
+    wgc_starting: bool,
+    wgc_request: u64,
+    wgc_target: Option<isize>,
+    session_id: Option<u32>,
+    owned_session: Option<u32>,
+    session_busy: bool,
+    view_mode: ViewMode,
+    rdp_frame: Option<Frame>,
+    vnc_frame: Option<Frame>,
+    vnc: Option<crate::vnc::VncHandle>,
+    vnc_status: Option<String>,
+    credential_user: Option<String>,
+    credential_saved: bool,
+    headless_auto_disable: bool,
+    gfx_label: String,
     hover_action: Option<HeaderAction>,
     settings_open: bool,
     settings_hover: Option<SettingsAction>,
+    settings_notice: Option<String>,
+    settings_position: Option<(i32, i32)>,
+    settings_drag: Option<SettingsDrag>,
+    mouse_inside: bool,
+    mouse_local: Option<(i32, i32)>,
+    tracking_leave: bool,
+    edge_status: String,
     is_fullscreen: bool,
     windowed_rect: RECT,
     windowed_style: u32,
     started_at: Instant,
+    host_pipe: Option<HostPipeHandle>,
+    host_cmd_rx: Option<Receiver<HostCommand>>,
+    host_pipe_name: String,
+    last_state_write: Instant,
+    viewer_shown: bool,
+    agent_cursor: Option<(i32, i32)>,
+    agent_cursor_click_at: Option<Instant>,
+    agent_cursor_last_at: Option<Instant>,
+    agent_cursor_events: u64,
+    agent_ready: bool,
+    agent_session: Option<u32>,
+    cursor_pipe: Option<CursorPipeHandle>,
+    cursor_pipe_session: Option<u32>,
+    reconnect_at: Option<Instant>,
+    reconnect_attempts: u32,
+    vnc_fallback_tried: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ViewMode {
+    Rdp,
+    Vnc,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HeaderAction {
     TakeControl,
+    ReleaseControl,
     Pin,
     AppOnly,
+    Mode,
+    Edge,
     Fit,
     Settings,
     Minimize,
@@ -381,19 +683,47 @@ enum HeaderAction {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingsAction {
-    Control,
-    Pin,
-    AppOnly,
-    Fit,
-    Fullscreen,
-    Reconnect,
-    Close,
+    OpenEdge,
+    RefreshEdge,
+    BackupEdge,
+    DeleteEdge,
+    CodecClear,
+    CodecSmooth,
+    TakeControl,
+    ReleaseControl,
+    HideToTray,
+    Credentials,
+    StartSession,
+    RestartSession,
+    LogoffSession,
+    ExitViewer,
+    CloseWindow,
+    Headless,
     Dismiss,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SettingsDrag {
+    start_x: i32,
+    start_y: i32,
+    panel_left: i32,
+    panel_top: i32,
 }
 
 impl ViewerApp {
     fn new(args: Args) -> Self {
         let (event_tx, event_rx) = mpsc::channel();
+        let saved_credential = crate::childsession::load_saved_child_credential();
+        let credential_saved = saved_credential.is_some();
+        let credential_user = saved_credential
+            .map(|credential| credential.username)
+            .or_else(|| args.credential().map(|credential| credential.username));
+        let session_id = crate::appfocus::session_id().ok();
+        let owned_session = session_id.filter(|id| session_state_owned(*id));
+        let host_pipe_name = args
+            .host_pipe
+            .clone()
+            .unwrap_or_else(|| format!("cua-session-viewer-{}", std::process::id()));
         Self {
             hwnd: HWND::default(),
             args,
@@ -408,18 +738,32 @@ impl ViewerApp {
             fps: 0.0,
             last_fps_at: Instant::now(),
             frames_since: 0,
+            rx_fps: 0.0,
+            last_rx_fps_at: Instant::now(),
+            frames_rx_since: 0,
+            last_frame_age_ms: 0,
+            paint_us: 0,
+            wgc_fps: 0.0,
+            wgc_fps_at: Instant::now(),
+            wgc_frames_since: 0,
             dpi: 96,
+            ui_scale: 1.0,
             font_title: HFONT(ptr::null_mut()),
             font_body: HFONT(ptr::null_mut()),
             font_small: HFONT(ptr::null_mut()),
+            font_menu: HFONT(ptr::null_mut()),
             font_tiny: HFONT(ptr::null_mut()),
+            font_icon: HFONT(ptr::null_mut()),
             back_dc: HDC(ptr::null_mut()),
             back_bmp: HBITMAP(ptr::null_mut()),
             back_old: HGDIOBJ(ptr::null_mut()),
             back_width: 0,
             back_height: 0,
             pressed_keys: HashSet::new(),
+            vnc_pressed: HashSet::new(),
             last_mouse: None,
+            pending_move: None,
+            last_move_sent: Instant::now() - Duration::from_secs(1),
             pointer_bitmap: None,
             pointer_dc: HDC(ptr::null_mut()),
             pointer_bmp: HBITMAP(ptr::null_mut()),
@@ -434,20 +778,776 @@ impl ViewerApp {
             left_down: false,
             right_down: false,
             middle_down: false,
-            always_on_top: true,
+            always_on_top: false,
+            pip_bounds: None,
+            resize_hit: None,
+            resize_origin: None,
+            tray_added: false,
             app_mode: false,
             app_focus: None,
             app_watcher: None,
             app_message: None,
             app_error: None,
+            read_only_before_app: false,
+            shield: false,
+            shield_at: Instant::now(),
+            wgc_reader: None,
+            wgc_frame: None,
+            wgc_stream: None,
+            wgc_error: None,
+            wgc_starting: false,
+            wgc_request: 0,
+            wgc_target: None,
+            session_id,
+            owned_session,
+            session_busy: false,
+            view_mode: ViewMode::Rdp,
+            rdp_frame: None,
+            vnc_frame: None,
+            vnc: None,
+            vnc_status: None,
+            credential_user,
+            credential_saved,
+            headless_auto_disable: read_headless_setting(),
+            gfx_label: String::new(),
             hover_action: None,
             settings_open: false,
             settings_hover: None,
+            settings_notice: None,
+            settings_position: None,
+            settings_drag: None,
+            mouse_inside: false,
+            mouse_local: None,
+            tracking_leave: false,
+            edge_status: "浏览器状态：尚未读取".to_owned(),
             is_fullscreen: false,
             windowed_rect: RECT::default(),
             windowed_style: windowed_style().0,
             started_at: Instant::now(),
+            host_pipe: None,
+            host_cmd_rx: None,
+            host_pipe_name,
+            last_state_write: Instant::now() - Duration::from_secs(5),
+            viewer_shown: true,
+            agent_cursor: None,
+            agent_cursor_click_at: None,
+            agent_cursor_last_at: None,
+            agent_cursor_events: 0,
+            agent_ready: false,
+            agent_session: None,
+            cursor_pipe: None,
+            cursor_pipe_session: None,
+            reconnect_at: None,
+            reconnect_attempts: 0,
+            vnc_fallback_tried: false,
         }
+    }
+
+    fn start_host_pipe(&mut self) {
+        if self.host_pipe.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let initial = serde_json::json!({
+            "host_pid": std::process::id(),
+            "host_pipe": self.host_pipe_name,
+            "view_only": self.args.read_only,
+            "width": self.args.width,
+            "height": self.args.height,
+            "scale": self.args.scale_factor,
+            "viewer_visible": true,
+            "viewer_shown": true,
+            "viewer_mode": if self.view_mode == ViewMode::Vnc { "vnc" } else { "rdp" },
+        });
+        match crate::hostpipe::start(
+            self.host_pipe_name.clone(),
+            self.data_dir(),
+            initial,
+            tx,
+        ) {
+            Ok(pipe) => {
+                self.host_pipe = Some(pipe);
+                self.host_cmd_rx = Some(rx);
+                self.sync_host_state(true);
+            }
+            Err(error) => {
+                tracing::warn!(?error, "start host pipe");
+            }
+        }
+    }
+
+    fn data_dir(&self) -> PathBuf {
+        self.args.data_dir.clone().unwrap_or_else(|| {
+            std::env::var_os("LOCALAPPDATA")
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir)
+                .join("cua")
+        })
+    }
+
+    fn sync_host_state(&mut self, force: bool) {
+        let Some(pipe) = &self.host_pipe else { return };
+        if !force && self.last_state_write.elapsed() < Duration::from_millis(800) {
+            return;
+        }
+        self.last_state_write = Instant::now();
+        let mut outer = RECT::default();
+        let _ = unsafe { GetWindowRect(self.hwnd, &mut outer) };
+        let session_id = self.session_id.or_else(crate::childsession::child_session_id);
+        let frame = self.frame.as_ref();
+        let width = frame.map(|f| f.width()).unwrap_or(self.args.width);
+        let height = frame.map(|f| f.height()).unwrap_or(self.args.height);
+        let (input_latency_us, bitmap_copy_us) = frame
+            .map(|f| {
+                (
+                    f.surface.input_latency_us(),
+                    f.surface.bitmap_copy_us(),
+                )
+            })
+            .unwrap_or((0, 0));
+        let cursor_idle_ms = self
+            .agent_cursor_last_at
+            .map(|at| at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64)
+            .unwrap_or(0);
+        let cursor_visible = self.agent_cursor.is_some()
+            && cursor_idle_ms < 8_000
+            && unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() };
+        let mut state = serde_json::json!({
+            "host_pid": std::process::id(),
+            "host_pipe": self.host_pipe_name,
+            "host_alive": true,
+            "schema": "cua-session-v1",
+            "view_only": self.args.read_only,
+            "width": width,
+            "height": height,
+            "scale": self.args.scale_factor,
+            "viewer_visible": unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() },
+            "viewer_shown": self.viewer_shown,
+            "viewer_maximized": unsafe { IsZoomed(self.hwnd).as_bool() },
+            "viewer_x": outer.left,
+            "viewer_y": outer.top,
+            "viewer_width": outer.right - outer.left,
+            "viewer_height": outer.bottom - outer.top,
+            "viewer_mode": if self.view_mode == ViewMode::Vnc { "vnc" } else { "rdp" },
+            "codec": self.args.codec.as_str(),
+            "settings_open": self.settings_open,
+            "read_only": self.args.read_only,
+            "connected": self.connected,
+            "fps": self.fps,
+            "rx_fps": self.rx_fps,
+            "frame_age_ms": self.last_frame_age_ms,
+            "paint_us": self.paint_us,
+            "input_latency_us": input_latency_us,
+            "bitmap_copy_us": bitmap_copy_us,
+            "credential_saved": self.credential_saved,
+            "headless": self.headless_auto_disable,
+            "cursor_overlay": true,
+            "cursor_events": self.agent_cursor_events,
+            "cursor_visible": cursor_visible,
+            "cursor_idle_ms": cursor_idle_ms,
+            "cursor_pipe": if session_id.is_some() {
+                format!("cua-cursor-{}", session_id.unwrap_or_default())
+            } else {
+                String::new()
+            },
+            "last_error": self.error.clone().unwrap_or_default(),
+            "updated_at": std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        });
+        if let Some(session_id) = session_id {
+            state["child_session_id"] = serde_json::json!(session_id);
+            state["remote_session"] = serde_json::json!(session_id);
+            state["agent_pipe"] = serde_json::json!(format!("cua-child-agent-{session_id}"));
+            state["agent_ready"] = serde_json::json!(self.agent_ready);
+        }
+        if let Some(user) = &self.credential_user {
+            state["credential_user"] = serde_json::json!(user);
+        }
+        pipe.update(state);
+    }
+
+    fn process_host_commands(&mut self) {
+        loop {
+            let command = self
+                .host_cmd_rx
+                .as_ref()
+                .and_then(|rx| rx.try_recv().ok());
+            let Some(command) = command else { break };
+            match command {
+                HostCommand::View { view_only } => {
+                    self.args.read_only = view_only;
+                    self.show_viewer();
+                    self.viewer_shown = true;
+                }
+                HostCommand::Hide => self.hide_to_tray(),
+                HostCommand::Takeover => {
+                    self.show_viewer();
+                    if self.args.read_only {
+                        self.toggle_control();
+                    }
+                }
+                HostCommand::Release => {
+                    if !self.args.read_only {
+                        self.toggle_control();
+                    }
+                }
+                HostCommand::VncChild => {
+                    self.show_viewer();
+                    self.switch_view_mode(ViewMode::Vnc);
+                }
+                HostCommand::Stop => {
+                    self.hide_to_tray();
+                    self.logoff_current_session(true);
+                }
+            }
+            self.sync_host_state(true);
+        }
+    }
+
+    fn init_tray(&mut self) {
+        if self.tray_added {
+            return;
+        }
+        unsafe {
+            let Ok(module) = GetModuleHandleW(None) else {
+                return;
+            };
+            let instance = HINSTANCE(module.0);
+            let icon = app_icon(instance, GetSystemMetrics(SM_CXSMICON));
+            if icon.is_invalid() {
+                return;
+            }
+            let mut data = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: self.hwnd,
+                uID: 1,
+                uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+                uCallbackMessage: WM_TRAY,
+                hIcon: icon,
+                ..Default::default()
+            };
+            write_wide_tip(&mut data.szTip, &self.tray_text());
+            self.tray_added = Shell_NotifyIconW(NIM_ADD, &data).as_bool();
+            if self.tray_added {
+                // Windows 11 parks new icons in the overflow area; say once
+                // where the viewer went instead of letting "no tray icon" be
+                // a mystery. Failure is harmless.
+                let mut balloon = NOTIFYICONDATAW {
+                    cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                    hWnd: self.hwnd,
+                    uID: 1,
+                    uFlags: NIF_INFO,
+                    dwInfoFlags: NIIF_INFO,
+                    ..Default::default()
+                };
+                balloon.Anonymous.uTimeout = 5000;
+                write_wide_tip(&mut balloon.szInfoTitle, "cua 子会话");
+                write_wide_tip(
+                    &mut balloon.szInfo,
+                    "关掉观察窗只会隐藏到托盘（Windows 11 在 ^ 溢出区），子会话继续运行；双击托盘图标可恢复。",
+                );
+                let _ = Shell_NotifyIconW(NIM_MODIFY, &balloon);
+                // NotifyIconSettings is written by Explorer only after NIM_ADD
+                // returns, so the entry cannot be promoted synchronously. Wait
+                // for it, promote it, then re-register so the icon moves out of
+                // the Windows 11 overflow area immediately.
+                let hwnd_raw = self.hwnd.0 as usize;
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(1200));
+                    promote_tray_icon();
+                    let hwnd = HWND(hwnd_raw as *mut _);
+                    let _ = unsafe {
+                        PostMessageW(hwnd, WM_TRAY_REFRESH, WPARAM(0), LPARAM(0))
+                    };
+                });
+            }
+        }
+    }
+
+    fn tray_text(&self) -> String {
+        format!(
+            "cua child session · session {} · {}",
+            self.session_id
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| "—".to_owned()),
+            if self.args.read_only {
+                "view only"
+            } else {
+                "user control"
+            }
+        )
+    }
+
+    fn refresh_tray_icon(&mut self) {
+        if !self.tray_added {
+            return;
+        }
+        unsafe {
+            let mut data = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: self.hwnd,
+                uID: 1,
+                ..Default::default()
+            };
+            let _ = Shell_NotifyIconW(NIM_DELETE, &data);
+            let Ok(module) = GetModuleHandleW(None) else {
+                self.tray_added = false;
+                return;
+            };
+            let icon = app_icon(HINSTANCE(module.0), GetSystemMetrics(SM_CXSMICON));
+            if icon.is_invalid() {
+                self.tray_added = false;
+                return;
+            }
+            let mut data = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: self.hwnd,
+                uID: 1,
+                uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+                uCallbackMessage: WM_TRAY,
+                hIcon: icon,
+                ..Default::default()
+            };
+            write_wide_tip(&mut data.szTip, &self.tray_text());
+            self.tray_added = Shell_NotifyIconW(NIM_ADD, &data).as_bool();
+        }
+    }
+
+    fn update_tray(&mut self) {
+        if !self.tray_added {
+            return;
+        }
+        unsafe {
+            let mut data = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: self.hwnd,
+                uID: 1,
+                uFlags: NIF_TIP,
+                ..Default::default()
+            };
+            write_wide_tip(&mut data.szTip, &self.tray_text());
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+        }
+    }
+
+    fn remove_tray(&mut self) {
+        if !self.tray_added {
+            return;
+        }
+        unsafe {
+            let data = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: self.hwnd,
+                uID: 1,
+                ..Default::default()
+            };
+            let _ = Shell_NotifyIconW(NIM_DELETE, &data);
+        }
+        self.tray_added = false;
+    }
+
+    fn show_viewer(&mut self) {
+        unsafe {
+            if IsIconic(self.hwnd).as_bool() {
+                let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(self.hwnd, SW_SHOW);
+            }
+            let _ = SetForegroundWindow(self.hwnd);
+        }
+        let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
+    }
+
+    fn hide_to_tray(&mut self) {
+        self.mouse_inside = false;
+        self.mouse_local = None;
+        self.tracking_leave = false;
+        self.cursor_rect = None;
+        let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+    }
+
+    fn show_tray_menu(&mut self) {
+        unsafe {
+            let Ok(menu) = CreatePopupMenu() else {
+                return;
+            };
+            let mut add = |flags, id: u32| {
+                let _ = AppendMenuW(
+                    menu,
+                    flags | MF_OWNERDRAW,
+                    id as usize,
+                    PCWSTR::null(),
+                );
+            };
+            add(MF_STRING, 1);
+            add(MF_STRING, 2);
+            add(MF_STRING, 3);
+            add(MF_STRING | if self.view_mode == ViewMode::Rdp { MF_CHECKED } else { MF_STRING }, 4);
+            add(MF_STRING | if self.view_mode == ViewMode::Vnc { MF_CHECKED } else { MF_STRING }, 5);
+            let headless_flags = if self.headless_auto_disable {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING
+            };
+            add(headless_flags, 6);
+            add(MF_STRING, 0);
+            let takeover_flags = if self.args.read_only {
+                MF_STRING
+            } else {
+                MF_STRING | MF_GRAYED
+            };
+            add(takeover_flags, 7);
+            let release_flags = if self.args.read_only {
+                MF_STRING | MF_GRAYED
+            } else {
+                MF_STRING
+            };
+            add(release_flags, 8);
+            add(MF_STRING, 0);
+            let start_flags = if self.connected {
+                MF_STRING | MF_GRAYED
+            } else {
+                MF_STRING
+            };
+            add(start_flags, 9);
+            let restart_flags = if self.connected {
+                MF_STRING
+            } else {
+                MF_STRING | MF_GRAYED
+            };
+            add(restart_flags, 10);
+            add(restart_flags, 11);
+            add(MF_STRING, 0);
+            add(restart_flags, 12);
+
+            // Win32's stock popup is light even with ForceDark in some
+            // Explorer themes, so every row is owner-drawn with the old
+            // viewer's palette and the popup itself gets the same dark surface.
+            let background = CreateSolidBrush(rgb(8, 8, 8));
+            let info = MENUINFO {
+                cbSize: size_of::<MENUINFO>() as u32,
+                fMask: MIM_BACKGROUND | MIM_APPLYTOSUBMENUS,
+                hbrBack: background,
+                ..Default::default()
+            };
+            let _ = SetMenuInfo(menu, &info);
+
+            let mut point = POINT::default();
+            if GetCursorPos(&mut point).is_err() {
+                let _ = DeleteObject(background);
+                let _ = DestroyMenu(menu);
+                return;
+            }
+            let _ = SetForegroundWindow(self.hwnd);
+            // Match TrayMenuRenderer.RoundCorners: the stock popup is the
+            // undocumented #32768 class; round it once Explorer has shown it.
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_millis(80));
+                let hwnd = FindWindowW(w!("#32768"), PCWSTR::null());
+                let Ok(hwnd) = hwnd else {
+                    return;
+                };
+                // The stock #32768 popup draws its 1px light frame at the
+                // window edge. Keep the region one pixel inside that frame
+                // so the frame itself is clipped away; this is the version
+                // that visually removes the white line on this desktop.
+                let mut outer = RECT::default();
+                if GetWindowRect(hwnd, &mut outer).is_ok() {
+                    let width = outer.right - outer.left;
+                    let height = outer.bottom - outer.top;
+                    let region = CreateRoundRectRgn(
+                        1,
+                        1,
+                        (width - 1).max(1),
+                        (height - 1).max(1),
+                        16,
+                        16,
+                    );
+                    let _ = SetWindowRgn(hwnd, region, true);
+                }
+            });
+            let command = TrackPopupMenuEx(
+                menu,
+                TPM_RETURNCMD.0 | TPM_RIGHTBUTTON.0,
+                point.x,
+                point.y,
+                self.hwnd,
+                None,
+            )
+            .0 as u32;
+            let _ = DestroyMenu(menu);
+            let _ = DeleteObject(background);
+            // Required by the shell so the menu closes when the user clicks
+            // elsewhere and the next right click still reaches us.
+            let _ = PostMessageW(self.hwnd, 0, WPARAM(0), LPARAM(0));
+            self.handle_tray_command(command);
+        }
+    }
+
+    fn draw_tray_menu_item(&self, lparam: LPARAM) {
+        let item = unsafe { &*(lparam.0 as *const MenuDrawItem) };
+        let hdc = item.hdc;
+        let rect = item.rc_item;
+        let background = unsafe { CreateSolidBrush(rgb(8, 8, 8)) };
+        unsafe {
+            FillRect(hdc, &rect, background);
+        }
+        let _ = unsafe { DeleteObject(background) };
+        if item.item_id == 0 {
+            let y = (rect.top + rect.bottom) / 2;
+            fill(
+                hdc,
+                RECT {
+                    left: rect.left + 12,
+                    top: y,
+                    right: rect.right - 12,
+                    bottom: y + 1,
+                },
+                rgb(44, 44, 44),
+            );
+            return;
+        }
+        let selected = item.item_state & ODS_SELECTED != 0;
+        let disabled = item.item_state & (ODS_DISABLED | ODS_GRAYED) != 0;
+        if selected && !disabled {
+            let hover = unsafe {
+                CreateRoundRectRgn(
+                    rect.left + 5,
+                    rect.top + 2,
+                    rect.right - 5,
+                    rect.bottom - 2,
+                    10,
+                    10,
+                )
+            };
+            let brush = unsafe { CreateSolidBrush(rgb(32, 32, 32)) };
+            unsafe {
+                FillRgn(hdc, hover, brush);
+                let _ = DeleteObject(brush);
+                let _ = DeleteObject(hover);
+            }
+        }
+        let label = self.tray_menu_label(item.item_id);
+        let color = if disabled {
+            rgb(110, 110, 110)
+        } else {
+            rgb(255, 255, 255)
+        };
+        draw_text_single_centered(hdc, label, rect, self.font_menu, color);
+        if item.item_state & ODS_CHECKED != 0 && !disabled {
+            draw_text_single_centered(
+                hdc,
+                "✓",
+                RECT {
+                    left: rect.left + 12,
+                    top: rect.top,
+                    right: rect.left + 40,
+                    bottom: rect.bottom,
+                },
+                self.font_menu,
+                rgb(255, 255, 255),
+            );
+        }
+    }
+
+    fn handle_tray_command(&mut self, command: u32) {
+        match command {
+            0 => {}
+            1 => self.show_viewer(),
+            2 => {
+                self.show_viewer();
+                self.settings_open = true;
+                self.settings_hover = None;
+                // Match SessionSettingsForm.OnShown: populate the Edge
+                // summary as soon as the tray opens the panel, not only when
+                // the header button is used.
+                self.refresh_edge_status();
+                let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
+            }
+            3 => self.open_edge(),
+            4 => self.switch_view_mode(ViewMode::Rdp),
+            5 => self.switch_view_mode(ViewMode::Vnc),
+            6 => {
+                self.headless_auto_disable = !self.headless_auto_disable;
+                write_headless_setting(self.headless_auto_disable);
+                self.update_tray();
+                self.settings_notice = Some(format!(
+                    "启动后自动关闭路由：{}",
+                    if self.headless_auto_disable { "开" } else { "关" }
+                ));
+            }
+            7 => {
+                if self.args.read_only {
+                    self.toggle_control();
+                }
+            }
+            8 => {
+                if !self.args.read_only {
+                    self.toggle_control();
+                }
+            }
+            9 => self.apply_settings_action(SettingsAction::StartSession),
+            10 => self.apply_settings_action(SettingsAction::RestartSession),
+            11 => self.apply_settings_action(SettingsAction::LogoffSession),
+            12 => self.apply_settings_action(SettingsAction::ExitViewer),
+            _ => {}
+        }
+    }
+
+    fn tray_menu_label(&self, id: u32) -> &'static str {
+        match id {
+            1 => "打开观察窗",
+            2 => "子会话设置…",
+            3 => "在子会话打开浏览器",
+            4 => "观察模式：RDP（子会话）",
+            5 => "观察模式：VNC（子会话）",
+            6 => "下次启动后自动关闭路由（无头模式：远程软件接管主会话）",
+            7 => "接管控制",
+            8 => "释放控制",
+            9 => {
+                if self.connected {
+                    "启动子会话（已连接）"
+                } else {
+                    "启动子会话"
+                }
+            }
+            10 => "重新启动子会话…",
+            11 => "注销子会话…",
+            12 => "注销并退出观察器…",
+            20 => "观察模式：RDP（子会话）",
+            21 => "观察模式：VNC（子会话）",
+            _ => "",
+        }
+    }
+
+    fn show_mode_menu(&mut self) {
+        let mut client = RECT::default();
+        if unsafe { GetClientRect(self.hwnd, &mut client) }.is_err() {
+            return;
+        }
+        let compact = client.right.max(1) < self.s(820);
+        let Some((_, rect, _)) = header_buttons(
+            client.right.max(1),
+            self.header_height(),
+            self.args.read_only,
+            self.app_mode,
+            self.ui_scale,
+            self.hover_action,
+            compact,
+        )
+        .into_iter()
+        .find(|(action, _, _)| *action == HeaderAction::Mode)
+        else {
+            return;
+        };
+        unsafe {
+            let Ok(menu) = CreatePopupMenu() else {
+                return;
+            };
+            let mut add = |flags, id: u32| {
+                let _ = AppendMenuW(
+                    menu,
+                    flags | MF_OWNERDRAW,
+                    id as usize,
+                    PCWSTR::null(),
+                );
+            };
+            add(
+                MF_STRING
+                    | if self.view_mode == ViewMode::Rdp {
+                        MF_CHECKED
+                    } else {
+                        MF_STRING
+                    },
+                20,
+            );
+            add(
+                MF_STRING
+                    | if self.view_mode == ViewMode::Vnc {
+                        MF_CHECKED
+                    } else {
+                        MF_STRING
+                    },
+                21,
+            );
+            let background = CreateSolidBrush(rgb(8, 8, 8));
+            let info = MENUINFO {
+                cbSize: size_of::<MENUINFO>() as u32,
+                fMask: MIM_BACKGROUND | MIM_APPLYTOSUBMENUS,
+                hbrBack: background,
+                ..Default::default()
+            };
+            let _ = SetMenuInfo(menu, &info);
+            let mut point = POINT {
+                x: rect.left,
+                y: rect.bottom + 4,
+            };
+            let _ = ClientToScreen(self.hwnd, &mut point);
+            let _ = SetForegroundWindow(self.hwnd);
+            let command = TrackPopupMenuEx(
+                menu,
+                TPM_RETURNCMD.0 | TPM_RIGHTBUTTON.0,
+                point.x,
+                point.y,
+                self.hwnd,
+                None,
+            )
+            .0 as u32;
+            let _ = DestroyMenu(menu);
+            let _ = DeleteObject(background);
+            let _ = PostMessageW(self.hwnd, 0, WPARAM(0), LPARAM(0));
+            match command {
+                20 => self.switch_view_mode(ViewMode::Rdp),
+                21 => self.switch_view_mode(ViewMode::Vnc),
+                _ => {}
+            }
+        }
+    }
+
+    fn switch_view_mode(&mut self, mode: ViewMode) {
+        if self.view_mode == mode {
+            return;
+        }
+        if mode == ViewMode::Vnc {
+            if self.app_mode {
+                self.toggle_app_mode();
+            }
+            let Some(session_id) = self.session_id.or_else(crate::childsession::child_session_id)
+            else {
+                self.settings_notice = Some("VNC 需要先连接子会话".to_owned());
+                return;
+            };
+            self.view_mode = ViewMode::Vnc;
+            self.vnc_status = None;
+            self.vnc_frame = None;
+            self.frame = None;
+            self.status = "VNC · 正在连接".to_owned();
+            match crate::vnc::spawn(self.event_tx.clone(), session_id) {
+                Ok(handle) => self.vnc = Some(handle),
+                Err(error) => {
+                    self.set_error(format!("启动 VNC 客户端失败：{error:#}"));
+                    self.view_mode = ViewMode::Rdp;
+                    return;
+                }
+            }
+            self.frame = self.vnc_frame.clone();
+        } else {
+            self.view_mode = ViewMode::Rdp;
+            self.stop_vnc();
+            self.vnc_status = None;
+            self.frame = self.rdp_frame.clone();
+            self.status = if self.connected {
+                "Connected".to_owned()
+            } else {
+                "未连接".to_owned()
+            };
+        }
+        self.pointer_known = false;
+        self.cursor_rect = None;
+        self.update_tray();
+        let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
     }
 
     fn start_rdp(&mut self) -> Result<()> {
@@ -455,12 +1555,17 @@ impl ViewerApp {
             .args
             .credential()
             .ok_or_else(|| anyhow!("no child-session credential found; pass --username/--password"))?;
-        if std::env::var_os("CUA_CREATE_HEADLESS").is_some() {
+        if self.session_id.is_none() && std::env::var_os("CUA_CREATE_HEADLESS").is_some() {
             let parent = unsafe {
                 windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId()
             };
-            crate::childsession::create_headless_child_session(Some(&credential), 1, parent)
-                .context("create headless child session")?;
+            let session_id =
+                crate::childsession::create_headless_child_session(Some(&credential), 1, parent)
+                    .context("create headless child session")?;
+            if session_id > 0 {
+                self.session_id = Some(session_id as u32);
+                self.owned_session = self.session_id;
+            }
         }
         let path = match &self.args.pipe {
             Some(path) => path.clone(),
@@ -468,13 +1573,20 @@ impl ViewerApp {
         };
         let pipe = open_child_session_pipe(&path)?;
         let closer = pipe.closer();
+        self.gfx_label = match self.args.codec {
+            RdpCodec::Clear => "GFX · H.264".to_owned(),
+            RdpCodec::Smooth => "GFX · RFX".to_owned(),
+        };
         let handle = crate::rdp::spawn(
             pipe,
             closer.clone(),
             self.event_tx.clone(),
             self.args.width,
             self.args.height,
+            self.args.scale_factor,
             credential,
+            self.args.codec,
+            self.hwnd.0 as isize,
         )?;
         self.closer = Some(closer);
         self.rdp = Some(handle);
@@ -489,22 +1601,267 @@ impl ViewerApp {
         self.status = "Connection failed".to_owned();
     }
 
-    fn shutdown(&mut self) {
-        if let Some(rdp) = self.rdp.take() {
-            rdp.stop.store(true, std::sync::atomic::Ordering::SeqCst);
-            let _ = rdp.input.send(InputCommand::Close);
-            if let Some(closer) = &self.closer {
-                closer.close();
-            }
-            let _ = rdp.join.join();
+    fn start_wgc(&mut self, hwnd: isize) {
+        self.stop_wgc();
+        self.wgc_request = self.wgc_request.wrapping_add(1);
+        let request = self.wgc_request;
+        self.wgc_starting = true;
+        self.wgc_target = Some(hwnd);
+        self.wgc_error = None;
+        self.app_message = Some("正在建立应用视频流…".to_owned());
+        self.status = "正在建立应用视频流".to_owned();
+        let events = self.event_tx.clone();
+        wgc_log(&format!("start request hwnd={hwnd} request={request}"));
+        let _ = std::thread::Builder::new()
+            .name("cua-wgc-start".to_owned())
+            .spawn(move || {
+                let result = crate::appfocus::start_wgc(hwnd, 30)
+                    .map(|info| {
+                        (
+                            info.path,
+                            info.width,
+                            info.height,
+                            info.origin_x,
+                            info.origin_y,
+                        )
+                    })
+                    .map_err(|error| format!("{error:#}"));
+                if let Err(error) = &result {
+                    wgc_log(&format!("start failed hwnd={hwnd}: {error}"));
+                }
+                let _ = events.send(crate::rdp::RdpEvent::WgcStart {
+                    request,
+                    hwnd,
+                    result,
+                });
+            });
+        let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
+    }
+
+    fn finish_wgc_start(
+        &mut self,
+        request: u64,
+        hwnd: isize,
+        result: Result<(String, u32, u32, i32, i32), String>,
+    ) {
+        if request != self.wgc_request || self.wgc_target != Some(hwnd) {
+            return;
         }
-        self.closer = None;
+        self.wgc_starting = false;
+        match result {
+            Ok((path, width, height, origin_x, origin_y)) => {
+                let info = WgcStream {
+                    path,
+                    width,
+                    height,
+                    origin_x,
+                    origin_y,
+                };
+                match WgcReader::open(&info.path) {
+                    Ok(reader) => {
+                        self.wgc_stream = Some(info);
+                        self.wgc_reader = Some(reader);
+                        self.wgc_frame = None;
+                        self.wgc_error = None;
+                        self.app_error = None;
+                        self.app_message = None;
+                        self.status = "已连接 · 应用视频流".to_owned();
+                    }
+                    Err(error) => {
+                        self.wgc_error = Some(format!("应用视频流共享内存不可用：{error:#}"));
+                        self.app_error = self.wgc_error.clone();
+                    }
+                }
+            }
+            Err(error) => {
+                wgc_log(&format!(
+                    "finish request={request} hwnd={hwnd}: {error}"
+                ));
+                self.wgc_error = Some(format!("应用视频流不可用：{error}"));
+                self.app_error = self.wgc_error.clone();
+            }
+        }
+        let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
+    }
+
+    fn stop_wgc(&mut self) {
+        self.wgc_request = self.wgc_request.wrapping_add(1);
+        self.wgc_starting = false;
+        self.wgc_target = None;
+        self.wgc_reader = None;
+        self.wgc_frame = None;
+        self.wgc_stream = None;
+        self.wgc_error = None;
+        crate::appfocus::stop_wgc();
+    }
+
+    fn poll_wgc(&mut self) -> bool {
+        let Some(reader) = self.wgc_reader.as_mut() else {
+            return false;
+        };
+        let Some(frame) = reader.read_new() else {
+            return false;
+        };
+        self.wgc_frame = Some(frame);
+        self.wgc_frames_since = self.wgc_frames_since.wrapping_add(1);
+        true
+    }
+
+    fn shield_color(&self) -> COLORREF {
+        // The shield used to cycle cyan/violet/pink/amber. Keep the same
+        // unmistakable "mask is on" edge in pure white; the banding below
+        // supplies the depth in neutral grey.
+        rgb(255, 255, 255)
+    }
+
+    fn draw_shield(&self, memdc: HDC, content: RECT) {
+        if content.right <= content.left || content.bottom <= content.top {
+            return;
+        }
+        let color = self.shield_color();
+        let bright = mix(color, rgb(255, 255, 255), 0.45);
+        // White-hot rim, then a coloured wash stepping inward. This is the same
+        // visual language as the browser shield: the edge is unmistakably on.
+        fill(
+            memdc,
+            RECT { left: content.left, top: content.top, right: content.right, bottom: content.top + 2 },
+            rgb(255, 255, 255),
+        );
+        fill(
+            memdc,
+            RECT { left: content.left, top: content.bottom - 2, right: content.right, bottom: content.bottom },
+            rgb(255, 255, 255),
+        );
+        fill(
+            memdc,
+            RECT { left: content.left, top: content.top, right: content.left + 2, bottom: content.bottom },
+            rgb(255, 255, 255),
+        );
+        fill(
+            memdc,
+            RECT { left: content.right - 2, top: content.top, right: content.right, bottom: content.bottom },
+            rgb(255, 255, 255),
+        );
+        let bands = [self.s(14).max(4), self.s(10).max(3), self.s(6).max(2)];
+        for (index, inset) in bands.iter().enumerate() {
+            let shade = mix(color, rgb(4, 6, 9), index as f32 * 0.18);
+            let edge = RECT {
+                left: content.left + *inset,
+                top: content.top + *inset,
+                right: content.right - *inset,
+                bottom: content.bottom - *inset,
+            };
+            if edge.right <= edge.left || edge.bottom <= edge.top {
+                continue;
+            }
+            fill(memdc, RECT { left: edge.left, top: edge.top, right: edge.right, bottom: edge.top + 2 }, shade);
+            fill(memdc, RECT { left: edge.left, top: edge.bottom - 2, right: edge.right, bottom: edge.bottom }, shade);
+            fill(memdc, RECT { left: edge.left, top: edge.top, right: edge.left + 2, bottom: edge.bottom }, shade);
+            fill(memdc, RECT { left: edge.right - 2, top: edge.top, right: edge.right, bottom: edge.bottom }, shade);
+        }
+        let Some(pill) = self.shield_pill_rect() else {
+            return;
+        };
+        draw_soft_shadow(memdc, pill, self.s(10).max(4), 0.5);
+        fill_round_rect(memdc, pill, self.s(4).max(2), rgb(10, 10, 10), Some(rgb(80, 80, 80)));
+        fill(
+            memdc,
+            RECT { left: pill.left, top: pill.top, right: pill.left + self.s(4).max(2), bottom: pill.bottom },
+            bright,
+        );
+        draw_text_single_centered(
+            memdc,
+            "只读观察 · 键鼠已屏蔽",
+            RECT {
+                left: pill.left + self.s(14).max(6),
+                top: pill.top,
+                right: pill.right - self.s(8),
+                bottom: pill.bottom,
+            },
+            self.font_small,
+            rgb(255, 255, 255),
+        );
+    }
+
+    fn shield_target_rect(&self) -> Option<RECT> {
+        let content = self.content_rect()?;
+        if let Some(frame) = &self.wgc_frame {
+            return Some(self.fitted_rect(content, frame.width as i32, frame.height as i32));
+        }
+        if self.app_mode {
+            if let Some(frame) = &self.frame {
+                return Some(self.fitted_rect(
+                    content,
+                    frame.width() as i32,
+                    frame.height() as i32,
+                ));
+            }
+        }
+        Some(content)
+    }
+
+    fn shield_pill_rect(&self) -> Option<RECT> {
+        let target = self.shield_target_rect()?;
+        let pill_w = self.s(236).max(120);
+        let pill_h = self.s(36).max(20);
+        Some(RECT {
+            left: target.right - pill_w - self.s(14).max(6),
+            top: target.top + self.s(14).max(6),
+            right: target.right - self.s(14).max(6),
+            bottom: target.top + self.s(14).max(6) + pill_h,
+        })
+    }
+
+    fn disarm_shield(&mut self) {
+        self.shield = false;
+        self.args.read_only = false;
+        self.last_mouse = None;
+        self.pending_move = None;
+        self.status = "Connected · control".to_owned();
+        let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
+    }
+
+    fn shutdown(&mut self) {
+        self.remove_tray();
+        self.stop_vnc();
+        self.stop_transport();
     }
 
     fn on_timer(&mut self) {
+        self.process_host_commands();
         let mut full_repaint = false;
         let mut damage: Option<RECT> = None;
+        if self.poll_wgc() {
+            if let Some(content) = self.content_rect() {
+                damage = union_rect(damage, content);
+            }
+        }
+        if self.app_mode && self.shield && self.shield_at.elapsed() >= Duration::from_millis(140) {
+            self.shield_at = Instant::now();
+            if let Some(content) = self.content_rect() {
+                damage = union_rect(damage, content);
+            }
+        }
+        if self
+            .agent_cursor_click_at
+            .map(|at| at.elapsed() < Duration::from_millis(520))
+            .unwrap_or(false)
+        {
+            if let Some(content) = self.content_rect() {
+                damage = union_rect(damage, content);
+            }
+        }
+        let mut events = Vec::new();
         while let Ok(event) = self.event_rx.try_recv() {
+            events.push(event);
+        }
+        let last_frame = events
+            .iter()
+            .rposition(|event| matches!(event, RdpEvent::Frame(_)));
+        let last_vnc_frame = events
+            .iter()
+            .rposition(|event| matches!(event, RdpEvent::VncFrame(_)));
+        for (index, event) in events.into_iter().enumerate() {
             match event {
                 RdpEvent::Status(status) => {
                     self.status = status;
@@ -513,11 +1870,55 @@ impl ViewerApp {
                 }
                 RdpEvent::Connected { width, height } => {
                     self.connected = true;
+                    self.session_busy = false;
                     self.error = None;
+                    self.settings_notice = None;
+                    self.reconnect_at = None;
+                    self.reconnect_attempts = 0;
                     self.status = format!("Connected · {width}×{height}");
+                    self.ensure_cursor_pipe();
+                    full_repaint = true;
+                }
+                RdpEvent::GfxStatus {
+                    active,
+                    avc420,
+                    avc444,
+                } => {
+                    self.gfx_label = if active {
+                        if avc444 {
+                            "GFX · H.264 4:4:4".to_owned()
+                        } else if avc420 {
+                            "GFX · H.264".to_owned()
+                        } else {
+                            "GFX · RFX".to_owned()
+                        }
+                    } else {
+                        "GFX · OFF".to_owned()
+                    };
                     full_repaint = true;
                 }
                 RdpEvent::Frame(frame) => {
+                    self.frames_rx_since += 1;
+                    self.last_frame_age_ms = frame
+                        .created_at
+                        .elapsed()
+                        .as_millis()
+                        .min(u128::from(u64::MAX)) as u64;
+                    // Under a fast stream, painting every queued frame adds
+                    // latency without improving what the user sees. Keep only
+                    // the newest frame for this tick; the full repaint picks up
+                    // damage from the skipped ones.
+                    if Some(index) != last_frame {
+                        if self.view_mode == ViewMode::Rdp {
+                            full_repaint = true;
+                        }
+                        self.rdp_frame = Some(frame);
+                        continue;
+                    }
+                    self.rdp_frame = Some(frame.clone());
+                    if self.view_mode != ViewMode::Rdp {
+                        continue;
+                    }
                     if self.frame.as_ref().map(|f| f.seq) != Some(frame.seq) {
                         let first = self.frame.is_none();
                         let dirty = if first || self.settings_open {
@@ -574,6 +1975,7 @@ impl ViewerApp {
                     }
                 }
                 RdpEvent::AppFocus(focus) => {
+                    let previous_hwnd = self.app_focus.as_ref().map(|f| f.hwnd);
                     self.app_focus = focus;
                     if self.app_mode {
                         self.app_message = if self.app_focus.is_some() {
@@ -583,6 +1985,11 @@ impl ViewerApp {
                         };
                         if self.app_focus.is_some() {
                             self.app_error = None;
+                        }
+                        match self.app_focus.as_ref().map(|f| f.hwnd) {
+                            Some(hwnd) if previous_hwnd != Some(hwnd) => self.start_wgc(hwnd),
+                            None => self.stop_wgc(),
+                            _ => {}
                         }
                         self.cursor_rect = None;
                         full_repaint = true;
@@ -594,8 +2001,136 @@ impl ViewerApp {
                         full_repaint = true;
                     }
                 }
+                RdpEvent::WgcStart {
+                    request,
+                    hwnd,
+                    result,
+                } => {
+                    self.finish_wgc_start(request, hwnd, result);
+                    if self.app_mode {
+                        full_repaint = true;
+                    }
+                }
+                RdpEvent::VncConnected { width, height } => {
+                    self.vnc_status = None;
+                    self.status = format!("VNC · {width}×{height}");
+                    full_repaint = true;
+                }
+                RdpEvent::VncFrame(frame) => {
+                    // A decoded frame proves the RFB connection is live even
+                    // if a transient reconnect status is still queued behind it.
+                    self.vnc_status = None;
+                    if Some(index) != last_vnc_frame {
+                        if self.view_mode == ViewMode::Vnc {
+                            full_repaint = true;
+                        }
+                        self.vnc_frame = Some(frame);
+                        continue;
+                    }
+                    self.vnc_frame = Some(frame.clone());
+                    if self.view_mode == ViewMode::Vnc
+                        && self
+                            .frame
+                            .as_ref()
+                            .map(|current| {
+                                !Arc::ptr_eq(&current.surface, &frame.surface)
+                                    || current.seq != frame.seq
+                            })
+                            .unwrap_or(true)
+                    {
+                        self.frame = Some(frame);
+                        self.frames_since += 1;
+                        full_repaint = true;
+                    }
+                }
+                RdpEvent::VncStatus(message) => {
+                    self.vnc_status = Some(message.clone());
+                    if self.view_mode == ViewMode::Vnc {
+                        self.status = message;
+                        full_repaint = true;
+                    }
+                }
+                RdpEvent::AgentCursor { x, y, click } => {
+                    let changed = self.agent_cursor != Some((x, y));
+                    self.agent_cursor = Some((x, y));
+                    self.agent_cursor_last_at = Some(Instant::now());
+                    self.agent_cursor_events = self.agent_cursor_events.saturating_add(1);
+                    if click {
+                        self.agent_cursor_click_at = Some(Instant::now());
+                        full_repaint = true;
+                    }
+                    if changed {
+                        if let Some(content) = self.content_rect() {
+                            damage = union_rect(damage, content);
+                        }
+                    }
+                }
+                RdpEvent::AgentReady(result) => {
+                    match &result {
+                        Ok(pipe) => {
+                            tracing::info!(pipe, "child agent ready");
+                            self.agent_ready = true;
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "child agent launch failed");
+                            self.agent_ready = false;
+                            if self.settings_open {
+                                self.settings_notice =
+                                    Some(format!("子会话代理启动失败：{error}"));
+                            }
+                        }
+                    }
+                    self.sync_host_state(true);
+                    if self.settings_open && result.is_ok() {
+                        self.refresh_edge_status();
+                    }
+                    full_repaint = true;
+                }
+                RdpEvent::ChildStarted(result) => {
+                    self.session_busy = false;
+                    match result {
+                        Ok(session_id) => {
+                            if session_id == 0 {
+                                self.session_busy = false;
+                                self.session_id = None;
+                                self.owned_session = None;
+                                self.status = "正在创建新的子会话".to_owned();
+                                match self.attach_child_session() {
+                                    Ok(()) => {
+                                        self.status = "正在连接子会话".to_owned();
+                                    }
+                                    Err(error) => {
+                                        self.set_error(format!("启动子会话失败:{error:#}"));
+                                    }
+                                }
+                            } else {
+                                self.session_id = Some(session_id);
+                                self.owned_session = Some(session_id);
+                                self.status = format!("子会话 {session_id} · 正在连接");
+                                self.error = None;
+                                self.ensure_cursor_pipe();
+                                self.attach_child_session();
+                            }
+                        }
+                        Err(error) => {
+                            self.set_error(format!("启动子会话失败：{error}"));
+                        }
+                    }
+                    full_repaint = true;
+                }
                 RdpEvent::Error(error) => {
+                    let locked = error.contains("STATUS_ACCOUNT_LOCKED_OUT")
+                        || error.to_ascii_lowercase().contains("0xc0000234");
                     self.set_error(error);
+                    if locked {
+                        // CredSSP failure repeats the failed logon and extends
+                        // the account lockout. Do not auto-reconnect in this
+                        // state; the operator must unlock the account first.
+                        self.reconnect_at = None;
+                        self.status = "账户已锁定 · 解锁后再重试".to_owned();
+                    } else {
+                        self.schedule_reconnect();
+                    }
                     full_repaint = true;
                 }
                 RdpEvent::Disconnected => {
@@ -603,6 +2138,7 @@ impl ViewerApp {
                     if self.error.is_none() {
                         self.status = "Disconnected".to_owned();
                     }
+                    self.schedule_reconnect();
                     full_repaint = true;
                 }
             }
@@ -617,6 +2153,23 @@ impl ViewerApp {
             self.frames_since = 0;
             self.last_fps_at = Instant::now();
         }
+        if self.wgc_fps_at.elapsed() >= Duration::from_secs(1) {
+            let next_fps = self.wgc_frames_since as f32 / self.wgc_fps_at.elapsed().as_secs_f32();
+            if (next_fps - self.wgc_fps).abs() >= 0.05 {
+                self.wgc_fps = next_fps;
+                full_repaint = true;
+            }
+            self.wgc_frames_since = 0;
+            self.wgc_fps_at = Instant::now();
+        }
+        if self.last_rx_fps_at.elapsed() >= Duration::from_secs(1) {
+            self.rx_fps = self.frames_rx_since as f32 / self.last_rx_fps_at.elapsed().as_secs_f32();
+            self.frames_rx_since = 0;
+            self.last_rx_fps_at = Instant::now();
+        }
+        self.flush_mouse_move(false);
+        self.maybe_retry();
+        self.sync_host_state(false);
         if full_repaint {
             let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
         } else if let Some(rect) = damage {
@@ -679,12 +2232,225 @@ impl ViewerApp {
         self.pointer_cache_h = 0;
     }
 
+    fn s(&self, value: i32) -> i32 {
+        ((value as f32) * self.ui_scale).round() as i32
+    }
+
+    fn apply_topmost(&self) {
+        if self.is_fullscreen {
+            return;
+        }
+        let maximized = unsafe { IsZoomed(self.hwnd) }.as_bool();
+        let hidden = unsafe { IsIconic(self.hwnd) }.as_bool();
+        if hidden {
+            return;
+        }
+        let insert_after = if self.always_on_top && !maximized {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
+        let _ = unsafe {
+            SetWindowPos(
+                self.hwnd,
+                insert_after,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        };
+    }
+
+    fn apply_sizing_rule(&self, edge: u32, lparam: LPARAM) {
+        // Old HostForm only resizes from corners and locks the child aspect
+        // while Shift is held. Anchor the fixed edge/corner so dragging a
+        // top-left or bottom-left grip does not jump to another corner.
+        if unsafe { GetAsyncKeyState(i32::from(VK_SHIFT.0)) } >= 0 {
+            return;
+        }
+        let Some(frame) = self.frame.as_ref() else {
+            return;
+        };
+        let source_w = i32::from(frame.width()).max(1);
+        let source_h = i32::from(frame.height()).max(1);
+        let rect = lparam.0 as *mut RECT;
+        if rect.is_null() {
+            return;
+        }
+        let anchor_left = matches!(edge, 1 | 4 | 7); // LEFT / TOPLEFT / BOTTOMLEFT
+        let anchor_top = matches!(edge, 3 | 4 | 5); // TOP / TOPLEFT / TOPRIGHT
+        unsafe {
+            let current = *rect;
+            let min_h = self.header_height() + self.s(120).max(60);
+            let mut width = (current.right - current.left).max(MIN_CLIENT_W);
+            let chrome = self.s(CONTENT_CHROME_H);
+            let mut height = ((width as f64) * f64::from(source_h) / f64::from(source_w))
+                .round() as i32
+                + chrome;
+            if height < min_h {
+                height = min_h;
+                width = (((height - chrome) as f64) * f64::from(source_w)
+                    / f64::from(source_h))
+                    .round() as i32;
+                width = width.max(MIN_CLIENT_W);
+            }
+            if anchor_left {
+                (*rect).left = current.right - width;
+            } else {
+                (*rect).right = current.left + width;
+            }
+            if anchor_top {
+                (*rect).top = current.bottom - height;
+            } else {
+                (*rect).bottom = current.top + height;
+            }
+        }
+    }
+
+    fn begin_resize(&mut self, hit: u32) {
+        let mut point = POINT::default();
+        let mut rect = RECT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut point);
+            let _ = GetWindowRect(self.hwnd, &mut rect);
+            let _ = SetCapture(self.hwnd);
+        }
+        self.resize_hit = Some(hit);
+        self.resize_origin = Some((point.x, point.y, rect));
+    }
+
+    fn resizing(&self) -> bool {
+        self.resize_hit.is_some()
+    }
+
+    fn update_resize(&mut self) {
+        let (Some(hit), Some((origin_x, origin_y, start))) =
+            (self.resize_hit, self.resize_origin)
+        else {
+            return;
+        };
+        let mut point = POINT::default();
+        let _ = unsafe { GetCursorPos(&mut point) };
+        let dx = point.x - origin_x;
+        let dy = point.y - origin_y;
+        let min_w = self.s(MIN_CLIENT_W).max(320);
+        let min_h = self.s(MIN_CLIENT_H).max(220);
+        let mut rect = start;
+        match hit {
+            HTLEFT => {
+                rect.left = (start.left + dx).min(start.right - min_w);
+            }
+            HTRIGHT => {
+                rect.right = (start.right + dx).max(start.left + min_w);
+            }
+            HTTOP => {
+                rect.top = (start.top + dy).min(start.bottom - min_h);
+            }
+            HTBOTTOM => {
+                rect.bottom = (start.bottom + dy).max(start.top + min_h);
+            }
+            HTTOPLEFT => {
+                rect.left = (start.left + dx).min(start.right - min_w);
+                rect.top = (start.top + dy).min(start.bottom - min_h);
+            }
+            HTTOPRIGHT => {
+                rect.right = (start.right + dx).max(start.left + min_w);
+                rect.top = (start.top + dy).min(start.bottom - min_h);
+            }
+            HTBOTTOMLEFT => {
+                rect.left = (start.left + dx).min(start.right - min_w);
+                rect.bottom = (start.bottom + dy).max(start.top + min_h);
+            }
+            HTBOTTOMRIGHT => {
+                rect.right = (start.right + dx).max(start.left + min_w);
+                rect.bottom = (start.bottom + dy).max(start.top + min_h);
+            }
+            _ => {}
+        }
+        let _ = unsafe {
+            SetWindowPos(
+                self.hwnd,
+                HWND_TOP,
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        };
+    }
+
+    fn finish_resize(&mut self) {
+        let _ = unsafe { ReleaseCapture() };
+        self.resize_hit = None;
+        self.resize_origin = None;
+        self.save_bounds();
+    }
+
+    fn cancel_resize(&mut self) {
+        self.resize_hit = None;
+        self.resize_origin = None;
+    }
+
+    fn save_bounds(&self) {
+        if self.is_fullscreen || unsafe { IsZoomed(self.hwnd) }.as_bool() {
+            return;
+        }
+        save_viewer_geometry(self.hwnd);
+    }
+
+    fn update_scale(&mut self) {
+        // Match the DPI scale of the interactive console (150% on the 2560x1440
+        // desktop this viewer runs on), instead of shrinking the chrome to the
+        // window width. A 1480px viewer was being drawn at 1.03x while every
+        // other app on the desktop was at 1.5x, which made the title bar and
+        // settings look like a 1990s utility.
+        //
+        // Query the window every time: WM_CREATE can fire before the HWND is
+        // associated with its monitor and GetDpiForWindow may return 0 there.
+        // Falling back to GetDpiForSystem makes the first paint land at the
+        // real 150% instead of silently sticking at 1.0 forever.
+        let window_dpi = unsafe { GetDpiForWindow(self.hwnd) };
+        let dpi = if window_dpi > 0 {
+            window_dpi
+        } else if self.dpi > 0 {
+            self.dpi
+        } else {
+            unsafe { GetDpiForSystem() }.max(96)
+        };
+        self.dpi = dpi.max(96);
+        let scale = (self.dpi as f32 / 96.0).clamp(1.0, 2.5);
+        if (scale - self.ui_scale).abs() < 0.015 {
+            return;
+        }
+        self.ui_scale = scale;
+        self.init_fonts();
+        let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
+    }
+
     fn header_height(&self) -> i32 {
-        if self.is_fullscreen { 0 } else { HEADER_H }
+        if self.is_fullscreen {
+            0
+        } else {
+            // Keep the caption height identical restored/maximized; native
+            // Windows apps do not grow the title bar when zoomed.
+            self.s(HEADER_H).max(30)
+        }
     }
 
     fn footer_height(&self) -> i32 {
-        if self.is_fullscreen { 0 } else { FOOTER_H }
+        if self.is_fullscreen { 0 } else { self.s(FOOTER_H).max(18) }
+    }
+
+    fn mouse_over_titlebar(&self) -> bool {
+        if self.is_fullscreen {
+            return false;
+        }
+        self.mouse_local
+            .map(|(_, y)| y < self.header_height())
+            .unwrap_or(false)
     }
 
     fn content_rect(&self) -> Option<RECT> {
@@ -703,6 +2469,22 @@ impl ViewerApp {
         })
     }
 
+    fn fitted_rect(&self, content: RECT, source_w: i32, source_h: i32) -> RECT {
+        let cw = (content.right - content.left).max(1);
+        let ch = (content.bottom - content.top).max(1);
+        let sw = source_w.max(1);
+        let sh = source_h.max(1);
+        let scale = (cw as f32 / sw as f32).min(ch as f32 / sh as f32);
+        let w = ((sw as f32) * scale).round().max(1.0) as i32;
+        let h = ((sh as f32) * scale).round().max(1.0) as i32;
+        RECT {
+            left: content.left + (cw - w) / 2,
+            top: content.top + (ch - h) / 2,
+            right: content.left + (cw - w) / 2 + w,
+            bottom: content.top + (ch - h) / 2 + h,
+        }
+    }
+
     fn remote_damage_client_rect(&self, frame: &Frame, dirty: Option<DirtyRect>) -> Option<RECT> {
         let dirty = dirty?;
         let content = self.content_rect()?;
@@ -718,33 +2500,38 @@ impl ViewerApp {
         if right <= left || bottom <= top {
             return None;
         }
-        let dst_w = (content.right - content.left).max(1) as f32;
-        let dst_h = (content.bottom - content.top).max(1) as f32;
-        let scale_x = dst_w / src_w.max(1) as f32;
-        let scale_y = dst_h / src_h.max(1) as f32;
-        let x0 = content.left + ((left - src_x) as f32 * scale_x).floor() as i32 - 2;
-        let y0 = content.top + ((top - src_y) as f32 * scale_y).floor() as i32 - 2;
-        let x1 = content.left + ((right - src_x) as f32 * scale_x).ceil() as i32 + 2;
-        let y1 = content.top + ((bottom - src_y) as f32 * scale_y).ceil() as i32 + 2;
+        let fit = self.fitted_rect(content, i32::from(frame.width()), i32::from(frame.height()));
+        let dst_w = (fit.right - fit.left).max(1) as f32;
+        let dst_h = (fit.bottom - fit.top).max(1) as f32;
+        let scale_x = dst_w / i32::from(frame.width()).max(1) as f32;
+        let scale_y = dst_h / i32::from(frame.height()).max(1) as f32;
+        let x0 = fit.left + ((left - src_x) as f32 * scale_x).floor() as i32 - 2;
+        let y0 = fit.top + ((top - src_y) as f32 * scale_y).floor() as i32 - 2;
+        let x1 = fit.left + ((right - src_x) as f32 * scale_x).ceil() as i32 + 2;
+        let y1 = fit.top + ((bottom - src_y) as f32 * scale_y).ceil() as i32 + 2;
         let rect = RECT {
-            left: x0.clamp(content.left, content.right),
-            top: y0.clamp(content.top, content.bottom),
-            right: x1.clamp(content.left, content.right),
-            bottom: y1.clamp(content.top, content.bottom),
+            left: x0.clamp(fit.left, fit.right),
+            top: y0.clamp(fit.top, fit.bottom),
+            right: x1.clamp(fit.left, fit.right),
+            bottom: y1.clamp(fit.top, fit.bottom),
         };
         if rect.right <= rect.left || rect.bottom <= rect.top {
             return None;
         }
         let area = i64::from(rect.right - rect.left) * i64::from(rect.bottom - rect.top);
-        let total = i64::from(content.right - content.left) * i64::from(content.bottom - content.top);
+        let total = i64::from(fit.right - fit.left) * i64::from(fit.bottom - fit.top);
         if area * 3 >= total * 2 {
-            return Some(content);
+            return Some(fit);
         }
         Some(rect)
     }
 
     fn cursor_rect_now(&self) -> Option<RECT> {
-        if !self.pointer_visible || self.app_mode && self.app_focus.is_none() {
+        if !self.mouse_inside
+            || self.mouse_over_titlebar()
+            || !self.pointer_visible
+            || self.app_mode && self.app_focus.is_none()
+        {
             return None;
         }
         let frame = self.frame.as_ref()?;
@@ -756,21 +2543,22 @@ impl ViewerApp {
         if px < src_x || py < src_y || px >= src_x + src_w || py >= src_y + src_h {
             return None;
         }
-        let scale_x = (content.right - content.left) as f32 / src_w.max(1) as f32;
-        let scale_y = (content.bottom - content.top) as f32 / src_h.max(1) as f32;
+        let fit = self.fitted_rect(content, i32::from(frame.width()), i32::from(frame.height()));
+        let scale_x = (fit.right - fit.left) as f32 / i32::from(frame.width()).max(1) as f32;
+        let scale_y = (fit.bottom - fit.top) as f32 / i32::from(frame.height()).max(1) as f32;
         let scale = scale_x.min(scale_y);
         let (local_x, local_y) = ((px - src_x) as f32, (py - src_y) as f32);
         let (x, y, w, h) = if let Some(pointer) = &self.pointer_bitmap {
             (
-                content.left as f32 + local_x * scale_x - pointer.hotspot_x as f32 * scale,
-                content.top as f32 + local_y * scale_y - pointer.hotspot_y as f32 * scale,
+                fit.left as f32 + local_x * scale_x - pointer.hotspot_x as f32 * scale,
+                fit.top as f32 + local_y * scale_y - pointer.hotspot_y as f32 * scale,
                 pointer.width as f32 * scale,
                 pointer.height as f32 * scale,
             )
         } else {
             (
-                content.left as f32 + local_x * scale_x,
-                content.top as f32 + local_y * scale_y,
+                fit.left as f32 + local_x * scale_x,
+                fit.top as f32 + local_y * scale_y,
                 32.0 * scale,
                 32.0 * scale,
             )
@@ -787,6 +2575,14 @@ impl ViewerApp {
         unsafe {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(self.hwnd, &mut ps);
+            self.paint_to(hdc, ps.rcPaint);
+            let _ = EndPaint(self.hwnd, &ps);
+        }
+    }
+
+    fn paint_to(&mut self, hdc: HDC, damage: RECT) {
+        let paint_started = Instant::now();
+        unsafe {
             let mut client = RECT::default();
             let _ = GetClientRect(self.hwnd, &mut client);
             let width = client.right.max(1);
@@ -805,18 +2601,17 @@ impl ViewerApp {
                 bottom: (height - footer).max(header + 1),
             };
 
-            let damage = ps.rcPaint;
             let damage_full = damage.left <= 0
                 && damage.top <= 0
                 && damage.right >= width
                 && damage.bottom >= height;
             let damage_chrome = damage.top < header || damage.bottom > height - footer;
             if !had_backbuffer || damage_full || damage_chrome || self.settings_open {
-                fill(memdc, RECT { left: 0, top: 0, right: width, bottom: height }, rgb(9, 11, 15));
+                fill(memdc, RECT { left: 0, top: 0, right: width, bottom: height }, rgb(0, 0, 0));
                 if header > 0 {
                     self.draw_header(memdc, width);
                 }
-                fill(memdc, content, rgb(4, 6, 9));
+                fill(memdc, content, rgb(0, 0, 0));
                 self.draw_content(memdc, content, content);
                 if footer > 0 {
                     self.draw_footer(memdc, width, height);
@@ -839,142 +2634,359 @@ impl ViewerApp {
                     SRCCOPY,
                 );
             }
-            let _ = EndPaint(self.hwnd, &ps);
         }
+        self.paint_us = paint_started.elapsed().as_micros() as u64;
     }
 
     fn draw_header(&self, memdc: HDC, width: i32) {
         unsafe {
-            let header = HEADER_H;
-            // Header: quiet brand block, live session state, and compact controls.
-            fill(memdc, RECT { left: 0, top: 0, right: width, bottom: header }, rgb(9, 11, 15));
-            fill(memdc, RECT { left: 0, top: 0, right: 3, bottom: header }, accent());
-            fill(memdc, RECT { left: 0, top: header - 1, right: width, bottom: header }, rgb(26, 32, 43));
-
-            if let Ok(module) = GetModuleHandleW(None) {
-                let icon = app_icon(HINSTANCE(module.0), 30);
-                if !icon.0.is_null() {
-                    let _ = DrawIconEx(memdc, 17, 17, icon, 30, 30, 0, None, DI_NORMAL);
-                }
-            }
-            draw_text(
+            let header = self.header_height();
+            let maximized = IsZoomed(self.hwnd).as_bool();
+            // Pure monochrome Fluent chrome: one flat black caption, one
+            // hairline separator, no coloured brand stripe or gradient.
+            fill(
                 memdc,
-                "CUA",
-                RECT { left: 56, top: 6, right: 220, bottom: 31 },
-                self.font_title,
-                rgb(238, 243, 249),
+                RECT { left: 0, top: 0, right: width, bottom: header },
+                rgb(0, 0, 0),
             );
-            draw_text(
+            fill(
                 memdc,
-                "LOCAL CHILD SESSION",
-                RECT { left: 57, top: 31, right: 260, bottom: 48 },
-                self.font_tiny,
-                rgb(120, 133, 152),
+                RECT { left: 0, top: header - 1, right: width, bottom: header },
+                rgb(36, 36, 36),
             );
 
-            let status_width = status_block_width(width);
-            let status_left = width - CAPTION_W - status_width;
-            let status_color = if self.error.is_some() {
-                rgb(248, 113, 113)
-            } else if self.connected {
-                rgb(52, 211, 153)
-            } else {
-                rgb(251, 191, 36)
-            };
-            let dot = RECT {
-                left: status_left + 12,
-                top: 22,
-                right: status_left + 20,
-                bottom: 30,
-            };
-            fill(memdc, dot, status_color);
-            let status_text = if self.error.is_some() {
-                "ERROR"
-            } else if self.connected {
-                "CONNECTED"
-            } else {
-                "CONNECTING"
-            };
-            draw_text(
-                memdc,
-                status_text,
-                RECT { left: status_left + 28, top: 14, right: width - CAPTION_W - 12, bottom: 33 },
-                self.font_small,
-                rgb(206, 216, 229),
-            );
-            let detail = if self.app_mode {
-                match &self.app_focus {
-                    Some(focus) => {
-                        let name = if focus.process.is_empty() {
-                            &focus.title
-                        } else {
-                            &focus.process
-                        };
-                        format!("APP  ·  {}", short_error(name, 16))
-                    }
-                    None => "APP  ·  WAITING".to_owned(),
-                }
-            } else if let Some(frame) = &self.frame {
-                format!("RDP  ·  {}×{}", frame.width(), frame.height())
-            } else {
-                "RDP  ·  LOOPBACK".to_owned()
-            };
-            draw_text(
-                memdc,
-                &detail,
-                RECT { left: status_left + 28, top: 31, right: width - CAPTION_W - 12, bottom: 47 },
-                self.font_tiny,
-                rgb(103, 116, 134),
-            );
-
-            for (action, rect, label) in header_buttons(width, self.args.read_only) {
-                let active = match action {
-                    HeaderAction::TakeControl => !self.args.read_only,
-                    HeaderAction::Pin => self.always_on_top,
-                    HeaderAction::AppOnly => self.app_mode,
-                    HeaderAction::Fit => false,
-                    HeaderAction::Settings => self.settings_open,
-                    HeaderAction::Minimize | HeaderAction::Maximize | HeaderAction::Close => false,
+            let pad = self.s(12).max(8);
+            let compact = width < self.s(820);
+            let icon_tile = self.s(28).max(20);
+            let text_left = pad + icon_tile + self.s(10).max(6);
+            let title = APP_TITLE;
+            if !compact {
+                let tile_rect = RECT {
+                    left: pad,
+                    top: (header - icon_tile) / 2,
+                    right: pad + icon_tile,
+                    bottom: (header + icon_tile) / 2,
                 };
-                draw_chip(
+                fill_round_rect(
+                    memdc,
+                    tile_rect,
+                    self.s(7).max(4),
+                    rgb(10, 10, 10),
+                    Some(rgb(52, 52, 52)),
+                );
+                self.draw_app_mark(memdc, tile_rect);
+                draw_text(
+                    memdc,
+                    title,
+                    RECT {
+                        left: text_left,
+                        top: 0,
+                        right: width - self.s(440).max(120),
+                        bottom: header,
+                    },
+                    self.font_title,
+                    rgb(255, 255, 255),
+                );
+            }
+
+            let state_text = if self.app_mode && self.shield {
+                "只读观察 · 键鼠已屏蔽"
+            } else if self.view_mode == ViewMode::Vnc {
+                if self.vnc_status.is_some() {
+                    "VNC · 连接中"
+                } else if self.args.read_only {
+                    "VNC 观察"
+                } else {
+                    "VNC · 可控制"
+                }
+            } else if self.args.read_only {
+                "只读观察"
+            } else if self.error.is_some() {
+                "连接错误"
+            } else if self.connected {
+                "已连接 · 可控制"
+            } else {
+                "正在连接子会话"
+            };
+            // Error / online state is carried by the label and dot weight,
+            // never by hue: the whole app stays black, white and neutral grey.
+            let state_color = if self.error.is_some() {
+                rgb(255, 255, 255)
+            } else if self.app_mode && self.shield {
+                rgb(205, 205, 205)
+            } else if self.connected {
+                rgb(255, 255, 255)
+            } else {
+                rgb(140, 140, 140)
+            };
+            let pill_h = self.s(24).max(16);
+            let pill_x = if compact {
+                pad
+            } else {
+                text_left + text_width(self.font_title, title) + self.s(14).max(6)
+            };
+            let pill_w = self.s(24).max(12)
+                + text_width(self.font_small, state_text)
+                + self.s(10).max(6);
+            let pill_right_limit = width - self.s(440).max(150);
+            if pill_x + pill_w < pill_right_limit {
+                draw_status_pill(
+                    memdc,
+                    RECT {
+                        left: pill_x,
+                        top: (header - pill_h) / 2,
+                        right: pill_x + pill_w,
+                        bottom: (header + pill_h) / 2,
+                    },
+                    state_text,
+                    state_color,
+                    self.font_small,
+                    self.s(6).max(3),
+                );
+            }
+
+            if !compact {
+                let meta_left = pill_x + pill_w + self.s(12);
+                let meta = format!(
+                    "Session {}  ·  {}×{}",
+                    self.session_id
+                        .map(|id| id.to_string())
+                        .unwrap_or_else(|| "—".to_owned()),
+                    self.args.width,
+                    self.args.height,
+                );
+                draw_text(
+                    memdc,
+                    &meta,
+                    RECT {
+                        left: meta_left,
+                        top: 0,
+                        right: width - self.s(440).max(150),
+                        bottom: header,
+                    },
+                    self.font_tiny,
+                    rgb(150, 150, 150),
+                );
+            }
+
+            for (action, rect, label) in header_buttons(
+                width,
+                header,
+                self.args.read_only,
+                self.app_mode,
+                self.ui_scale,
+                self.hover_action,
+                compact,
+            ) {
+                let accent_button = match action {
+                    HeaderAction::TakeControl => self.args.read_only,
+                    HeaderAction::ReleaseControl => !self.args.read_only,
+                    HeaderAction::AppOnly => self.app_mode,
+                    HeaderAction::Mode => self.view_mode == ViewMode::Vnc,
+                    _ => false,
+                };
+                draw_fluent_button(
                     memdc,
                     rect,
                     label,
                     self.font_small,
-                    active,
+                    accent_button,
                     self.hover_action == Some(action),
+                    false,
+                    self.s(6).max(3),
                 );
             }
 
-            let maximized = IsZoomed(self.hwnd).as_bool();
-            for (action, rect, glyph) in caption_buttons(width, maximized) {
+            for (action, rect, glyph) in
+                caption_buttons(width, header, self.ui_scale, maximized)
+            {
                 let hovered = self.hover_action == Some(action);
-                if hovered {
-                    let color = if action == HeaderAction::Close {
-                        rgb(196, 43, 43)
-                    } else {
-                        rgb(27, 35, 46)
-                    };
-                    fill(memdc, rect, color);
-                }
-                draw_text_cell(
+                draw_caption_button(
                     memdc,
-                    glyph,
                     rect,
-                    self.font_title,
-                    if hovered && action == HeaderAction::Close {
-                        rgb(255, 255, 255)
-                    } else {
-                        rgb(176, 188, 203)
-                    },
+                    glyph,
+                    self.font_icon,
+                    hovered,
+                    action == HeaderAction::Close,
                 );
             }
         }
+    }
+
+    fn draw_app_mark(&self, hdc: HDC, tile: RECT) {
+        // A small line-art monitor replaces the blue raster app icon inside
+        // the caption, keeping the title bar strictly monochrome.
+        let stroke = self.s(1).max(1);
+        let inset = self.s(6).max(4);
+        let screen = RECT {
+            left: tile.left + inset,
+            top: tile.top + inset,
+            right: tile.right - inset,
+            bottom: tile.bottom - inset - self.s(3),
+        };
+        if screen.right <= screen.left || screen.bottom <= screen.top {
+            return;
+        }
+        fill(
+            hdc,
+            RECT { left: screen.left, top: screen.top, right: screen.right, bottom: screen.top + stroke },
+            rgb(255, 255, 255),
+        );
+        fill(
+            hdc,
+            RECT { left: screen.left, top: screen.bottom - stroke, right: screen.right, bottom: screen.bottom },
+            rgb(255, 255, 255),
+        );
+        fill(
+            hdc,
+            RECT { left: screen.left, top: screen.top, right: screen.left + stroke, bottom: screen.bottom },
+            rgb(255, 255, 255),
+        );
+        fill(
+            hdc,
+            RECT { left: screen.right - stroke, top: screen.top, right: screen.right, bottom: screen.bottom },
+            rgb(255, 255, 255),
+        );
+        let cx = (screen.left + screen.right) / 2;
+        fill(
+            hdc,
+            RECT {
+                left: cx - stroke,
+                top: screen.bottom,
+                right: cx + stroke,
+                bottom: screen.bottom + self.s(3),
+            },
+            rgb(255, 255, 255),
+        );
+        fill(
+            hdc,
+            RECT {
+                left: cx - self.s(5).max(2),
+                top: screen.bottom + self.s(3),
+                right: cx + self.s(5).max(2),
+                bottom: screen.bottom + self.s(3) + stroke,
+            },
+            rgb(255, 255, 255),
+        );
+    }
+
+    fn draw_wgc_frame(&self, memdc: HDC, dst: RECT, clip: RECT) -> bool {
+        let Some(frame) = &self.wgc_frame else {
+            return false;
+        };
+        let clip = intersect(clip, dst);
+        if clip.right <= clip.left || clip.bottom <= clip.top {
+            return true;
+        }
+        let mut bmi = BITMAPINFO::default();
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: frame.width as i32,
+            biHeight: -(frame.height as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        };
+        let saved = unsafe { SaveDC(memdc) };
+        let _ = unsafe { IntersectClipRect(memdc, clip.left, clip.top, clip.right, clip.bottom) };
+        let dst_w = (dst.right - dst.left).max(1);
+        let dst_h = (dst.bottom - dst.top).max(1);
+        let src_w = frame.width as i32;
+        let src_h = frame.height as i32;
+        if src_w <= dst_w && src_h <= dst_h {
+            // Native 1:1 presentation when the panel is smaller than the app.
+            let x = dst.left + (dst_w - src_w) / 2;
+            let y = dst.top + (dst_h - src_h) / 2;
+            fill(memdc, dst, rgb(0, 0, 0));
+            unsafe {
+                SetDIBitsToDevice(
+                    memdc,
+                    x,
+                    y,
+                    src_w as u32,
+                    src_h as u32,
+                    0,
+                    0,
+                    0,
+                    frame.height,
+                    frame.bgra.as_ptr() as *const c_void,
+                    &bmi,
+                    DIB_RGB_COLORS,
+                );
+            }
+        } else {
+            let mode = if (dst_w as f32 / src_w.max(1) as f32 - 1.0).abs() < 0.2
+                && (dst_h as f32 / src_h.max(1) as f32 - 1.0).abs() < 0.2
+            {
+                COLORONCOLOR
+            } else {
+                HALFTONE
+            };
+            let _ = unsafe { SetStretchBltMode(memdc, mode) };
+            unsafe {
+                StretchDIBits(
+                    memdc,
+                    dst.left,
+                    dst.top,
+                    dst_w,
+                    dst_h,
+                    0,
+                    0,
+                    src_w,
+                    src_h,
+                    Some(frame.bgra.as_ptr() as *const c_void),
+                    &bmi,
+                    DIB_RGB_COLORS,
+                    SRCCOPY,
+                );
+            }
+        }
+        if saved != 0 {
+            let _ = unsafe { RestoreDC(memdc, saved) };
+        }
+        true
     }
 
     fn draw_content(&mut self, memdc: HDC, content: RECT, clip: RECT) {
         let clip = intersect(clip, content);
         if clip.right <= clip.left || clip.bottom <= clip.top {
+            return;
+        }
+        if self.app_mode && self.wgc_reader.is_some() && self.wgc_frame.is_some() {
+            let frame = self.wgc_frame.as_ref();
+            if let Some(frame) = frame {
+                let mut fit = self.fitted_rect(
+                    content,
+                    frame.width as i32,
+                    frame.height as i32,
+                );
+                if self.app_mode {
+                    fit.top = content.top;
+                    fit.bottom = fit.top + (fit.bottom - fit.top).min(content.bottom - content.top);
+                }
+                if self.draw_wgc_frame(memdc, fit, clip) {
+                    self.cursor_rect = None;
+                    if self.shield {
+                        self.draw_shield(memdc, fit);
+                    }
+                    return;
+                }
+            }
+        }
+        if self.app_mode && self.wgc_reader.is_some() && self.wgc_error.is_none() {
+            self.draw_content_message(
+                memdc,
+                clip,
+                content,
+                "APP · 正在建立 WGC 视频流",
+                false,
+                true,
+            );
+            self.cursor_rect = None;
+            if self.shield {
+                self.draw_shield(memdc, content);
+            }
             return;
         }
         if let Some(frame) = self.frame.clone() {
@@ -986,11 +2998,14 @@ impl ViewerApp {
                     self.app_error
                         .as_deref()
                         .or(self.app_message.as_deref())
-                        .unwrap_or("Waiting for a foreground application"),
+                        .unwrap_or("等待前台应用…"),
                     self.app_error.is_some(),
                     true,
                 );
                 self.cursor_rect = None;
+                if self.app_mode && self.shield {
+                    self.draw_shield(memdc, content);
+                }
             } else {
                 let (src_x, src_y, src_w, src_h) =
                     source_region(&frame, self.app_mode, self.app_focus.as_ref());
@@ -1005,19 +3020,31 @@ impl ViewerApp {
                     ..Default::default()
                 };
                 let pixels = frame.surface.pixels();
-                let dst_w = (content.right - content.left).max(1);
-                let dst_h = (content.bottom - content.top).max(1);
-                let scale_x = dst_w as f32 / src_w.max(1) as f32;
-                let scale_y = dst_h as f32 / src_h.max(1) as f32;
+                let fit = self.fitted_rect(
+                    content,
+                    frame.width() as i32,
+                    frame.height() as i32,
+                );
+                let dst_w = (fit.right - fit.left).max(1);
+                let dst_h = (fit.bottom - fit.top).max(1);
+                let scale_x = dst_w as f32 / frame.width().max(1) as f32;
+                let scale_y = dst_h as f32 / frame.height().max(1) as f32;
                 let full_w = (frame.width() as f32 * scale_x).round() as i32;
                 let full_h = (frame.height() as f32 * scale_y).round() as i32;
-                let origin_x = content.left - (src_x as f32 * scale_x).round() as i32;
-                let origin_y = content.top - (src_y as f32 * scale_y).round() as i32;
+                let origin_x = fit.left - (src_x as f32 * scale_x).round() as i32;
+                let origin_y = fit.top - (src_y as f32 * scale_y).round() as i32;
                 let saved = unsafe { SaveDC(memdc) };
                 let _ = unsafe {
                     IntersectClipRect(memdc, clip.left, clip.top, clip.right, clip.bottom)
                 };
-                let mode = if dst_w == src_w && dst_h == src_h {
+                // GDI HALFTONE resamples every changed pixel with a slow
+                // dithering path. On a 2560×1440 RDP surface downscaled to
+                // ~1480 px it dominates the paint time. COLORONCOLOR is the
+                // deliberate motion-first path here; chrome and text are still
+                // ClearType, only the live video frame is resampled quickly.
+                let mode = if self.view_mode == ViewMode::Rdp {
+                    COLORONCOLOR
+                } else if dst_w == frame.width() as i32 && dst_h == frame.height() as i32 {
                     COLORONCOLOR
                 } else {
                     HALFTONE
@@ -1045,13 +3072,19 @@ impl ViewerApp {
                 }
                 self.draw_pointer(
                     memdc,
-                    content,
+                    fit,
                     src_x,
                     src_y,
                     src_w as u16,
                     src_h as u16,
+                    frame.width(),
+                    frame.height(),
                     clip,
                 );
+                self.draw_agent_cursor(memdc, fit, &frame, src_x, src_y, clip);
+                if self.app_mode && self.shield {
+                    self.draw_shield(memdc, fit);
+                }
             }
         } else {
             let message = short_error(
@@ -1073,166 +3106,450 @@ impl ViewerApp {
     }
 
     fn draw_footer(&self, memdc: HDC, width: i32, height: i32) {
-        let footer = FOOTER_H;
-            fill(memdc, RECT { left: 0, top: height - footer, right: width, bottom: height }, rgb(13, 16, 21));
-            fill(memdc, RECT { left: 0, top: height - footer, right: width, bottom: height - footer + 1 }, rgb(28, 34, 45));
-            let elapsed = self.started_at.elapsed().as_secs();
-            let uptime = format!("{:02}:{:02}", elapsed / 60, elapsed % 60);
-            let left_status = if let Some(error) = &self.error {
-                format!("  {}", short_error(error, 78))
+        let footer = self.footer_height();
+        let pad = self.s(10).max(5);
+        let bg = rgb(0, 0, 0);
+        fill(
+            memdc,
+            RECT { left: 0, top: height - footer, right: width, bottom: height },
+            bg,
+        );
+        fill(
+            memdc,
+            RECT { left: 0, top: height - footer, right: width, bottom: height - footer + 1 },
+            rgb(34, 34, 34),
+        );
+        let elapsed = self.started_at.elapsed().as_secs();
+        let uptime = format!("{:02}:{:02}", elapsed / 60, elapsed % 60);
+        let left_status = if let Some(error) = &self.error {
+            format!("  {}", short_error(error, 92))
+        } else {
+            let rate = if self.app_mode && self.wgc_reader.is_some() && self.wgc_frame.is_some() {
+                format!("{:.0} fps", self.wgc_fps)
+            } else if self.fps >= 0.5 {
+                format!("{:.0} fps", self.fps)
+            } else if self.connected {
+                "idle".to_owned()
             } else {
-                let rate = if self.fps >= 0.5 {
-                    format!("{} fps", self.fps.round() as u32)
-                } else if self.connected {
-                    "idle".to_owned()
-                } else {
-                    "…".to_owned()
-                };
-                format!("  {}  ·  {}  ·  {}", self.status, rate, uptime)
+                "…".to_owned()
             };
-            draw_text(
-                memdc,
-                &left_status,
-                RECT { left: 12, top: height - footer + 6, right: width - 250, bottom: height - 3 },
-                self.font_tiny,
-                if self.error.is_some() { rgb(248, 113, 113) } else { rgb(148, 163, 184) },
-            );
-            draw_text(
-                memdc,
-                if self.args.read_only {
-                    "WINSTA CHILD TRANSPORT  ·  READ ONLY"
+            let mode_label = if self.view_mode == ViewMode::Vnc {
+                "VNC"
+            } else if self.app_mode {
+                if self.wgc_reader.is_some() {
+                    "WGC"
+                } else if self.wgc_starting {
+                    "APP 连接中"
+                } else if self.wgc_error.is_some() {
+                    "APP · WGC 降级"
                 } else {
-                    "WINSTA CHILD TRANSPORT  ·  NO ACTIVEX"
-                },
-                RECT { left: width - 250, top: height - footer + 6, right: width - 12, bottom: height - 3 },
-                self.font_tiny,
-                rgb(92, 105, 123),
-            );
+                    "APP"
+                }
+            } else {
+                "RDP"
+            };
+            format!(
+                "{}  ·  {}  ·  {}",
+                mode_label, rate, uptime
+            )
+        };
+        let text_top = height - footer + self.s(4);
+        draw_text(
+            memdc,
+            &left_status,
+            RECT {
+                left: pad,
+                top: text_top,
+                right: width - self.s(250).max(90),
+                bottom: height - self.s(2),
+            },
+            self.font_tiny,
+            if self.error.is_some() { rgb(255, 255, 255) } else { rgb(160, 160, 160) },
+        );
+        let right = if !self.gfx_label.is_empty() {
+            format!(
+                "{}  ·  {}  ·  UI {:.0}%",
+                self.gfx_label,
+                if self.args.read_only { "只读" } else { "可控" },
+                self.ui_scale * 100.0,
+            )
+        } else if self.args.read_only {
+            format!("本地子会话  ·  只读  ·  UI {:.0}%", self.ui_scale * 100.0)
+        } else {
+            format!("本地子会话  ·  可控  ·  UI {:.0}%", self.ui_scale * 100.0)
+        };
+        draw_text(
+            memdc,
+            &right,
+            RECT {
+                left: width - self.s(250).max(90),
+                top: text_top,
+                right: width - pad,
+                bottom: height - self.s(2),
+            },
+            self.font_tiny,
+            rgb(130, 130, 130),
+        );
     }
 
     fn draw_settings(&self, memdc: HDC, content: RECT) {
-        let panel = settings_panel(content);
-        draw_soft_shadow(memdc, panel, 18, 0.42);
-        fill(memdc, panel, rgb(31, 40, 53));
+        let s = self.ui_scale;
+        let panel = self.current_settings_panel(content);
+        let radius = self.s(14).max(7);
+        draw_soft_shadow(memdc, panel, self.s(18).max(8), 0.42);
+        fill_round_rect(memdc, panel, radius, rgb(48, 48, 48), None);
         let inner = RECT {
             left: panel.left + 1,
             top: panel.top + 1,
             right: panel.right - 1,
             bottom: panel.bottom - 1,
         };
-        fill(memdc, inner, rgb(13, 17, 24));
+        fill_round_rect(memdc, inner, radius - 1, rgb(8, 8, 8), None);
+
+        let cap_h = self.s(42).max(28);
+        let cap_rect = RECT {
+            left: inner.left,
+            top: inner.top,
+            right: inner.right,
+            bottom: panel.top + cap_h,
+        };
+        fill_round_rect(memdc, cap_rect, radius - 1, rgb(12, 12, 12), None);
+        // Keep the caption's bottom edge square so the body continues
+        // seamlessly below it.
         fill(
             memdc,
-            RECT { left: panel.left + 1, top: panel.top + 1, right: panel.left + 4, bottom: panel.bottom - 1 },
-            accent(),
+            RECT {
+                left: cap_rect.left,
+                top: cap_rect.top + radius,
+                right: cap_rect.right,
+                bottom: cap_rect.bottom,
+            },
+            rgb(12, 12, 12),
         );
+        fill(
+            memdc,
+            RECT {
+                left: cap_rect.left,
+                top: cap_rect.bottom - 1,
+                right: cap_rect.right,
+                bottom: cap_rect.bottom,
+            },
+            rgb(40, 40, 40),
+        );
+        let pad = self.s(22).max(10);
         draw_text(
             memdc,
-            "VIEWER SETTINGS",
-            RECT { left: panel.left + 22, top: panel.top + 15, right: panel.right - 58, bottom: panel.top + 38 },
+            "Cua · 子会话设置",
+            RECT {
+                left: panel.left + pad,
+                top: panel.top + self.s(11),
+                right: panel.right - self.s(54),
+                bottom: panel.top + cap_h,
+            },
             self.font_small,
-            rgb(238, 243, 249),
+            rgb(255, 255, 255),
+        );
+        let close = settings_close_rect(panel, s);
+        let close_hover = self.settings_hover == Some(SettingsAction::Dismiss);
+        let close_visual = RECT {
+            left: close.left + self.s(2),
+            top: close.top + self.s(2),
+            right: close.right - self.s(2),
+            bottom: close.bottom - self.s(2),
+        };
+        draw_caption_button(
+            memdc,
+            close_visual,
+            "\u{E8BB}",
+            self.font_icon,
+            close_hover,
+            true,
+        );
+
+        let heading_top = panel.top + self.s(58);
+        draw_text(
+            memdc,
+            "子会话设置",
+            RECT {
+                left: panel.left + pad,
+                top: heading_top,
+                right: panel.right - pad,
+                bottom: heading_top + self.s(24),
+            },
+            self.font_title,
+            rgb(255, 255, 255),
         );
         draw_text(
             memdc,
-            "LOCAL RDP  ·  OBSERVE OR CONTROL",
-            RECT { left: panel.left + 23, top: panel.top + 36, right: panel.right - 52, bottom: panel.top + 54 },
+            "这些操作作用于同一个 Windows 子会话。注销和重新启动会关闭其中的所有应用，执行前会再次确认。",
+            RECT {
+                left: panel.left + pad,
+                top: panel.top + self.s(90),
+                right: panel.right - pad,
+                bottom: panel.top + self.s(134),
+            },
             self.font_tiny,
-            rgb(103, 116, 134),
+            rgb(150, 150, 150),
         );
-        let close = settings_close_rect(panel);
-        let close_hover = self.settings_hover == Some(SettingsAction::Dismiss);
-        draw_chip(memdc, close, "×", self.font_body, false, close_hover);
 
-        for (action, rect) in settings_rows(panel) {
+        draw_text(
+            memdc,
+            "编码",
+            RECT {
+                left: panel.left + self.s(270),
+                top: panel.top + self.s(62),
+                right: panel.left + self.s(316),
+                bottom: panel.top + self.s(84),
+            },
+            self.font_tiny,
+            rgb(130, 130, 130),
+        );
+        for (action, rect, label, active) in
+            settings_codec_buttons(panel, s, self.args.codec)
+        {
             let hovered = self.settings_hover == Some(action);
-            draw_settings_row(memdc, rect, hovered);
-            let (label, value, active) = match action {
-                SettingsAction::Control => (
-                    "CONTROL",
-                    if self.args.read_only { "READ ONLY" } else { "TAKE CONTROL" },
-                    !self.args.read_only,
-                ),
-                SettingsAction::Pin => (
-                    "ALWAYS ON TOP",
-                    if self.always_on_top { "ON" } else { "OFF" },
-                    self.always_on_top,
-                ),
-                SettingsAction::AppOnly => (
-                    "APP ONLY",
-                    if self.app_mode { "ON" } else { "OFF" },
-                    self.app_mode,
-                ),
-                SettingsAction::Fit => ("FIT WINDOW", "1:1", false),
-                SettingsAction::Fullscreen => (
-                    "FULLSCREEN",
-                    if self.is_fullscreen { "ON" } else { "F11" },
-                    self.is_fullscreen,
-                ),
-                SettingsAction::Reconnect => ("RECONNECT", "RDP", false),
-                SettingsAction::Close => ("CLOSE VIEWER", "ESC", false),
-                SettingsAction::Dismiss => continue,
-            };
-            draw_text(
+            draw_fluent_button(
                 memdc,
+                rect,
                 label,
-                RECT { left: rect.left + 14, top: rect.top, right: rect.right - 120, bottom: rect.bottom },
-                self.font_small,
-                rgb(196, 207, 220),
-            );
-            draw_text(
-                memdc,
-                value,
-                RECT { left: rect.right - 132, top: rect.top, right: rect.right - 12, bottom: rect.bottom },
                 self.font_tiny,
-                if active { rgb(130, 178, 255) } else { rgb(110, 124, 142) },
+                active,
+                hovered,
+                false,
+                self.s(6).max(3),
             );
+        }
+
+        let info = RECT {
+            left: panel.left + pad,
+            top: panel.top + self.s(140),
+            right: panel.right - pad,
+            bottom: panel.top + self.s(194),
+        };
+        fill_round_rect(memdc, info, self.s(8).max(4), rgb(12, 12, 12), Some(rgb(42, 42, 42)));
+        let info_text = format!(
+            "Session {}  ·  {}×{}  ·  {}\n凭据：{}",
+            self.session_id
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| "—".to_owned()),
+            self.args.width,
+            self.args.height,
+            if self.args.read_only { "只读观察" } else { "用户控制" },
+            self.credential_user
+                .as_deref()
+                .map(|user| if self.credential_saved {
+                    format!("{user}（Windows Credential Manager）")
+                } else {
+                    format!("{user}（Windows 自动登录）")
+                })
+                .unwrap_or_else(|| "未设置自动登录凭据".to_owned()),
+        );
+        draw_text(
+            memdc,
+            &info_text,
+            RECT {
+                left: info.left + self.s(12),
+                top: info.top + self.s(6),
+                right: info.right - self.s(12),
+                bottom: info.bottom - self.s(4),
+            },
+            self.font_tiny,
+            rgb(230, 230, 230),
+        );
+
+        let edge = RECT {
+            left: panel.left + pad,
+            top: panel.top + self.s(202),
+            right: panel.right - pad,
+            bottom: panel.top + self.s(276),
+        };
+        fill_round_rect(memdc, edge, self.s(8).max(4), rgb(12, 12, 12), Some(rgb(42, 42, 42)));
+        draw_text(
+            memdc,
+            &self.edge_status,
+            RECT {
+                left: edge.left + self.s(12),
+                top: edge.top + self.s(7),
+                right: edge.right - self.s(12),
+                bottom: edge.bottom - self.s(5),
+            },
+            self.font_tiny,
+            rgb(230, 230, 230),
+        );
+
+        for (action, rect, label, accent, danger) in settings_buttons(
+            panel,
+            s,
+            self.args.read_only,
+            self.connected,
+        ) {
+            let hovered = self.settings_hover == Some(action);
+            draw_fluent_button(
+                memdc,
+                rect,
+                label,
+                self.font_small,
+                accent,
+                hovered,
+                danger,
+                self.s(6).max(3),
+            );
+        }
+
+        let check = settings_checkbox_rect(panel, s);
+        let checked = self.headless_auto_disable;
+        fill_round_rect(
+            memdc,
+            check,
+            self.s(4).max(2),
+            if checked { rgb(255, 255, 255) } else { rgb(10, 10, 10) },
+            Some(if checked { rgb(255, 255, 255) } else { rgb(70, 70, 70) }),
+        );
+        if checked {
+            draw_text_cell(memdc, "✓", check, self.font_small, rgb(0, 0, 0));
         }
         draw_text(
             memdc,
-            if self.is_fullscreen {
-                "F11 EXIT FULLSCREEN   ·   ESC CLOSE PANEL"
-            } else {
-                "F11 FULLSCREEN   ·   ESC CLOSE PANEL"
+            "下次启动后自动关闭路由（无头模式：远程软件接管主会话）",
+            RECT {
+                left: check.right + self.s(8),
+                top: check.top - self.s(3),
+                right: panel.right - pad,
+                bottom: check.bottom + self.s(3),
             },
-            RECT { left: panel.left + 22, top: panel.bottom - 34, right: panel.right - 16, bottom: panel.bottom - 12 },
             self.font_tiny,
-            rgb(82, 95, 111),
+            rgb(230, 230, 230),
         );
+
+        if let Some(notice) = &self.settings_notice {
+            draw_text(
+                memdc,
+                notice,
+                RECT {
+                    left: panel.left + pad,
+                    top: panel.top + self.s(497),
+                    right: panel.right - pad,
+                    bottom: panel.top + self.s(512),
+                },
+                self.font_tiny,
+                rgb(255, 255, 255),
+            );
+        }
+    }
+
+    fn current_settings_panel(&self, content: RECT) -> RECT {
+        let base = settings_panel(content, self.ui_scale);
+        let Some((left, top)) = self.settings_position else {
+            return base;
+        };
+        let width = base.right - base.left;
+        let height = base.bottom - base.top;
+        let left = left.clamp(content.left, (content.right - width).max(content.left));
+        let top = top.clamp(content.top, (content.bottom - height).max(content.top));
+        RECT {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        }
+    }
+
+    fn begin_settings_drag(&mut self, x: i32, y: i32, panel: RECT) -> bool {
+        if !self.settings_open
+            || x < panel.left
+            || x >= panel.right
+            || y < panel.top
+            || y >= panel.bottom
+        {
+            return false;
+        }
+        self.settings_position = Some((panel.left, panel.top));
+        self.settings_drag = Some(SettingsDrag {
+            start_x: x,
+            start_y: y,
+            panel_left: panel.left,
+            panel_top: panel.top,
+        });
+        self.settings_hover = None;
+        let _ = unsafe { SetCapture(self.hwnd) };
+        let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
+        true
+    }
+
+    fn update_settings_drag(&mut self, x: i32, y: i32) -> bool {
+        let Some(drag) = self.settings_drag else {
+            return false;
+        };
+        let Some(content) = self.content_rect() else {
+            return true;
+        };
+        let base = settings_panel(content, self.ui_scale);
+        let width = base.right - base.left;
+        let height = base.bottom - base.top;
+        let left = (drag.panel_left + x - drag.start_x)
+            .clamp(content.left, (content.right - width).max(content.left));
+        let top = (drag.panel_top + y - drag.start_y)
+            .clamp(content.top, (content.bottom - height).max(content.top));
+        if self.settings_position != Some((left, top)) {
+            self.settings_position = Some((left, top));
+            let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
+        }
+        true
+    }
+
+    fn end_settings_drag(&mut self) -> bool {
+        if self.settings_drag.take().is_some() {
+            let _ = unsafe { ReleaseCapture() };
+            let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
+            true
+        } else {
+            false
+        }
     }
 
     fn settings_hit(&self, x: i32, y: i32) -> Option<SettingsAction> {
         let content = self.content_rect()?;
-        let panel = settings_panel(content);
+        let panel = self.current_settings_panel(content);
         if x < panel.left || x >= panel.right || y < panel.top || y >= panel.bottom {
             return None;
         }
-        let close = settings_close_rect(panel);
+        let close = settings_close_rect(panel, self.ui_scale);
         if x >= close.left && x < close.right && y >= close.top && y < close.bottom {
             return Some(SettingsAction::Dismiss);
         }
-        settings_rows(panel)
-            .into_iter()
-            .find(|(_, rect)| x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom)
-            .map(|(action, _)| action)
-    }
-
-    fn hit_header(&self, x: i32, y: i32) -> Option<HeaderAction> {
-        if self.is_fullscreen || y < 0 || y >= HEADER_H {
-            return None;
+        let check = settings_checkbox_rect(panel, self.ui_scale);
+        if x >= check.left - self.s(4)
+            && x < panel.right - self.s(22)
+            && y >= check.top - self.s(6)
+            && y < check.bottom + self.s(6)
+        {
+            return Some(SettingsAction::Headless);
         }
-        let mut client = RECT::default();
-        let _ = unsafe { GetClientRect(self.hwnd, &mut client) };
-        let width = client.right.max(1);
-        if let Some((action, _, _)) = caption_buttons(width, unsafe { IsZoomed(self.hwnd) }.as_bool())
+        if let Some((action, _, _, _)) = settings_codec_buttons(panel, self.ui_scale, self.args.codec)
             .into_iter()
-            .find(|(_, rect, _)| {
+            .find(|(_, rect, _, _)| {
                 x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
             })
         {
             return Some(action);
         }
-        header_buttons(width, self.args.read_only)
+        settings_buttons(panel, self.ui_scale, self.args.read_only, self.connected)
+            .into_iter()
+            .find(|(_, rect, _, _, _)| {
+                x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
+            })
+            .map(|(action, _, _, _, _)| action)
+    }
+
+    fn caption_hit(&self, x: i32, y: i32) -> Option<HeaderAction> {
+        if self.is_fullscreen || y < 0 || y >= self.header_height() {
+            return None;
+        }
+        let mut client = RECT::default();
+        let _ = unsafe { GetClientRect(self.hwnd, &mut client) };
+        let width = client.right.max(1);
+        let maximized = unsafe { IsZoomed(self.hwnd) }.as_bool();
+        caption_buttons(width, self.header_height(), self.ui_scale, maximized)
             .into_iter()
             .find(|(_, rect, _)| {
                 x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
@@ -1240,28 +3557,88 @@ impl ViewerApp {
             .map(|(action, _, _)| action)
     }
 
+    fn hit_header(&self, x: i32, y: i32) -> Option<HeaderAction> {
+        if self.is_fullscreen || y < 0 || y >= self.header_height() {
+            return None;
+        }
+        if let Some(action) = self.caption_hit(x, y) {
+            return Some(action);
+        }
+        let mut client = RECT::default();
+        let _ = unsafe { GetClientRect(self.hwnd, &mut client) };
+        let width = client.right.max(1);
+        let header = self.header_height();
+        let compact = width < self.s(820);
+        header_buttons(
+            width,
+            header,
+            self.args.read_only,
+            self.app_mode,
+            self.ui_scale,
+            self.hover_action,
+            compact,
+        )
+        .into_iter()
+        .find(|(_, rect, _)| {
+            x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
+        })
+        .map(|(action, _, _)| action)
+    }
+
     fn perform_header_action(&mut self, action: HeaderAction) {
         match action {
-            HeaderAction::TakeControl => self.toggle_control(),
+            HeaderAction::TakeControl | HeaderAction::ReleaseControl => self.toggle_control(),
             HeaderAction::Pin => self.toggle_pin(),
             HeaderAction::AppOnly => self.toggle_app_mode(),
+            HeaderAction::Mode => self.show_mode_menu(),
+            HeaderAction::Edge => self.open_edge(),
             HeaderAction::Fit => self.fit_window_to_content(),
             HeaderAction::Settings => {
                 self.settings_open = !self.settings_open;
                 self.settings_hover = None;
+                if self.settings_open {
+                    // Match SessionSettingsForm.OnShown: the Edge summary is
+                    // populated as the panel opens, not left at "尚未读取".
+                    self.refresh_edge_status();
+                }
                 let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
             }
             HeaderAction::Minimize => {
+                // Normal app semantics: minimize keeps the taskbar button,
+                // so the user can restore from the taskbar. Closing (or the
+                // tray command) is what hides the window to the tray.
+                self.settings_open = false;
+                self.settings_hover = None;
                 let _ = unsafe { ShowWindow(self.hwnd, SW_MINIMIZE) };
             }
             HeaderAction::Maximize => {
                 let maximized = unsafe { IsZoomed(self.hwnd) }.as_bool();
-                let _ = unsafe {
-                    ShowWindow(
-                        self.hwnd,
-                        if maximized { SW_RESTORE } else { SW_MAXIMIZE },
-                    )
-                };
+                if !maximized {
+                    let mut rect = RECT::default();
+                    if unsafe { GetWindowRect(self.hwnd, &mut rect) }.is_ok() {
+                        self.pip_bounds = Some(rect);
+                    }
+                    let _ = unsafe { ShowWindow(self.hwnd, SW_MAXIMIZE) };
+                } else {
+                    let _ = unsafe { ShowWindow(self.hwnd, SW_RESTORE) };
+                    if let Some(bounds) = self.pip_bounds {
+                        let _ = unsafe {
+                            SetWindowPos(
+                                self.hwnd,
+                                HWND_TOP,
+                                bounds.left,
+                                bounds.top,
+                                (bounds.right - bounds.left).max(self.s(MIN_CLIENT_W)),
+                                (bounds.bottom - bounds.top).max(self.s(MIN_CLIENT_H)),
+                                SWP_NOZORDER,
+                            )
+                        };
+                    }
+                    self.save_bounds();
+                }
+                // SW_RESTORE leaves a previously topmost small window in the
+                // normal z-order on some shells; old HostForm stayed topmost.
+                self.apply_topmost();
             }
             HeaderAction::Close => {
                 let _ = unsafe { PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
@@ -1270,14 +3647,24 @@ impl ViewerApp {
     }
 
     fn toggle_control(&mut self) {
-        self.args.read_only = !self.args.read_only;
-        if self.args.read_only {
+        let taking = self.args.read_only;
+        if taking {
+            // Taking control while the APP-only mask is up used to leave
+            // shield=true, so the button turned green but every click was
+            // still swallowed. Drop out of APP-only first, then grant input.
+            if self.app_mode {
+                self.toggle_app_mode();
+            }
+            self.args.read_only = false;
+            self.shield = false;
+            self.status = "Connected · control".to_owned();
+        } else {
+            self.args.read_only = true;
             self.release_all_keys();
             self.status = "Connected · observing".to_owned();
-        } else {
-            self.status = "Connected · control".to_owned();
         }
         let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
+        self.update_tray();
     }
 
     fn toggle_pin(&mut self) {
@@ -1305,6 +3692,10 @@ impl ViewerApp {
         self.app_mode = !self.app_mode;
         self.cursor_rect = None;
         if self.app_mode {
+            self.read_only_before_app = self.args.read_only;
+            self.args.read_only = true;
+            self.shield = true;
+            self.shield_at = Instant::now();
             self.app_error = None;
             match crate::appfocus::spawn(
                 self.event_tx.clone(),
@@ -1321,10 +3712,13 @@ impl ViewerApp {
                 }
             }
         } else {
+            self.stop_wgc();
             self.app_watcher = None;
             self.app_focus = None;
             self.app_message = None;
             self.app_error = None;
+            self.shield = false;
+            self.args.read_only = self.read_only_before_app;
         }
         let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
     }
@@ -1383,49 +3777,627 @@ impl ViewerApp {
         let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
     }
 
+    fn open_edge(&mut self) {
+        if !self.connected {
+            self.settings_notice = Some("子会话未连接，无法打开浏览器".to_owned());
+            return;
+        }
+        self.settings_notice = Some("正在子会话中打开浏览器…".to_owned());
+        let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
+        match crate::appfocus::open_edge() {
+            Ok(_) => {
+                self.settings_notice = Some("已请求在子会话打开 CuaEdge 浏览器".to_owned());
+                self.refresh_edge_status();
+            }
+            Err(error) => self.settings_notice = Some(format!("打开浏览器失败：{error:#}")),
+        }
+    }
+
+    fn refresh_edge_status(&mut self) {
+        self.edge_status = "浏览器状态：读取中…".to_owned();
+        match crate::appfocus::edge_status() {
+            Ok(value) => {
+                let profile = value
+                    .get("profile")
+                    .and_then(Value::as_str)
+                    .unwrap_or("—");
+                let browser = value
+                    .get("browser")
+                    .and_then(Value::as_str)
+                    .unwrap_or("edge");
+                let browser_label = if browser.eq_ignore_ascii_case("chrome") {
+                    "Chrome"
+                } else {
+                    "Edge"
+                };
+                let exe = value
+                    .get("browser_exe")
+                    .and_then(Value::as_str)
+                    .or_else(|| value.get("edge_exe").and_then(Value::as_str))
+                    .unwrap_or("");
+                let version = if exe.is_empty() {
+                    "未安装".to_owned()
+                } else {
+                    let exe_name = Path::new(exe)
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or(exe);
+                    match file_version(Path::new(exe)) {
+                        Some(version) => format!("{browser_label} {version}"),
+                        None => format!("{exe_name}（版本未知）"),
+                    }
+                };
+                let cdp = value
+                    .get("cdp")
+                    .and_then(|v| v.get("port"))
+                    .and_then(Value::as_u64)
+                    .filter(|port| *port > 0)
+                    .map(|port| format!("127.0.0.1:{port}"))
+                    .unwrap_or_else(|| "未开启".to_owned());
+                let holders = value
+                    .get("holders")
+                    .and_then(Value::as_array)
+                    .map(|items| items.len())
+                    .unwrap_or(0);
+                let state = if holders > 0 {
+                    let first = value
+                        .get("holders")
+                        .and_then(Value::as_array)
+                        .and_then(|items| items.first());
+                    let pid = first
+                        .and_then(|item| item.get("pid"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let session = first
+                        .and_then(|item| item.get("session"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    if holders > 1 {
+                        format!("被占用：PID {pid}（session {session}），另有 {} 个进程", holders - 1)
+                    } else {
+                        format!("被占用：PID {pid}（session {session}）")
+                    }
+                } else {
+                    let lockfile = value
+                        .get("lockfile")
+                        .and_then(Value::as_str)
+                        .unwrap_or("absent");
+                    if lockfile == "locked" || lockfile == "unknown" {
+                        format!("lockfile {lockfile}，未识别持有者")
+                    } else {
+                        "空闲".to_owned()
+                    }
+                };
+                let exists = Path::new(profile).is_dir();
+                self.edge_status = format!(
+                    "{browser_label} profile：{profile}{}\n版本：{version}\n状态：{state}\nCDP：{cdp}（仅浏览器运行时）",
+                    if exists { "" } else { "（未创建）" }
+                );
+            }
+            Err(error) => self.edge_status = format!("读取浏览器状态失败：{error:#}"),
+        }
+        let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
+    }
+
     fn reconnect(&mut self) {
-        self.shutdown();
+        if self.is_fullscreen {
+            self.toggle_fullscreen();
+        }
+        self.stop_transport();
+        self.stop_vnc();
         self.frame = None;
+        self.rdp_frame = None;
+        self.vnc_frame = None;
         self.connected = false;
         self.error = None;
         self.pointer_bitmap = None;
         self.pointer_known = false;
         self.cursor_rect = None;
         self.release_pointer_cache();
-        self.status = "Reconnecting local child session".to_owned();
-        match self.start_rdp() {
-            Ok(()) => {
-                self.settings_open = false;
-                self.settings_hover = None;
-            }
+        self.status = "正在连接子会话".to_owned();
+        match self.attach_child_session() {
+            Ok(()) => {}
             Err(error) => self.set_error(format!("{error:#}")),
         }
         let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
     }
 
-    fn close_viewer(&mut self) {
+    fn set_codec(&mut self, codec: RdpCodec) {
+        if self.args.codec == codec {
+            return;
+        }
+        self.args.codec = codec;
+        save_viewer_codec(codec);
+        let detail = match codec {
+            RdpCodec::Clear => "清晰优先：H.264 4:4:4，约 27fps",
+            RdpCodec::Smooth => "高帧优先：RemoteFX，约 60fps，文字会有损",
+        };
+        self.settings_notice = Some(format!("已切换为{detail}，正在重连…"));
+        self.reconnect();
+    }
+
+    fn attach_child_session(&mut self) -> Result<()> {
+        if let Some(id) = self.session_id.or_else(crate::childsession::child_session_id) {
+            self.session_id = Some(id);
+            self.ensure_cursor_pipe();
+        }
+        self.start_rdp()
+    }
+
+    fn ensure_cursor_pipe(&mut self) {
+        let Some(session_id) = self.session_id.or_else(crate::childsession::child_session_id)
+        else {
+            return;
+        };
+        let was_unset = self.session_id.is_none();
+        self.session_id = Some(session_id);
+        if was_unset && self.owned_session.is_none() {
+            self.owned_session = Some(session_id);
+        }
+        self.ensure_child_agent(session_id);
+        if self.cursor_pipe_session == Some(session_id) {
+            return;
+        }
+        match crate::cursorpipe::start(session_id, self.event_tx.clone()) {
+            Ok(pipe) => {
+                tracing::info!(session_id, name = pipe.name(), "cursor pipe ready");
+                self.cursor_pipe = Some(pipe);
+                self.cursor_pipe_session = Some(session_id);
+            }
+            Err(error) => tracing::warn!(?error, "cursor pipe"),
+        }
+        self.sync_host_state(true);
+    }
+
+    fn ensure_child_agent(&mut self, session_id: u32) {
+        if self.agent_session == Some(session_id) {
+            return;
+        }
+        self.agent_session = Some(session_id);
+        self.agent_ready = false;
+        let data_dir = self.data_dir();
+        let events = self.event_tx.clone();
+        let _ = std::thread::Builder::new()
+            .name(format!("cua-agent-{session_id}"))
+            .spawn(move || {
+                let result = crate::childagent::ensure_agent(session_id, &data_dir)
+                    .map_err(|error| format!("{error:#}"));
+                let _ = events.send(RdpEvent::AgentReady(result));
+            });
+    }
+
+    fn schedule_reconnect(&mut self) {
+        if self.reconnect_at.is_none()
+            && self.session_id.or_else(crate::childsession::child_session_id).is_some()
+        {
+            self.reconnect_at = Some(Instant::now() + Duration::from_secs(10));
+            self.status = format!(
+                "连接中断 · {} 秒后第 {}/3 次重连",
+                10,
+                self.reconnect_attempts + 1
+            );
+            let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
+        }
+    }
+
+    fn maybe_retry(&mut self) {
+        if self.connected || self.session_busy {
+            self.reconnect_at = None;
+            return;
+        }
+        if self.session_id.or_else(crate::childsession::child_session_id).is_none() {
+            return;
+        }
+        let Some(at) = self.reconnect_at else { return };
+        if Instant::now() < at {
+            return;
+        }
+        self.reconnect_at = None;
+        if self.reconnect_attempts >= 3 {
+            // The old host gave up on RDP after three attempts and fell back to
+            // the child-side RFB server; keep that behavior exactly.
+            if !self.vnc_fallback_tried {
+                self.vnc_fallback_tried = true;
+                self.status = "RDP 重连失败，切换到 VNC".to_owned();
+                self.switch_view_mode(ViewMode::Vnc);
+            } else if self.vnc.is_none() {
+                self.status = "子会话已转为无头运行（VNC 不可用）".to_owned();
+                self.set_vnc_failure_status();
+            }
+            return;
+        }
+        self.reconnect_attempts = self.reconnect_attempts.saturating_add(1);
+        self.reconnect();
+        if !self.connected {
+            self.reconnect_at = Some(Instant::now() + Duration::from_secs(10));
+        }
+    }
+
+    fn set_vnc_failure_status(&mut self) {
+        self.connected = false;
+        self.error = None;
+        self.status = "子会话无可用画面（无头模式）".to_owned();
+        let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
+    }
+
+    fn stop_transport(&mut self) {
+        if let Some(rdp) = self.rdp.take() {
+            rdp.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = rdp.input.send(InputCommand::Close);
+            if let Some(closer) = &self.closer {
+                closer.close();
+            }
+            let _ = rdp.join.join();
+        }
+        self.closer = None;
+    }
+
+    fn stop_vnc(&mut self) {
+        self.vnc = None;
+    }
+
+    fn confirm(&self, message: &str) -> bool {
+        let text = wide(message);
+        let title = wide("cua 子会话");
+        unsafe {
+            MessageBoxW(
+                self.hwnd,
+                PCWSTR::from_raw(text.as_ptr()),
+                PCWSTR::from_raw(title.as_ptr()),
+                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+            )
+            .0 == IDYES.0
+        }
+    }
+
+    fn start_child_session_action(&mut self) {
+        if self.connected {
+            self.settings_notice = Some("子会话已经连接".to_owned());
+            return;
+        }
+        if self.session_busy {
+            self.settings_notice = Some("正在处理子会话，请稍候".to_owned());
+            return;
+        }
+        if self.args.credential().is_none() {
+            self.settings_notice =
+                Some("没有可用的自动登录凭据，请先设置“自动登录凭据…”".to_owned());
+            return;
+        }
+        self.session_busy = true;
+        self.error = None;
+        self.status = "正在创建子会话".to_owned();
+        self.stop_transport();
+        self.stop_vnc();
+        self.connected = false;
+        self.session_id = None;
+        self.owned_session = None;
+        self.rdp_frame = None;
+        self.vnc_frame = None;
+        self.frame = None;
+        // The RDP child-session transport asks TermService to create the child
+        // session; WTSCreateHeadlessSession needs privileges this viewer does
+        // not have and fails with access denied for a normal user.
+        match self.attach_child_session() {
+            Ok(()) => {
+                self.status = "正在连接子会话".to_owned();
+            }
+            Err(error) => {
+                self.session_busy = false;
+                self.set_error(format!("启动子会话失败:{error:#}"));
+            }
+        }
+        let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
+    }
+
+    fn exit_viewer(&mut self) {
+        if let Some(session_id) = self.session_id.or_else(crate::childsession::child_session_id) {
+            if self.session_is_owned(session_id) {
+                self.stop_transport();
+                self.stop_vnc();
+                if let Err(error) = crate::childsession::logoff_child_session(session_id) {
+                    self.set_error(format!("log off failed: {error:#}"));
+                }
+            } else {
+                self.settings_notice = Some(format!(
+                    "已跳过注销：子会话 {session_id} 不是本进程创建的"
+                ));
+            }
+        }
         self.shutdown();
         let _ = unsafe { DestroyWindow(self.hwnd) };
     }
 
+    fn logoff_current_session(&mut self, exit: bool) {
+        let Some(session_id) = self.session_id.or_else(crate::childsession::child_session_id)
+        else {
+            self.settings_notice = Some("当前没有可注销的子会话".to_owned());
+            return;
+        };
+        let owned = self.session_is_owned(session_id);
+        if !owned {
+            self.settings_notice = Some(format!(
+                "已跳过注销：子会话 {session_id} 不是本进程创建的"
+            ));
+        }
+        self.stop_transport();
+        self.stop_vnc();
+        self.connected = false;
+        self.session_id = None;
+        self.owned_session = None;
+        self.rdp_frame = None;
+        self.vnc_frame = None;
+        self.frame = None;
+        self.status = if owned {
+            "子会话已注销".to_owned()
+        } else {
+            "已停止观察（子会话保留）".to_owned()
+        };
+        if owned {
+            if let Err(error) = crate::childsession::logoff_child_session(session_id) {
+                self.set_error(format!("log off failed: {error:#}"));
+            }
+        }
+        if exit {
+            self.shutdown();
+            let _ = unsafe { DestroyWindow(self.hwnd) };
+        } else {
+            self.update_tray();
+            let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
+        }
+    }
+
+    fn session_is_owned(&self, session_id: u32) -> bool {
+        self.owned_session == Some(session_id) || session_state_owned(session_id)
+    }
+
+    fn restart_child_session(&mut self) {
+        if !self.connected {
+            self.start_child_session_action();
+            return;
+        }
+        if self.session_busy {
+            return;
+        }
+        let Some(session_id) = self.session_id.or_else(crate::childsession::child_session_id)
+        else {
+            self.start_child_session_action();
+            return;
+        };
+        if !self.session_is_owned(session_id) {
+            self.settings_notice = Some(format!(
+                "已跳过重新启动：子会话 {session_id} 不是本进程创建的"
+            ));
+            return;
+        }
+        if !self.confirm(
+            "重新启动会先注销当前子会话，关闭其中的所有应用，然后创建一个新的子会话。\n\n确定继续？",
+        ) {
+            return;
+        }
+        self.session_busy = true;
+        self.stop_transport();
+        self.stop_vnc();
+        self.connected = false;
+        self.session_id = None;
+        self.frame = None;
+        self.rdp_frame = None;
+        self.vnc_frame = None;
+        self.status = "正在重新启动子会话".to_owned();
+        let events = self.event_tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("cua-child-restart".to_owned())
+            .spawn(move || {
+                let result = (|| -> Result<u32, String> {
+                    crate::childsession::logoff_child_session(session_id)
+                        .map_err(|error| format!("log off failed: {error:#}"))?;
+                    std::thread::sleep(Duration::from_millis(800));
+                    // The event handler reconnects through the RDP child
+                    // transport, which creates the new child session.
+                    Ok(0)
+                })();
+                let _ = events.send(RdpEvent::ChildStarted(result));
+            });
+        let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
+    }
+
     fn apply_settings_action(&mut self, action: SettingsAction) {
         match action {
-            SettingsAction::Control => self.toggle_control(),
-            SettingsAction::Pin => self.toggle_pin(),
-            SettingsAction::AppOnly => self.toggle_app_mode(),
-            SettingsAction::Fit => {
-                self.settings_open = false;
-                self.fit_window_to_content();
+            SettingsAction::OpenEdge => self.open_edge(),
+            SettingsAction::RefreshEdge => self.refresh_edge_status(),
+            SettingsAction::BackupEdge => self.backup_edge_profile(),
+            SettingsAction::DeleteEdge => self.delete_edge_profile(),
+            SettingsAction::CodecClear => self.set_codec(RdpCodec::Clear),
+            SettingsAction::CodecSmooth => self.set_codec(RdpCodec::Smooth),
+            SettingsAction::TakeControl => {
+                if self.args.read_only {
+                    self.toggle_control();
+                }
             }
-            SettingsAction::Fullscreen => self.toggle_fullscreen(),
-            SettingsAction::Reconnect => self.reconnect(),
-            SettingsAction::Close => self.close_viewer(),
+            SettingsAction::ReleaseControl => {
+                if !self.args.read_only {
+                    self.toggle_control();
+                }
+            }
+            SettingsAction::HideToTray => {
+                self.settings_open = false;
+                self.settings_hover = None;
+                self.hide_to_tray();
+            }
+            SettingsAction::Credentials => self.open_credentials_dialog(),
+            SettingsAction::StartSession => self.start_child_session_action(),
+            SettingsAction::RestartSession => self.restart_child_session(),
+            SettingsAction::LogoffSession => {
+                if self.connected
+                    && self.confirm(
+                        "注销子会话会关闭其中的所有应用（包括哔哩哔哩、文档等）。观察窗和托盘图标会保留，之后可以再启动。\n\n确定注销？",
+                    )
+                {
+                    self.logoff_current_session(false);
+                }
+            }
+            SettingsAction::ExitViewer => {
+                if self.confirm(
+                    "注销并退出观察器会关闭子会话中的所有应用，并移除托盘图标。\n\n确定继续？",
+                ) {
+                    self.exit_viewer();
+                }
+            }
+            SettingsAction::CloseWindow => {
+                // Old SessionSettingsForm's 关闭窗口 only closed the settings
+                // dialog; it never hid the viewer.  Do the same here: dismiss
+                // the in-window panel and leave the observation window as-is.
+                self.settings_open = false;
+                self.settings_hover = None;
+            }
+            SettingsAction::Headless => {
+                self.headless_auto_disable = !self.headless_auto_disable;
+                write_headless_setting(self.headless_auto_disable);
+                self.settings_notice = Some(format!(
+                    "下次启动后自动关闭路由：{}",
+                    if self.headless_auto_disable { "开" } else { "关" }
+                ));
+            }
             SettingsAction::Dismiss => {
                 self.settings_open = false;
                 self.settings_hover = None;
-                let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
             }
         }
+        let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
+    }
+
+    fn open_credentials_dialog(&mut self) {
+        self.status = "正在等待自动登录凭据".to_owned();
+        let result = crate::credential_dialog::show(self.hwnd);
+        match result {
+            Ok(crate::credential_dialog::CredentialOutcome::Saved) => {
+                if let Some(credential) = crate::childsession::load_saved_child_credential() {
+                    self.credential_user = Some(credential.username.clone());
+                    self.credential_saved = true;
+                    self.settings_notice = Some(format!("自动登录凭据已更新：{}", credential.username));
+                } else {
+                    self.credential_saved = false;
+                    self.settings_notice = Some("自动登录凭据已更新".to_owned());
+                }
+            }
+            Ok(crate::credential_dialog::CredentialOutcome::Cleared) => {
+                self.credential_saved = false;
+                self.credential_user = crate::childsession::load_child_credential()
+                    .map(|credential| credential.username);
+                self.settings_notice = Some("已清除保存的自动登录凭据".to_owned());
+            }
+            Ok(crate::credential_dialog::CredentialOutcome::Cancelled) => {
+                self.settings_notice = Some("凭据设置已取消".to_owned());
+            }
+            Err(error) => {
+                self.settings_notice = Some(format!("打开凭据对话框失败：{error}"));
+            }
+        }
+        self.status = if self.connected {
+            "Connected".to_owned()
+        } else {
+            "未连接".to_owned()
+        };
+    }
+
+    fn backup_edge_profile(&mut self) {
+        let Ok(value) = crate::appfocus::edge_status() else {
+            self.settings_notice = Some("读取浏览器状态失败，无法备份 profile".to_owned());
+            return;
+        };
+        let profile = value
+            .get("profile")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if profile.is_empty() {
+            self.settings_notice = Some("没有找到 CuaEdge profile".to_owned());
+            return;
+        }
+        let source = PathBuf::from(&profile);
+        if !source.is_dir() {
+            self.settings_notice = Some(format!("profile 目录不存在：{profile}"));
+            return;
+        }
+        let busy = value
+            .get("browser_processes")
+            .and_then(Value::as_array)
+            .map(|items| !items.is_empty())
+            .unwrap_or(false)
+            || value
+                .get("lockfile")
+                .and_then(Value::as_str)
+                .map(|state| state != "absent" && state != "stale")
+                .unwrap_or(false);
+        let message = if busy {
+            "备份会复制该 profile 的 cookie 和已保存密码，仍然保存在本机同一用户目录。\n检测到浏览器仍在子会话运行，备份可能不一致。\n\n继续备份？"
+        } else {
+            "备份会复制该 profile 的 cookie 和已保存密码，仍然保存在本机同一用户目录。\n\n继续备份？"
+        };
+        if !self.confirm(message) {
+            return;
+        }
+        let destination = source.with_file_name(format!(
+            "{}-backup-{}",
+            source
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("CuaEdge"),
+            timestamp_suffix()
+        ));
+        self.status = "正在备份浏览器 profile".to_owned();
+        let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
+        match copy_directory(&source, &destination) {
+            Ok(()) => {
+                self.settings_notice = Some(format!(
+                    "profile 已备份到 {}",
+                    destination.display()
+                ));
+            }
+            Err(error) => self.settings_notice = Some(format!("备份 profile 失败：{error:#}")),
+        }
+        self.status = if self.connected {
+            "Connected".to_owned()
+        } else {
+            "未连接".to_owned()
+        };
+    }
+
+    fn delete_edge_profile(&mut self) {
+        if !self.confirm(
+            "删除浏览器 profile 会删除其中的 cookie 和已保存密码，无法撤销。\n子会话之后需要重新登录。\n\n确定删除？",
+        ) {
+            return;
+        }
+        let Some(cua) = crate::appfocus::find_cua_exe() else {
+            self.settings_notice = Some("找不到 cua.exe，无法删除 profile".to_owned());
+            return;
+        };
+        self.status = "正在删除浏览器 profile".to_owned();
+        let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
+        let output = Command::new(cua)
+            .args(["session", "edge", "--delete-profile", "--confirm"])
+            .creation_flags(0x0800_0000)
+            .output();
+        match output {
+            Ok(output) if output.status.success() => {
+                self.settings_notice = Some("浏览器 profile 已删除".to_owned());
+                self.refresh_edge_status();
+            }
+            Ok(output) => {
+                let reason = String::from_utf8_lossy(&output.stderr);
+                self.settings_notice = Some(format!(
+                    "删除 profile 失败：{}",
+                    reason.trim().chars().take(180).collect::<String>()
+                ));
+            }
+            Err(error) => self.settings_notice = Some(format!("删除 profile 失败：{error}")),
+        }
+        self.status = if self.connected {
+            "Connected".to_owned()
+        } else {
+            "未连接".to_owned()
+        };
     }
 
     fn fit_window_to_content(&mut self) {
@@ -1471,74 +4443,66 @@ impl ViewerApp {
         is_error: bool,
         show_progress: bool,
     ) {
-        fill(hdc, clip, rgb(4, 6, 9));
+        fill(hdc, clip, rgb(0, 0, 0));
         let center_x = (content.left + content.right) / 2;
         let center_y = content.top + (content.bottom - content.top) / 2;
-        if let Ok(module) = unsafe { GetModuleHandleW(None) } {
-            let icon = app_icon(HINSTANCE(module.0), 60);
-            if !icon.0.is_null() {
-                let _ = unsafe {
-                    DrawIconEx(
-                        hdc,
-                        center_x - 30,
-                        center_y - 108,
-                        icon,
-                        60,
-                        60,
-                        0,
-                        None,
-                        DI_NORMAL,
-                    )
-                };
-            }
-        }
+        let icon_size = self.s(56).max(24);
+        let mark = RECT {
+            left: center_x - icon_size / 2,
+            top: center_y - self.s(108),
+            right: center_x + icon_size / 2,
+            bottom: center_y - self.s(108) + icon_size,
+        };
+        self.draw_app_mark(hdc, mark);
         let heading = if is_error && self.app_mode {
-            "App focus unavailable"
+            "应用暂不可用"
         } else if is_error {
-            "Session unavailable"
+            "子会话暂不可用"
         } else if self.app_mode {
-            "App focus"
+            "仅应用观察"
         } else {
-            "Local session"
+            "本地子会话"
         };
         draw_text_centered(
             hdc,
             heading,
             RECT {
-                left: content.left + 40,
-                top: center_y - 34,
-                right: content.right - 40,
-                bottom: center_y + 8,
+                left: content.left + self.s(40),
+                top: center_y - self.s(34),
+                right: content.right - self.s(40),
+                bottom: center_y + self.s(8),
             },
             self.font_title,
-            rgb(226, 233, 242),
+            rgb(255, 255, 255),
         );
         draw_text_centered(
             hdc,
             message,
             RECT {
-                left: content.left + 60,
-                top: center_y + 12,
-                right: content.right - 60,
-                bottom: center_y + 58,
+                left: content.left + self.s(60),
+                top: center_y + self.s(12),
+                right: content.right - self.s(60),
+                bottom: center_y + self.s(58),
             },
             self.font_body,
-            if is_error { rgb(248, 113, 113) } else { rgb(148, 163, 184) },
+            if is_error { rgb(255, 255, 255) } else { rgb(160, 160, 160) },
         );
         if show_progress && !is_error {
+            let track_w = self.s(220).max(80);
             let track = RECT {
-                left: center_x - 110,
-                top: center_y + 74,
-                right: center_x + 110,
-                bottom: center_y + 77,
+                left: center_x - track_w / 2,
+                top: center_y + self.s(74),
+                right: center_x + track_w / 2,
+                bottom: center_y + self.s(77),
             };
-            fill(hdc, track, rgb(22, 28, 38));
-            let phase = (self.started_at.elapsed().as_millis() / 4) as i32 % 276;
-            let segment_left = track.left + phase - 56;
+            fill(hdc, track, rgb(24, 24, 24));
+            let phase = (self.started_at.elapsed().as_millis() / 4) as i32
+                % (track_w + self.s(40)).max(1);
+            let segment_left = track.left + phase - self.s(28);
             let segment = RECT {
                 left: segment_left.max(track.left),
                 top: track.top,
-                right: (segment_left + 56).min(track.right),
+                right: (segment_left + self.s(56)).min(track.right),
                 bottom: track.bottom,
             };
             if segment.right > segment.left {
@@ -1548,21 +4512,56 @@ impl ViewerApp {
                 hdc,
                 "WINSTA CHILD TRANSPORT  ·  RDP",
                 RECT {
-                    left: content.left + 40,
-                    top: center_y + 92,
-                    right: content.right - 40,
-                    bottom: center_y + 112,
+                    left: content.left + self.s(40),
+                    top: center_y + self.s(92),
+                    right: content.right - self.s(40),
+                    bottom: center_y + self.s(112),
                 },
                 self.font_tiny,
-                rgb(78, 91, 108),
+                rgb(120, 120, 120),
             );
         }
     }
 
+    fn note_mouse_enter(&mut self) {
+        if !self.mouse_inside {
+            self.mouse_inside = true;
+            let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
+        }
+        if !self.tracking_leave {
+            let mut track = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: self.hwnd,
+                dwHoverTime: 0,
+            };
+            if unsafe { TrackMouseEvent(&mut track) }.is_ok() {
+                self.tracking_leave = true;
+            }
+        }
+    }
+
+    fn on_mouse_leave(&mut self) {
+        self.mouse_inside = false;
+        self.mouse_local = None;
+        self.tracking_leave = false;
+        self.cursor_rect = None;
+        let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
+    }
+
     fn on_mouse_move(&mut self, x: i32, y: i32) {
+        let was_over_titlebar = self.mouse_over_titlebar();
+        self.mouse_local = Some((x, y));
+        if was_over_titlebar != self.mouse_over_titlebar() {
+            let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
+        }
+        if self.update_settings_drag(x, y) {
+            return;
+        }
         if self.settings_open {
             let hover = self.settings_hit(x, y);
             if hover != self.settings_hover {
+                wgc_log(&format!("settings hover x={x} y={y} -> {hover:?}"));
                 self.settings_hover = hover;
                 let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
             }
@@ -1580,6 +4579,18 @@ impl ViewerApp {
             self.hover_action = None;
             let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
         }
+        if self.app_mode && self.shield {
+            return;
+        }
+        // Observation is passive: moving the local pointer over the picture
+        // must never move the remote pointer. Sending MOVE here made the
+        // remote cursor chase the local one over RDP and was the main source
+        // of the "viewer steals the mouse and lags" feeling.
+        if self.args.read_only {
+            self.last_mouse = None;
+            self.pending_move = None;
+            return;
+        }
         if let Some((rx, ry)) = self.map_mouse(x, y) {
             let old = self.cursor_rect;
             if !self.pointer_known {
@@ -1589,7 +4600,14 @@ impl ViewerApp {
             }
             if self.last_mouse != Some((rx, ry)) {
                 self.last_mouse = Some((rx, ry));
-                self.send_mouse(PointerFlags::MOVE, 0, rx, ry);
+                // WM_MOUSEMOVE can arrive at several hundred Hz while RDP is
+                // still writing the previous PDU. Keep only the newest point
+                // and flush at most every 4 ms; otherwise the mpsc queue grows
+                // faster than the RDP thread can drain it and every queued
+                // move arrives late, which is the classic "remote cursor
+                // trailing the local pointer" feel.
+                self.pending_move = Some((rx, ry));
+                self.flush_mouse_move(false);
             }
             if let Some(rect) = union_cursor(old, self.cursor_rect_now()) {
                 let _ = unsafe { InvalidateRect(self.hwnd, Some(&rect), false) };
@@ -1598,13 +4616,24 @@ impl ViewerApp {
     }
 
     fn on_mouse_button(&mut self, button: MouseButton, down: bool, x: i32, y: i32) {
-        let Some((rx, ry)) = self.map_mouse(x, y) else { return };
+        if self.app_mode && self.shield {
+            return;
+        }
+        if self.args.read_only {
+            return;
+        }
+        let Some((rx, ry)) = self.map_mouse(x, y) else {
+            return;
+        };
         let flag = match button {
             MouseButton::Left => PointerFlags::LEFT_BUTTON,
             MouseButton::Right => PointerFlags::RIGHT_BUTTON,
             MouseButton::Middle => PointerFlags::MIDDLE_BUTTON_OR_WHEEL,
         };
-        let mut flags = PointerFlags::MOVE | flag;
+        // Button PDUs carry state only; the preceding MOVE has already told
+        // the server where the pointer is. Real RDP clients do not set MOVE on
+        // button events.
+        let mut flags = flag;
         if down {
             flags |= PointerFlags::DOWN;
         }
@@ -1614,10 +4643,21 @@ impl ViewerApp {
             MouseButton::Middle => self.middle_down = down,
         }
         self.last_mouse = Some((rx, ry));
+        // Always publish the position as its own MOVE event first. The server
+        // does not reliably take coordinates from a button PDU alone.
+        self.pending_move = None;
+        self.send_mouse(PointerFlags::MOVE, 0, rx, ry);
         self.send_mouse(flags, 0, rx, ry);
+        self.last_move_sent = Instant::now();
     }
 
     fn on_wheel(&mut self, delta: i16) {
+        if self.app_mode && self.shield {
+            return;
+        }
+        if self.args.read_only {
+            return;
+        }
         let Some((rx, ry)) = self.last_mouse else { return };
         let mut flags = PointerFlags::VERTICAL_WHEEL;
         if delta < 0 {
@@ -1628,8 +4668,36 @@ impl ViewerApp {
     }
 
     fn on_key(&mut self, vk: u32, down: bool, extended_hint: bool) -> bool {
+        if self.app_mode && self.shield {
+            return true;
+        }
         if vk == u32::from(VK_F4.0) && unsafe { GetKeyState(18) } < 0 {
             return false;
+        }
+        // A read-only window must never forward keystrokes into the child
+        // session. Viewer shortcuts (Ctrl+Shift+…, F11, Esc) are handled in
+        // WndProc before this point; everything else is swallowed.
+        if self.args.read_only {
+            return true;
+        }
+        if self.view_mode == ViewMode::Vnc {
+            if self.args.read_only {
+                return true;
+            }
+            let Some(keysym) = vk_to_keysym(vk) else {
+                return true;
+            };
+            if down {
+                if !self.vnc_pressed.insert(keysym) {
+                    return true;
+                }
+            } else {
+                self.vnc_pressed.remove(&keysym);
+            }
+            if let Some(vnc) = &self.vnc {
+                vnc.key(keysym, down);
+            }
+            return true;
         }
         let scan = unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX) };
         if scan == 0 {
@@ -1653,6 +4721,14 @@ impl ViewerApp {
     }
 
     fn release_all_keys(&mut self) {
+        if !self.vnc_pressed.is_empty() {
+            let keys: Vec<u32> = self.vnc_pressed.drain().collect();
+            if let Some(vnc) = &self.vnc {
+                for keysym in keys {
+                    vnc.key(keysym, false);
+                }
+            }
+        }
         let keys: Vec<u16> = self.pressed_keys.drain().collect();
         if keys.is_empty() {
             return;
@@ -1668,7 +4744,10 @@ impl ViewerApp {
             events.push(FastPathInputEvent::KeyboardEvent(flags, code));
         }
         if let Some(rdp) = &self.rdp {
-            let _ = rdp.input.send(InputCommand::Events(events));
+            let _ = rdp.input.send(InputCommand::Events {
+                events,
+                queued_at: Instant::now(),
+            });
         }
     }
 
@@ -1683,10 +4762,14 @@ impl ViewerApp {
         if x < content.left || x >= content.right || y < content.top || y >= content.bottom {
             return None;
         }
-        let dst_w = (content.right - content.left).max(1) as f64;
-        let dst_h = (content.bottom - content.top).max(1) as f64;
-        let nx = src_x as f64 + (x - content.left) as f64 / dst_w * src_w as f64;
-        let ny = src_y as f64 + (y - content.top) as f64 / dst_h * src_h as f64;
+        let fit = self.fitted_rect(content, i32::from(frame.width()), i32::from(frame.height()));
+        let dst_w = (fit.right - fit.left).max(1) as f64;
+        let dst_h = (fit.bottom - fit.top).max(1) as f64;
+        let nx = src_x as f64 + (x - fit.left) as f64 / dst_w * src_w as f64;
+        let ny = src_y as f64 + (y - fit.top) as f64 / dst_h * src_h as f64;
+        // Mouse positions in MS-RDPBCGR fast-path input are physical desktop
+        // pixels. Sending desktoScaleFactor-scaled coordinates moved the
+        // remote pointer to only ~65% of the screen.
         let max_x = (src_x + src_w - 1).max(0).min(i32::from(frame.width().saturating_sub(1)));
         let max_y = (src_y + src_h - 1).max(0).min(i32::from(frame.height().saturating_sub(1)));
         Some((
@@ -1695,7 +4778,40 @@ impl ViewerApp {
         ))
     }
 
+    fn flush_mouse_move(&mut self, force: bool) {
+        if self.view_mode == ViewMode::Vnc {
+            if let Some((x, y)) = self.pending_move.take() {
+                if let Some(vnc) = &self.vnc {
+                    let mask = self.vnc_pointer_mask();
+                    vnc.pointer(mask, x, y);
+                }
+                self.last_move_sent = Instant::now();
+            }
+            return;
+        }
+        if !force && self.last_move_sent.elapsed() < Duration::from_millis(2) {
+            return;
+        }
+        let Some((x, y)) = self.pending_move.take() else {
+            return;
+        };
+        self.send_mouse(PointerFlags::MOVE, 0, x, y);
+        self.last_move_sent = Instant::now();
+    }
+
     fn send_mouse(&self, flags: PointerFlags, wheel: i16, x: u16, y: u16) {
+        if self.view_mode == ViewMode::Vnc {
+            let Some(vnc) = &self.vnc else { return };
+            let mask = self.vnc_pointer_mask();
+            if flags.contains(PointerFlags::VERTICAL_WHEEL) {
+                let button = if wheel < 0 { 16 } else { 8 };
+                vnc.pointer(mask | button, x, y);
+                vnc.pointer(mask, x, y);
+            } else {
+                vnc.pointer(mask, x, y);
+            }
+            return;
+        }
         self.send_input(FastPathInputEvent::MouseEvent(MousePdu {
             flags,
             number_of_wheel_rotation_units: wheel,
@@ -1704,12 +4820,21 @@ impl ViewerApp {
         }));
     }
 
+    fn vnc_pointer_mask(&self) -> u8 {
+        u8::from(self.left_down)
+            | (u8::from(self.middle_down) << 1)
+            | (u8::from(self.right_down) << 2)
+    }
+
     fn send_input(&self, event: FastPathInputEvent) {
         if self.args.read_only {
             return;
         }
         if let Some(rdp) = &self.rdp {
-            let _ = rdp.input.send(InputCommand::Events(vec![event]));
+            let _ = rdp.input.send(InputCommand::Events {
+                events: vec![event],
+                queued_at: Instant::now(),
+            });
         }
     }
 
@@ -1768,8 +4893,21 @@ impl ViewerApp {
         src_y: i32,
         src_w: u16,
         src_h: u16,
+        source_w: u16,
+        source_h: u16,
         clip: RECT,
     ) {
+        // Observation uses the local Windows pointer. Drawing the delayed
+        // remote pointer on top of it produces two cursors and makes the
+        // window feel as if it has grabbed the mouse.
+        if !self.mouse_inside || self.mouse_over_titlebar() {
+            self.cursor_rect = None;
+            return;
+        }
+        if self.args.read_only {
+            self.cursor_rect = None;
+            return;
+        }
         if !self.pointer_visible || self.app_mode && self.app_focus.is_none() {
             self.cursor_rect = None;
             return;
@@ -1785,8 +4923,8 @@ impl ViewerApp {
             return;
         }
 
-        let scale_x = (dst.right - dst.left) as f32 / f32::from(src_w.max(1));
-        let scale_y = (dst.bottom - dst.top) as f32 / f32::from(src_h.max(1));
+        let scale_x = (dst.right - dst.left) as f32 / f32::from(source_w.max(1));
+        let scale_y = (dst.bottom - dst.top) as f32 / f32::from(source_h.max(1));
         let local_x = (pointer_x - src_x) as f32;
         let local_y = (pointer_y - src_y) as f32;
         let scale = scale_x.min(scale_y);
@@ -1856,6 +4994,96 @@ impl ViewerApp {
         }
         self.cursor_rect = Some(rect);
     }
+
+    fn draw_agent_cursor(
+        &self,
+        hdc: HDC,
+        dst: RECT,
+        frame: &Frame,
+        src_x: i32,
+        src_y: i32,
+        clip: RECT,
+    ) {
+        if !self.mouse_inside || self.mouse_over_titlebar() {
+            return;
+        }
+        let Some((x, y)) = self.agent_cursor else { return };
+        if self
+            .agent_cursor_last_at
+            .map(|at| at.elapsed() >= Duration::from_millis(8_000))
+            .unwrap_or(true)
+        {
+            return;
+        }
+        if x < src_x
+            || y < src_y
+            || x >= src_x + i32::from(frame.width())
+            || y >= src_y + i32::from(frame.height())
+        {
+            return;
+        }
+        let scale_x = (dst.right - dst.left) as f32 / f32::from(frame.width().max(1));
+        let scale_y = (dst.bottom - dst.top) as f32 / f32::from(frame.height().max(1));
+        let cx = dst.left + ((x - src_x) as f32 * scale_x).round() as i32;
+        let cy = dst.top + ((y - src_y) as f32 * scale_y).round() as i32;
+        let radius = self.s(11).max(6);
+        let click = self
+            .agent_cursor_click_at
+            .map(|at| at.elapsed() < Duration::from_millis(480))
+            .unwrap_or(false);
+        let pulse = if click { self.s(8).max(4) } else { 0 };
+        let ring = RECT {
+            left: cx - radius - pulse,
+            top: cy - radius - pulse,
+            right: cx + radius + pulse,
+            bottom: cy + radius + pulse,
+        };
+        if !intersects(ring, clip) {
+            return;
+        }
+        unsafe {
+            let saved = SaveDC(hdc);
+            let _ = IntersectClipRect(hdc, clip.left, clip.top, clip.right, clip.bottom);
+            let brush = CreateSolidBrush(rgb(0, 0, 0));
+            let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
+            let pen = CreatePen(PS_SOLID, self.s(2).max(1), accent());
+            let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+            let _ = Ellipse(
+                hdc,
+                ring.left,
+                ring.top,
+                ring.right,
+                ring.bottom,
+            );
+            let _ = SelectObject(hdc, old_pen);
+            let _ = SelectObject(hdc, old_brush);
+            let _ = DeleteObject(HGDIOBJ(pen.0));
+            let _ = DeleteObject(HGDIOBJ(brush.0));
+            fill(
+                hdc,
+                RECT {
+                    left: cx - self.s(2).max(1),
+                    top: cy - self.s(8).max(3),
+                    right: cx + self.s(2).max(1),
+                    bottom: cy + self.s(8).max(3),
+                },
+                rgb(255, 255, 255),
+            );
+            fill(
+                hdc,
+                RECT {
+                    left: cx - self.s(8).max(3),
+                    top: cy - self.s(2).max(1),
+                    right: cx + self.s(8).max(3),
+                    bottom: cy + self.s(2).max(1),
+                },
+                rgb(255, 255, 255),
+            );
+            if saved != 0 {
+                let _ = RestoreDC(hdc, saved);
+            }
+        }
+    }
 }
 
 impl Drop for ViewerApp {
@@ -1864,7 +5092,7 @@ impl Drop for ViewerApp {
         self.release_backbuffer();
         self.release_pointer_cache();
         unsafe {
-            for font in [self.font_title, self.font_body, self.font_small, self.font_tiny] {
+            for font in [self.font_title, self.font_body, self.font_small, self.font_menu, self.font_tiny, self.font_icon] {
                 if !font.0.is_null() {
                     let _ = DeleteObject(HGDIOBJ(font.0));
                 }
@@ -1878,10 +5106,45 @@ impl Drop for ViewerApp {
 impl ViewerApp {
     fn init_fonts(&mut self) {
         unsafe {
-            self.font_title = make_font(20, FW_SEMIBOLD.0);
-            self.font_body = make_font(14, FW_NORMAL.0);
-            self.font_small = make_font(12, FW_SEMIBOLD.0);
-            self.font_tiny = make_font(11, FW_NORMAL.0);
+            for font in [self.font_title, self.font_body, self.font_small, self.font_menu, self.font_tiny, self.font_icon] {
+                if !font.0.is_null() {
+                    let _ = DeleteObject(HGDIOBJ(font.0));
+                }
+            }
+            let scale = self.ui_scale.max(1.0);
+            self.font_title = make_font_named(
+                (15.0 * scale).round().max(12.0) as i32,
+                FW_SEMIBOLD.0,
+                "Segoe UI Variable Display",
+            );
+            self.font_body = make_font_named(
+                (13.5 * scale).round().max(11.0) as i32,
+                FW_NORMAL.0,
+                "Microsoft YaHei UI",
+            );
+            self.font_small = make_font_named(
+                (12.0 * scale).round().max(10.0) as i32,
+                FW_SEMIBOLD.0,
+                "Microsoft YaHei UI",
+            );
+            self.font_menu = make_font_named(
+                (13.5 * scale * TRAY_MENU_SCALE).round().max(10.0) as i32,
+                FW_NORMAL.0,
+                "Microsoft YaHei UI",
+            );
+            self.font_tiny = make_font_named(
+                (10.5 * scale).round().max(9.0) as i32,
+                FW_NORMAL.0,
+                "Microsoft YaHei UI",
+            );
+            // Windows 11 caption glyphs. Keeping a dedicated icon font means
+            // the caption stays crisp at every DPI instead of reusing a 15px
+            // text font for "—", "□", "×".
+            self.font_icon = make_font_named(
+                (10.0 * scale).round().max(8.0) as i32,
+                FW_NORMAL.0,
+                "Segoe Fluent Icons",
+            );
         }
     }
 }
@@ -1915,7 +5178,12 @@ unsafe extern "system" fn wndproc(
         }
         WM_CREATE => {
             if let Some(app) = app {
-                app.dpi = GetDpiForWindow(hwnd);
+                // Use the monitor DPI when available; WM_CREATE can run before
+                // the HWND is associated with a monitor, so fall back to the
+                // system DPI rather than defaulting to 96 and painting at 100%.
+                let dpi = GetDpiForWindow(hwnd);
+                app.dpi = if dpi > 0 { dpi } else { GetDpiForSystem() }.max(96);
+                app.ui_scale = (app.dpi as f32 / 96.0).clamp(1.0, 2.5);
                 app.init_fonts();
                 set_dark_titlebar(hwnd);
             }
@@ -1931,6 +5199,23 @@ unsafe extern "system" fn wndproc(
             }
             LRESULT(0)
         }
+        0x0318 => {
+            // WM_PRINTCLIENT: render the current UI into the caller's DC. This
+            // keeps PrintWindow/DWM captures correct when the viewer is occluded.
+            if let Some(app) = app {
+                let hdc = HDC(wparam.0 as *mut c_void);
+                let mut client = RECT::default();
+                let _ = GetClientRect(hwnd, &mut client);
+                let damage = RECT {
+                    left: 0,
+                    top: 0,
+                    right: client.right.max(1),
+                    bottom: client.bottom.max(1),
+                };
+                app.paint_to(hdc, damage);
+            }
+            LRESULT(0)
+        }
         WM_ERASEBKGND => LRESULT(1),
         WM_MOUSEACTIVATE => LRESULT(1), // MA_ACTIVATE: never swallow the first click
         WM_NCCALCSIZE => {
@@ -1939,6 +5224,20 @@ unsafe extern "system" fn wndproc(
             } else {
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
+        }
+        WM_NCLBUTTONDOWN => {
+            if let Some(app) = app {
+                let hit = wparam.0 as u32;
+                if matches!(
+                    hit,
+                    HTLEFT | HTRIGHT | HTTOP | HTBOTTOM | HTTOPLEFT | HTTOPRIGHT
+                        | HTBOTTOMLEFT | HTBOTTOMRIGHT
+                ) {
+                    app.begin_resize(hit);
+                    return LRESULT(0);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_NCHITTEST => {
             if let Some(app) = app {
@@ -1949,9 +5248,16 @@ unsafe extern "system" fn wndproc(
                 let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
                 let mut point = POINT { x, y };
                 let _ = ScreenToClient(hwnd, &mut point);
+                // Fitts' law: the caption targets, especially Close, must win
+                // over the resize border. Otherwise the outer 8px ring turns
+                // the top-right corner into HTTOPRIGHT and eats the most
+                // valuable pixels of the close button.
+                if app.caption_hit(point.x, point.y).is_some() {
+                    return LRESULT(HTCLIENT as isize);
+                }
                 let mut client = RECT::default();
                 let _ = GetClientRect(hwnd, &mut client);
-                let edge = 6;
+                let edge = app.s(8).max(4);
                 let left = point.x < edge;
                 let right = point.x >= client.right - edge;
                 let top = point.y < edge;
@@ -1961,10 +5267,10 @@ unsafe extern "system" fn wndproc(
                     (true, _, _, true) => HTTOPRIGHT,
                     (_, true, true, _) => HTBOTTOMLEFT,
                     (_, true, _, true) => HTBOTTOMRIGHT,
-                    (true, _, _, _) => HTTOP,
-                    (_, true, _, _) => HTBOTTOM,
-                    (_, _, true, _) => HTLEFT,
-                    (_, _, _, true) => HTRIGHT,
+                    (true, _, false, false) => HTTOP,
+                    (_, true, false, false) => HTBOTTOM,
+                    (false, false, true, _) => HTLEFT,
+                    (false, false, _, true) => HTRIGHT,
                     _ => HTCLIENT,
                 };
                 return LRESULT(hit as isize);
@@ -1972,7 +5278,24 @@ unsafe extern "system" fn wndproc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_SIZE => {
+            if let Some(app) = app {
+                app.update_scale();
+                app.apply_topmost();
+            }
             let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_SIZING => {
+            if let Some(app) = app {
+                app.apply_sizing_rule(wparam.0 as u32, lparam);
+            }
+            LRESULT(1)
+        }
+        WM_EXITSIZEMOVE => {
+            if let Some(app) = app {
+                app.save_bounds();
+                app.apply_topmost();
+            }
             LRESULT(0)
         }
         WM_TIMER => {
@@ -1981,11 +5304,28 @@ unsafe extern "system" fn wndproc(
             }
             LRESULT(0)
         }
+        WM_APP_FRAME => {
+            if let Some(app) = app {
+                app.on_timer();
+            }
+            LRESULT(0)
+        }
         WM_MOUSEMOVE => {
             if let Some(app) = app {
+                if app.resizing() {
+                    app.update_resize();
+                    return LRESULT(0);
+                }
                 let x = lparam.0 as i32 & 0xffff;
                 let y = ((lparam.0 >> 16) & 0xffff) as i32;
+                app.note_mouse_enter();
                 app.on_mouse_move(x, y);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            if let Some(app) = app {
+                app.on_mouse_leave();
             }
             LRESULT(0)
         }
@@ -1993,13 +5333,36 @@ unsafe extern "system" fn wndproc(
             if let Some(app) = app {
                 let x = lparam.0 as i32 & 0xffff;
                 let y = ((lparam.0 >> 16) & 0xffff) as i32;
-                if !app.is_fullscreen
+                let on_header = !app.is_fullscreen
                     && y >= 0
                     && y < app.header_height()
-                    && !app.settings_open
-                    && app.hit_header(x, y).is_none()
+                    && !app.settings_open;
+                if on_header && app.hit_header(x, y).is_none() {
+                    app.perform_header_action(HeaderAction::Maximize);
+                    return LRESULT(0);
+                }
+                if !app.is_fullscreen
+                    && app.args.read_only
+                    && !app.app_mode
+                    && app
+                        .content_rect()
+                        .map(|content| {
+                            x >= content.left
+                                && x < content.right
+                                && y >= content.top
+                                && y < content.bottom
+                        })
+                        .unwrap_or(false)
                 {
                     app.perform_header_action(HeaderAction::Maximize);
+                    return LRESULT(0);
+                }
+                // The second press of a remote double-click arrives as
+                // WM_LBUTTONDBLCLK, not WM_LBUTTONDOWN. Forward it or the
+                // child session only ever sees a single click.
+                if !app.settings_open {
+                    app.on_mouse_button(MouseButton::Left, true, x, y);
+                    let _ = unsafe { SetFocus(hwnd) };
                 }
             }
             LRESULT(0)
@@ -2007,6 +5370,13 @@ unsafe extern "system" fn wndproc(
         WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN
         | WM_MBUTTONUP => {
             if let Some(app) = app {
+                if msg == WM_LBUTTONUP && app.resizing() {
+                    app.finish_resize();
+                    return LRESULT(0);
+                }
+                if msg == WM_LBUTTONUP && app.end_settings_drag() {
+                    return LRESULT(0);
+                }
                 let x = lparam.0 as i32 & 0xffff;
                 let y = ((lparam.0 >> 16) & 0xffff) as i32;
                 let button = match msg {
@@ -2016,24 +5386,62 @@ unsafe extern "system" fn wndproc(
                 };
                 let down = matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN);
                 if down && matches!(button, MouseButton::Left) {
+                    wgc_log(&format!(
+                        "lbutton down x={x} y={y} hwnd={:?} open={} full={} header={}",
+                        hwnd, app.settings_open, app.is_fullscreen, app.header_height()
+                    ));
                     if let Some(action) = app.hit_header(x, y) {
+                        wgc_log(&format!("header click x={x} y={y} action={action:?}"));
                         app.perform_header_action(action);
                         return LRESULT(0);
                     }
                     if app.settings_open {
+                        if let Some(content) = app.content_rect() {
+                            let panel = app.current_settings_panel(content);
+                            wgc_log(&format!(
+                                "settings click x={x} y={y} scale={:.4} content={},{},{},{} panel={},{},{},{}",
+                                app.ui_scale,
+                                content.left,
+                                content.top,
+                                content.right,
+                                content.bottom,
+                                panel.left,
+                                panel.top,
+                                panel.right,
+                                panel.bottom
+                            ));
+                        }
                         if let Some(action) = app.settings_hit(x, y) {
+                            wgc_log(&format!("settings action {action:?}"));
                             app.apply_settings_action(action);
                         } else if let Some(content) = app.content_rect() {
-                            let panel = settings_panel(content);
+                            let panel = app.current_settings_panel(content);
                             let inside = x >= panel.left
                                 && x < panel.right
                                 && y >= panel.top
                                 && y < panel.bottom;
                             if !inside {
                                 app.apply_settings_action(SettingsAction::Dismiss);
+                            } else {
+                                app.begin_settings_drag(x, y, panel);
                             }
                         }
                         return LRESULT(0);
+                    }
+                    if app.app_mode && app.shield {
+                        let pill_hit = app
+                            .shield_pill_rect()
+                            .map(|pill| x >= pill.left && x < pill.right && y >= pill.top && y < pill.bottom)
+                            .unwrap_or(false);
+                        if pill_hit {
+                            app.disarm_shield();
+                            return LRESULT(0);
+                        }
+                        if let Some(content) = app.content_rect() {
+                            if x >= content.left && x < content.right && y >= content.top && y < content.bottom {
+                                return LRESULT(0);
+                            }
+                        }
                     }
                     if !app.is_fullscreen && y < app.header_height() {
                         let mut point = POINT { x, y };
@@ -2048,6 +5456,37 @@ unsafe extern "system" fn wndproc(
                                 LPARAM(packed),
                             )
                         };
+                        return LRESULT(0);
+                    }
+                    // Read-only is a picture-in-picture surface: drag from the
+                    // remote image moves the window, matching HostForm. When
+                    // controlling, clicks belong to the child session.
+                    if app.args.read_only
+                        && !app.app_mode
+                        && !unsafe { IsZoomed(hwnd) }.as_bool()
+                        && app
+                            .content_rect()
+                            .map(|content| {
+                                x >= content.left
+                                    && x < content.right
+                                    && y >= content.top
+                                    && y < content.bottom
+                            })
+                            .unwrap_or(false)
+                    {
+                        let mut point = POINT { x, y };
+                        let _ = unsafe { ClientToScreen(hwnd, &mut point) };
+                        let _ = unsafe { ReleaseCapture() };
+                        let packed = ((point.y as isize) << 16) | (point.x as isize & 0xffff);
+                        let _ = unsafe {
+                            SendMessageW(
+                                hwnd,
+                                WM_NCLBUTTONDOWN,
+                                WPARAM(HTCAPTION as usize),
+                                LPARAM(packed),
+                            )
+                        };
+                        app.save_bounds();
                         return LRESULT(0);
                     }
                 }
@@ -2093,10 +5532,6 @@ unsafe extern "system" fn wndproc(
                                 app.toggle_control();
                                 true
                             }
-                            0x50 => {
-                                app.toggle_pin();
-                                true
-                            }
                             0x41 => {
                                 app.toggle_app_mode();
                                 true
@@ -2131,11 +5566,17 @@ unsafe extern "system" fn wndproc(
                     let _ = unsafe { ScreenToClient(hwnd, &mut point) };
                     let mut client = RECT::default();
                     let _ = unsafe { GetClientRect(hwnd, &mut client) };
-                    let (header, footer, settings_open) = app.map_or((0, 0, false), |app| {
-                        (app.header_height(), app.footer_height(), app.settings_open)
-                    });
+                    let (header, footer, settings_open, read_only) =
+                        app.map_or((0, 0, false, false), |app| {
+                            (
+                                app.header_height(),
+                                app.footer_height(),
+                                app.settings_open,
+                                app.args.read_only,
+                            )
+                        });
                     let over_chrome = point.y < header || point.y >= client.bottom - footer;
-                    let cursor = if settings_open || over_chrome {
+                    let cursor = if settings_open || over_chrome || read_only {
                         unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default()
                     } else {
                         HCURSOR(ptr::null_mut())
@@ -2156,15 +5597,31 @@ unsafe extern "system" fn wndproc(
         WM_DPICHANGED => {
             if let Some(app) = app {
                 app.dpi = (wparam.0 & 0xffff) as u32;
+                app.update_scale();
+                let rect = lparam.0 as *const RECT;
+                if !rect.is_null() {
+                    let r = *rect;
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        r.left,
+                        r.top,
+                        r.right - r.left,
+                        r.bottom - r.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
                 let _ = InvalidateRect(hwnd, None, false);
             }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
+            LRESULT(0)
         }
         WM_GETMINMAXINFO => {
             let info = lparam.0 as *mut MINMAXINFO;
             if !info.is_null() {
-                (*info).ptMinTrackSize.x = MIN_CLIENT_W;
-                (*info).ptMinTrackSize.y = MIN_CLIENT_H + CONTENT_CHROME_H;
+                let scale = app.map(|a| a.ui_scale).unwrap_or(1.0);
+                let s = |v: i32| ((v as f32) * scale).round() as i32;
+                (*info).ptMinTrackSize.x = s(MIN_CLIENT_W).max(320);
+                (*info).ptMinTrackSize.y = (s(MIN_CLIENT_H) + s(CONTENT_CHROME_H)).max(220);
                 let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
                 let mut monitor_info = MONITORINFO {
                     cbSize: size_of::<MONITORINFO>() as u32,
@@ -2184,11 +5641,73 @@ unsafe extern "system" fn wndproc(
             }
             LRESULT(0)
         }
+        WM_SYSCOMMAND => {
+            // Keep the normal shell minimize behavior now that the viewer has
+            // a taskbar button. Closing (WM_CLOSE) still parks in the tray.
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_CAPTURECHANGED => {
+            if let Some(app) = app {
+                if app.resizing() {
+                    app.cancel_resize();
+                }
+                app.settings_drag = None;
+            }
+            LRESULT(0)
+        }
         WM_CLOSE => {
             if let Some(app) = app {
+                // The tray icon is the session's presence indicator; closing
+                // the window only hides it, exactly like the legacy host.
+                if app.tray_added {
+                    app.hide_to_tray();
+                    return LRESULT(0);
+                }
                 app.shutdown();
             }
             let _ = unsafe { DestroyWindow(hwnd) };
+            LRESULT(0)
+        }
+        WM_MEASUREITEM => {
+            let measure = lparam.0 as *mut MenuMeasureItem;
+            if !measure.is_null() {
+                unsafe {
+                    let scale = app.map(|app| app.ui_scale).unwrap_or(1.0);
+                    // Owner-drawn rows use the same scaled fonts as the rest
+                    // of the UI. A fixed 320px row clipped the long headless
+                    // label at 150% DPI and made the tray menu look broken.
+                    (*measure).item_width =
+                        (460.0 * scale * TRAY_MENU_SCALE).round() as u32;
+                    (*measure).item_height = if (*measure).item_id == 0 {
+                        (11.0 * scale * TRAY_MENU_SCALE).round() as u32
+                    } else {
+                        (30.0 * scale * TRAY_MENU_SCALE).round() as u32
+                    };
+                }
+            }
+            LRESULT(1)
+        }
+        WM_DRAWITEM => {
+            if let Some(app) = app {
+                app.draw_tray_menu_item(lparam);
+            }
+            LRESULT(1)
+        }
+        WM_TRAY_REFRESH => {
+            if let Some(app) = app {
+                app.refresh_tray_icon();
+            }
+            LRESULT(0)
+        }
+        WM_TRAY => {
+            if let Some(app) = app {
+                let event = (lparam.0 as u32) & 0xffff;
+                match event {
+                    0x0203 => app.show_viewer(),      // WM_LBUTTONDBLCLK
+                    0x0205 | 0x007b => app.show_tray_menu(), // WM_RBUTTONUP / WM_CONTEXTMENU
+                    _ => {}
+                }
+            }
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -2227,6 +5746,206 @@ fn app_icon(instance: HINSTANCE, size: i32) -> HICON {
     }
 }
 
+fn viewer_codec_path() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("cua")
+        .join("viewer-codec.json")
+}
+
+fn load_viewer_codec() -> Option<RdpCodec> {
+    let raw = std::fs::read_to_string(viewer_codec_path()).ok()?;
+    let value: Value = serde_json::from_str(&raw).ok()?;
+    if value.get("schema").and_then(Value::as_str) != Some("cua-viewer-codec") {
+        return None;
+    }
+    value
+        .get("codec")
+        .and_then(Value::as_str)
+        .and_then(RdpCodec::parse)
+}
+
+fn save_viewer_codec(codec: RdpCodec) {
+    let path = viewer_codec_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let value = serde_json::json!({
+        "schema": "cua-viewer-codec",
+        "codec": codec.as_str(),
+    });
+    if let Ok(text) = serde_json::to_string_pretty(&value) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+fn viewer_geometry_path() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("cua")
+        .join("viewer-v2.json")
+}
+
+fn load_viewer_geometry() -> Option<(i32, i32, i32, i32)> {
+    let raw = std::fs::read_to_string(viewer_geometry_path()).ok()?;
+    let value: Value = serde_json::from_str(&raw).ok()?;
+    if value.get("schema").and_then(Value::as_str) != Some("cua-viewer-v2") {
+        return None;
+    }
+    let x = value.get("x")?.as_i64()? as i32;
+    let y = value.get("y")?.as_i64()? as i32;
+    let width = value.get("width")?.as_i64()? as i32;
+    let height = value.get("height")?.as_i64()? as i32;
+    if width < MIN_CLIENT_W || height < MIN_CLIENT_H {
+        return None;
+    }
+    Some((x, y, width, height))
+}
+
+fn save_viewer_geometry(hwnd: HWND) {
+    let mut outer = RECT::default();
+    let mut client = RECT::default();
+    unsafe {
+        if GetWindowRect(hwnd, &mut outer).is_err() || GetClientRect(hwnd, &mut client).is_err() {
+            return;
+        }
+    }
+    let width = client.right.max(1);
+    let height = client.bottom.max(1);
+    let path = viewer_geometry_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let value = serde_json::json!({
+        "schema": "cua-viewer-v2",
+        "x": outer.left,
+        "y": outer.top,
+        "width": width,
+        "height": height,
+    });
+    if let Ok(text) = serde_json::to_string_pretty(&value) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+fn session_host_exe() -> Option<PathBuf> {
+    let sibling = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(PathBuf::from))?;
+    let host = sibling.join("cua-session-host.exe");
+    host.is_file().then_some(host)
+}
+
+fn session_state_owned(session_id: u32) -> bool {
+    let path = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("cua")
+        .join("session.json");
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    value.get("child_owned").and_then(Value::as_bool).unwrap_or(false)
+        && value
+            .get("child_session_id")
+            .and_then(Value::as_u64)
+            .map(|id| id == u64::from(session_id))
+            .unwrap_or(false)
+}
+
+fn read_headless_setting() -> bool {
+    let output = Command::new("reg")
+        .args([
+            "query",
+            r"HKCU\Software\cua\Vnc",
+            "/v",
+            "HeadlessAutoDisable",
+        ])
+        .creation_flags(0x0800_0000)
+        .output();
+    output
+        .map(|output| String::from_utf8_lossy(&output.stdout).contains("0x1"))
+        .unwrap_or(false)
+}
+
+fn write_headless_setting(enabled: bool) {
+    let _ = Command::new("reg")
+        .args([
+            "add",
+            r"HKCU\Software\cua\Vnc",
+            "/v",
+            "HeadlessAutoDisable",
+            "/t",
+            "REG_DWORD",
+            "/d",
+            if enabled { "1" } else { "0" },
+            "/f",
+        ])
+        .creation_flags(0x0800_0000)
+        .status();
+}
+
+#[repr(C)]
+struct LocalTime {
+    year: u16,
+    month: u16,
+    day_of_week: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    milliseconds: u16,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetLocalTime(system_time: *mut LocalTime);
+}
+
+fn timestamp_suffix() -> String {
+    let mut now = LocalTime {
+        year: 0,
+        month: 0,
+        day_of_week: 0,
+        day: 0,
+        hour: 0,
+        minute: 0,
+        second: 0,
+        milliseconds: 0,
+    };
+    unsafe { GetLocalTime(&mut now) };
+    format!(
+        "{:04}{:02}{:02}-{:02}{:02}{:02}",
+        now.year, now.month, now.day, now.hour, now.minute, now.second
+    )
+}
+
+fn copy_directory(source: &Path, destination: &Path) -> Result<()> {
+    std::fs::create_dir_all(destination)
+        .with_context(|| format!("create {}", destination.display()))?;
+    for entry in std::fs::read_dir(source)
+        .with_context(|| format!("read {}", source.display()))?
+    {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let name = entry.file_name();
+        let from = entry.path();
+        let to = destination.join(&name);
+        if file_type.is_dir() {
+            copy_directory(&from, &to)?;
+        } else if file_type.is_file() {
+            std::fs::copy(&from, &to)
+                .with_context(|| format!("copy {}", from.display()))?;
+        }
+    }
+    Ok(())
+}
+
 fn app_from_window(hwnd: HWND) -> Option<&'static mut ViewerApp> {
     unsafe {
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ViewerApp;
@@ -2243,9 +5962,11 @@ fn set_dark_titlebar(hwnd: HWND) {
             &enabled as *const _ as *const c_void,
             size_of::<u32>() as u32,
         );
-        let caption = rgb(9, 11, 15);
-        let text = rgb(238, 243, 249);
-        let border = rgb(9, 11, 15);
+        let caption = rgb(0, 0, 0);
+        let text = rgb(255, 255, 255);
+        // The custom chrome is already square-edged, so let DWM round only
+        // the outer Win11 frame and keep the client surface pure black.
+        let border: u32 = 0xFFFF_FFFE;
         let corner: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -2280,77 +6001,279 @@ fn status_block_width(width: i32) -> i32 {
 
 const CAPTION_W: i32 = 138;
 
-fn caption_buttons(width: i32, maximized: bool) -> Vec<(HeaderAction, RECT, &'static str)> {
+fn caption_buttons(width: i32, header: i32, scale: f32, maximized: bool) -> Vec<(HeaderAction, RECT, &'static str)> {
+    let s = |v: i32| ((v as f32) * scale).round() as i32;
+    // Native Windows 11 metrics: 46 DIP per caption button, 32 DIP tall.
+    // The hit rectangle is flush with the top-right corner: at 150% DPI the
+    // close target is 69×48 px, so the user can slam the pointer into the
+    // corner without pixel-hunting (Fitts' law).
+    let button = s(46).max(30);
+    let start = width - button * 3;
     let top = 0;
-    let bottom = HEADER_H;
-    let start = width - CAPTION_W;
-    let glyphs = [
-        (HeaderAction::Minimize, "—"),
+    let bottom = header;
+    [
+        (HeaderAction::Minimize, "\u{E921}"),
         (
             HeaderAction::Maximize,
-            if maximized { "❐" } else { "□" },
+            if maximized { "\u{E923}" } else { "\u{E922}" },
         ),
-        (HeaderAction::Close, "×"),
-    ];
-    glyphs
-        .into_iter()
-        .enumerate()
-        .map(|(index, (action, glyph))| {
-            let left = start + index as i32 * 46;
-            (
-                action,
-                RECT { left, top, right: left + 46, bottom },
-                glyph,
-            )
-        })
-        .collect()
+        (HeaderAction::Close, "\u{E8BB}"),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, (action, glyph))| {
+        let left = start + index as i32 * button;
+        (
+            action,
+            RECT { left, top, right: left + button, bottom },
+            glyph,
+        )
+    })
+    .collect()
 }
 
-fn header_buttons(width: i32, read_only: bool) -> Vec<(HeaderAction, RECT, &'static str)> {
-    let compact = width < 980;
-    let gap = if compact { 6 } else { 8 };
-    let take_width = if compact { 66 } else { 82 };
-    let small_width = if compact { 42 } else { 46 };
-    let mut items: Vec<(HeaderAction, i32, &'static str)> = vec![
-        (
-            HeaderAction::TakeControl,
-            take_width,
-            if read_only { "TAKE" } else { "RELEASE" },
-        ),
-        (HeaderAction::Pin, small_width, "PIN"),
-        (HeaderAction::AppOnly, small_width, "APP"),
-        (HeaderAction::Settings, if compact { 42 } else { 44 }, "SET"),
-    ];
-    if !compact {
-        items.push((HeaderAction::Fit, 44, "FIT"));
-    }
-
-    let total = items.iter().map(|(_, w, _)| *w).sum::<i32>()
-        + gap * (items.len().saturating_sub(1) as i32);
-    let mut left = width - CAPTION_W - status_block_width(width) - 12 - total;
+fn header_buttons(
+    width: i32,
+    header: i32,
+    read_only: bool,
+    _app_mode: bool,
+    scale: f32,
+    _hover: Option<HeaderAction>,
+    compact: bool,
+) -> Vec<(HeaderAction, RECT, &'static str)> {
+    let s = |v: i32| ((v as f32) * scale).round() as i32;
+    let gap = s(6).max(3);
+    let height = s(30).max(20).min(header - s(4).max(2));
+    let top = (header - height) / 2;
+    let takeover = (
+        if read_only {
+            HeaderAction::TakeControl
+        } else {
+            HeaderAction::ReleaseControl
+        },
+        if read_only { "接管控制" } else { "释放控制" },
+        s(104),
+    );
+    let items: Vec<(HeaderAction, &'static str, i32)> = if compact {
+        vec![takeover]
+    } else {
+        vec![
+            takeover,
+            (HeaderAction::Settings, "设置", s(64)),
+            (HeaderAction::Edge, "浏览器", s(74)),
+            (HeaderAction::Mode, "观察模式", s(92)),
+        ]
+    };
+    let total: i32 = items.iter().map(|item| item.2).sum::<i32>()
+        + gap * (items.len() as i32 - 1).max(0);
+    // Eight DIP breathing room between the command cluster and the native
+    // caption target, so the close target owns the entire corner.
+    let caption = s(CAPTION_W);
+    let mut left = width - s(8) - caption - total;
     let mut result = Vec::with_capacity(items.len());
-    for (action, item_width, label) in items {
-        let rect = RECT {
-            left,
-            top: 16,
-            right: left + item_width,
-            bottom: 48,
-        };
-        result.push((action, rect, label));
+    for (action, label, item_width) in items {
+        result.push((
+            action,
+            RECT {
+                left,
+                top,
+                right: left + item_width,
+                bottom: top + height,
+            },
+            label,
+        ));
         left += item_width + gap;
     }
     result
 }
 
-const SETTINGS_W: i32 = 392;
-const SETTINGS_ROW_H: i32 = 40;
-const SETTINGS_ROW_GAP: i32 = 6;
+/// `FileVersionInfo.FileVersion` equivalent for the browser summary.
+fn file_version(path: &Path) -> Option<String> {
+    use windows::Win32::Storage::FileSystem::{
+        GetFileVersionInfoW, GetFileVersionInfoSizeW, VerQueryValueW,
+    };
+    let Some(text) = path.to_str() else { return None };
+    let name = wide(text);
+    unsafe {
+        let size = GetFileVersionInfoSizeW(PCWSTR::from_raw(name.as_ptr()), None);
+        if size == 0 {
+            return None;
+        }
+        let mut data = vec![0u8; size as usize];
+        GetFileVersionInfoW(
+            PCWSTR::from_raw(name.as_ptr()),
+            0,
+            size,
+            data.as_mut_ptr() as *mut c_void,
+        )
+        .ok()?;
+        let mut block: *mut c_void = ptr::null_mut();
+        let mut length = 0u32;
+        if !VerQueryValueW(
+            data.as_ptr() as *const c_void,
+            w!("\\"),
+            &mut block,
+            &mut length,
+        )
+        .as_bool()
+            || block.is_null()
+            || length < 16
+        {
+            return None;
+        }
+        let ms = ptr::read_unaligned((block as *const u8).add(8) as *const u32);
+        let ls = ptr::read_unaligned((block as *const u8).add(12) as *const u32);
+        Some(format!(
+            "{}.{}.{}.{}",
+            ms >> 16,
+            ms & 0xffff,
+            ls >> 16,
+            ls & 0xffff
+        ))
+    }
+}
 
-fn settings_panel(content: RECT) -> RECT {
-    let height = 430.min((content.bottom - content.top - 32).max(320));
-    let width = SETTINGS_W.min((content.right - content.left - 48).max(280));
+fn text_width(font: HFONT, text: &str) -> i32 {
+    if font.0.is_null() {
+        return 0;
+    }
+    unsafe {
+        let dc = CreateCompatibleDC(None);
+        if dc.0.is_null() {
+            return 0;
+        }
+        let old = SelectObject(dc, HGDIOBJ(font.0));
+        let mut wide: Vec<u16> = text.encode_utf16().collect();
+        let mut size = SIZE::default();
+        let _ = GetTextExtentPoint32W(dc, &mut wide, &mut size);
+        let _ = SelectObject(dc, old);
+        let _ = DeleteDC(dc);
+        size.cx
+    }
+}
+
+fn fill_round_rect(hdc: HDC, rect: RECT, radius: i32, fill_color: COLORREF, border_color: Option<COLORREF>) {
+    unsafe {
+        let region = CreateRoundRectRgn(
+            rect.left,
+            rect.top,
+            rect.right + 1,
+            rect.bottom + 1,
+            radius.max(1),
+            radius.max(1),
+        );
+        if region.0.is_null() {
+            return;
+        }
+        let brush = CreateSolidBrush(fill_color);
+        let _ = FillRgn(hdc, region, brush);
+        if let Some(color) = border_color {
+            let border = CreateSolidBrush(color);
+            let _ = FrameRgn(hdc, region, border, 1, 1);
+            let _ = DeleteObject(HGDIOBJ(border.0));
+        }
+        let _ = DeleteObject(HGDIOBJ(brush.0));
+        let _ = DeleteObject(HGDIOBJ(region.0));
+    }
+}
+
+fn draw_status_pill(hdc: HDC, rect: RECT, text: &str, dot_color: COLORREF, font: HFONT, radius: i32) {
+    fill_round_rect(
+        hdc,
+        rect,
+        radius,
+        rgb(10, 10, 10),
+        Some(rgb(48, 48, 48)),
+    );
+    let dot = radius * 2 + 2;
+    let dot_rect = RECT {
+        left: rect.left + radius + 3,
+        top: (rect.top + rect.bottom - dot) / 2,
+        right: rect.left + radius + 3 + dot,
+        bottom: (rect.top + rect.bottom + dot) / 2,
+    };
+    fill_round_rect(hdc, dot_rect, dot / 2, dot_color, None);
+    draw_text(
+        hdc,
+        text,
+        RECT {
+            left: dot_rect.right + radius + 2,
+            top: rect.top,
+            right: rect.right - radius,
+            bottom: rect.bottom,
+        },
+        font,
+        rgb(255, 255, 255),
+    );
+}
+
+fn draw_fluent_button(
+    hdc: HDC,
+    rect: RECT,
+    label: &str,
+    font: HFONT,
+    accent: bool,
+    hovered: bool,
+    danger: bool,
+    radius: i32,
+) {
+    let (fill_color, border, text_color) = if accent {
+        if hovered {
+            (rgb(230, 230, 230), rgb(230, 230, 230), rgb(0, 0, 0))
+        } else {
+            (rgb(255, 255, 255), rgb(255, 255, 255), rgb(0, 0, 0))
+        }
+    } else if hovered {
+        (rgb(30, 30, 30), rgb(90, 90, 90), rgb(255, 255, 255))
+    } else if danger {
+        (rgb(12, 12, 12), rgb(90, 90, 90), rgb(255, 255, 255))
+    } else {
+        (rgb(12, 12, 12), rgb(48, 48, 48), rgb(240, 240, 240))
+    };
+    fill_round_rect(hdc, rect, radius, fill_color, Some(border));
+    draw_text_single_centered(hdc, label, rect, font, text_color);
+}
+
+fn draw_caption_button(
+    hdc: HDC,
+    rect: RECT,
+    glyph: &str,
+    font: HFONT,
+    hovered: bool,
+    close: bool,
+) {
+    // Square, edge-to-edge caption targets with a neutral hover. Close is
+    // inverted (white surface, black glyph) instead of the usual red so the
+    // whole chrome stays strictly black/white.
+    if hovered {
+        fill(
+            hdc,
+            rect,
+            if close { rgb(255, 255, 255) } else { rgb(28, 28, 28) },
+        );
+    }
+    draw_text_single_centered(
+        hdc,
+        glyph,
+        rect,
+        font,
+        if hovered && close {
+            rgb(0, 0, 0)
+        } else {
+            rgb(235, 235, 235)
+        },
+    );
+}
+
+const SETTINGS_W: i32 = 680;
+const SETTINGS_H: i32 = 515;
+
+fn settings_panel(content: RECT, scale: f32) -> RECT {
+    let s = |v: i32| ((v as f32) * scale).round().max(1.0) as i32;
+    let width = s(SETTINGS_W).min((content.right - content.left - s(24)).max(s(300)));
+    let height = s(SETTINGS_H).min((content.bottom - content.top - s(24)).max(s(260)));
     let left = content.left + ((content.right - content.left) - width) / 2;
-    let top = content.top + ((content.bottom - content.top) - height).max(16) / 2;
+    let top = content.top + ((content.bottom - content.top) - height) / 2;
     RECT {
         left,
         top,
@@ -2359,52 +6282,104 @@ fn settings_panel(content: RECT) -> RECT {
     }
 }
 
-fn settings_close_rect(panel: RECT) -> RECT {
+fn settings_close_rect(panel: RECT, scale: f32) -> RECT {
+    let s = |v: i32| ((v as f32) * scale).round().max(1.0) as i32;
+    // Match the settings caption: a full-height, flush top-right target
+    // (46×42 DIP) instead of a floating 36px square.
+    let width = s(46);
+    let height = s(42);
     RECT {
-        left: panel.right - 46,
-        top: panel.top + 16,
-        right: panel.right - 14,
-        bottom: panel.top + 44,
+        left: panel.right - width,
+        top: panel.top,
+        right: panel.right,
+        bottom: panel.top + height,
     }
 }
 
-fn settings_rows(panel: RECT) -> Vec<(SettingsAction, RECT)> {
-    const ACTIONS: [SettingsAction; 7] = [
-        SettingsAction::Control,
-        SettingsAction::Pin,
-        SettingsAction::AppOnly,
-        SettingsAction::Fit,
-        SettingsAction::Fullscreen,
-        SettingsAction::Reconnect,
-        SettingsAction::Close,
-    ];
-    let start = panel.top + 64;
-    let available = (panel.bottom - panel.top) - 64 - 30;
-    let row_height = ((available - SETTINGS_ROW_GAP * 6) / 7).clamp(26, SETTINGS_ROW_H);
-    ACTIONS
-        .into_iter()
-        .enumerate()
-        .map(|(index, action)| {
-            let top = start + index as i32 * (row_height + SETTINGS_ROW_GAP);
-            (action, RECT {
-                left: panel.left + 16,
-                top,
-                right: panel.right - 16,
-                bottom: top + row_height,
-            })
-        })
-        .collect()
+fn settings_checkbox_rect(panel: RECT, scale: f32) -> RECT {
+    let s = |v: i32| ((v as f32) * scale).round().max(1.0) as i32;
+    let size = s(16).max(10);
+    RECT {
+        left: panel.left + s(24),
+        top: panel.top + s(478),
+        right: panel.left + s(24) + size,
+        bottom: panel.top + s(478) + size,
+    }
 }
 
-fn draw_settings_row(hdc: HDC, rect: RECT, hovered: bool) {
-    unsafe {
-        let fill_color = if hovered { rgb(24, 33, 46) } else { rgb(18, 24, 33) };
-        let region = CreateRoundRectRgn(rect.left, rect.top, rect.right + 1, rect.bottom + 1, 8, 8);
-        let brush = CreateSolidBrush(fill_color);
-        let _ = FillRgn(hdc, region, brush);
-        let _ = DeleteObject(HGDIOBJ(brush.0));
-        let _ = DeleteObject(HGDIOBJ(region.0));
+fn settings_codec_buttons(
+    panel: RECT,
+    scale: f32,
+    codec: RdpCodec,
+) -> Vec<(SettingsAction, RECT, &'static str, bool)> {
+    let s = |v: i32| ((v as f32) * scale).round().max(1.0) as i32;
+    let height = s(28).max(20);
+    let mut result = Vec::with_capacity(2);
+    let mut add = |x: i32, width: i32, action, label, active| {
+        let left = panel.left + s(x);
+        result.push((
+            action,
+            RECT {
+                left,
+                top: panel.top + s(58),
+                right: left + s(width),
+                bottom: panel.top + s(58) + height,
+            },
+            label,
+            active,
+        ));
+    };
+    add(322, 146, SettingsAction::CodecClear, "清晰 H.264", codec == RdpCodec::Clear);
+    add(478, 128, SettingsAction::CodecSmooth, "高帧 RFX", codec == RdpCodec::Smooth);
+    result
+}
+
+fn settings_buttons(
+    panel: RECT,
+    scale: f32,
+    read_only: bool,
+    connected: bool,
+) -> Vec<(SettingsAction, RECT, &'static str, bool, bool)> {
+    let s = |v: i32| ((v as f32) * scale).round().max(1.0) as i32;
+    // 40 DIP rows: large enough to hit comfortably at 150% while the four
+    // rows still fit above the auto-close checkbox.
+    let h = s(40).max(22);
+    let mut result = Vec::with_capacity(12);
+    let mut add = |x: i32, top: i32, width: i32, action, label, accent, danger| {
+        let left = panel.left + s(x);
+        result.push((
+            action,
+            RECT {
+                left,
+                top: panel.top + s(top),
+                right: left + s(width),
+                bottom: panel.top + s(top) + h,
+            },
+            label,
+            accent,
+            danger,
+        ));
+    };
+    add(24, 292, 220, SettingsAction::OpenEdge, "在子会话打开浏览器", true, false);
+    add(256, 292, 170, SettingsAction::RefreshEdge, "刷新浏览器状态", false, false);
+    add(438, 292, 210, SettingsAction::BackupEdge, "备份 profile…", false, false);
+    if read_only {
+        add(24, 338, 220, SettingsAction::TakeControl, "接管控制", true, false);
+    } else {
+        add(24, 338, 220, SettingsAction::ReleaseControl, "释放控制", true, false);
     }
+    add(256, 338, 170, SettingsAction::HideToTray, "隐藏到托盘", false, false);
+    add(438, 338, 210, SettingsAction::Credentials, "自动登录凭据…", false, false);
+    if connected {
+        add(24, 384, 220, SettingsAction::RestartSession, "重新启动子会话…", false, false);
+    } else {
+        add(24, 384, 220, SettingsAction::StartSession, "启动子会话", true, false);
+    }
+    add(256, 384, 170, SettingsAction::LogoffSession, "注销子会话…", false, false);
+    add(438, 384, 190, SettingsAction::CloseWindow, "关闭窗口", false, false);
+    add(24, 430, 260, SettingsAction::DeleteEdge, "删除浏览器 profile…", false, true);
+    add(300, 430, 260, SettingsAction::ExitViewer, "注销并退出观察器…", false, true);
+    result
 }
 
 fn draw_chip(
@@ -2416,11 +6391,11 @@ fn draw_chip(
     hovered: bool,
 ) {
     let (fill_color, border_color, text_color) = if active {
-        (rgb(16, 34, 60), rgb(48, 87, 150), rgb(130, 178, 255))
+        (rgb(255, 255, 255), rgb(255, 255, 255), rgb(0, 0, 0))
     } else if hovered {
-        (rgb(23, 32, 46), rgb(43, 60, 84), rgb(228, 238, 250))
+        (rgb(32, 32, 32), rgb(82, 82, 82), rgb(255, 255, 255))
     } else {
-        (rgb(16, 21, 29), rgb(32, 41, 55), rgb(168, 182, 200))
+        (rgb(10, 10, 10), rgb(44, 44, 44), rgb(200, 200, 200))
     };
     unsafe {
         let region = CreateRoundRectRgn(
@@ -2670,14 +6645,22 @@ fn draw_text(hdc: HDC, text: &str, mut rect: RECT, font: HFONT, color: COLORREF)
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, color);
         let mut wide: Vec<u16> = text.encode_utf16().collect();
+        let multiline = text.contains('\n');
         DrawTextW(
             hdc,
             &mut wide,
             &mut rect,
-            windows::Win32::Graphics::Gdi::DT_LEFT
-                | windows::Win32::Graphics::Gdi::DT_SINGLELINE
-                | windows::Win32::Graphics::Gdi::DT_VCENTER
-                | windows::Win32::Graphics::Gdi::DT_NOPREFIX,
+            if multiline {
+                windows::Win32::Graphics::Gdi::DT_LEFT
+                    | windows::Win32::Graphics::Gdi::DT_WORDBREAK
+                    | windows::Win32::Graphics::Gdi::DT_TOP
+                    | windows::Win32::Graphics::Gdi::DT_NOPREFIX
+            } else {
+                windows::Win32::Graphics::Gdi::DT_LEFT
+                    | windows::Win32::Graphics::Gdi::DT_SINGLELINE
+                    | windows::Win32::Graphics::Gdi::DT_VCENTER
+                    | windows::Win32::Graphics::Gdi::DT_NOPREFIX
+            },
         );
         let _ = SelectObject(hdc, old);
     }
@@ -2725,7 +6708,8 @@ fn draw_text_centered(hdc: HDC, text: &str, mut rect: RECT, font: HFONT, color: 
     }
 }
 
-unsafe fn make_font(size: i32, weight: u32) -> HFONT {
+unsafe fn make_font_named(size: i32, weight: u32, face: &str) -> HFONT {
+    let face_wide = wide(face);
     CreateFontW(
         -size,
         0,
@@ -2740,18 +6724,218 @@ unsafe fn make_font(size: i32, weight: u32) -> HFONT {
         CLIP_DEFAULT_PRECIS.0 as u32,
         CLEARTYPE_QUALITY.0 as u32,
         (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
-        w!("Segoe UI"),
+        PCWSTR::from_raw(face_wide.as_ptr()),
     )
 }
 
+fn vk_to_keysym(vk: u32) -> Option<u32> {
+    let shift = unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0;
+    let caps = unsafe { GetKeyState(i32::from(VK_CAPITAL.0)) } & 1 != 0;
+    let keysym = match vk {
+        0x08 => 0xff08,
+        0x09 => 0xff09,
+        0x0d => 0xff0d,
+        0x1b => 0xff1b,
+        0x20 => 0x20,
+        0x2e => 0xffff,
+        0x13 => 0xff13,
+        0x14 => 0xff14,
+        0x21 => 0xff55,
+        0x22 => 0xff56,
+        0x23 => 0xff57,
+        0x24 => 0xff50,
+        0x25 => 0xff51,
+        0x26 => 0xff52,
+        0x27 => 0xff53,
+        0x28 => 0xff54,
+        0x2d => 0xff63,
+        0x5b => 0xffeb,
+        0x5c => 0xffec,
+        0x5d => 0xff67,
+        0x90 => 0xff7f,
+        0xa0 => 0xffe1,
+        0xa1 => 0xffe2,
+        0xa2 => 0xffe3,
+        0xa3 => 0xffe4,
+        0xa4 => 0xffe9,
+        0xa5 => 0xffea,
+        0x70..=0x87 => 0xffbe + (vk - 0x70),
+        0x41..=0x5a => {
+            let mut ch = b'a' + (vk - 0x41) as u8;
+            if shift ^ caps {
+                ch = ch.to_ascii_uppercase();
+            }
+            u32::from(ch)
+        }
+        0x30..=0x39 => {
+            let ch = if shift {
+                b")!@#$%^&*(".as_slice()[(vk - 0x30) as usize]
+            } else {
+                b'0' + (vk - 0x30) as u8
+            };
+            u32::from(ch)
+        }
+        0xba => u32::from(if shift { b':' } else { b';' }),
+        0xbb => u32::from(if shift { b'+' } else { b'=' }),
+        0xbc => u32::from(if shift { b'<' } else { b',' }),
+        0xbd => u32::from(if shift { b'_' } else { b'-' }),
+        0xbe => u32::from(if shift { b'>' } else { b'.' }),
+        0xbf => u32::from(if shift { b'?' } else { b'/' }),
+        0xc0 => u32::from(if shift { b'~' } else { b'`' }),
+        0xdb => u32::from(if shift { b'{' } else { b'[' }),
+        0xdc => u32::from(if shift { b'|' } else { b'\\' }),
+        0xdd => u32::from(if shift { b'}' } else { b']' }),
+        0xde => u32::from(if shift { b'"' } else { b'\'' }),
+        0x60..=0x69 => 0xffb0 + (vk - 0x60),
+        0x6a => 0xffaa,
+        0x6b => 0xffab,
+        0x6d => 0xffad,
+        0x6e => 0xffae,
+        0x6f => 0xffaf,
+        _ => return None,
+    };
+    Some(keysym)
+}
+
 fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
-    COLORREF(u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16))
+    // Hard monochrome guard: every UI color goes through this helper, so even
+    // an overlooked legacy accent cannot reintroduce hue. We keep the
+    // brightest channel as the neutral value to preserve contrast.
+    let v = r.max(g).max(b);
+    rgb_const(v, v, v)
+}
+
+const fn rgb_const(r: u8, g: u8, b: u8) -> COLORREF {
+    COLORREF(r as u32 | ((g as u32) << 8) | ((b as u32) << 16))
+}
+
+fn mix(a: COLORREF, b: COLORREF, t: f32) -> COLORREF {
+    let t = t.clamp(0.0, 1.0);
+    let channel = |shift: u32| {
+        let x = ((a.0 >> shift) & 0xFF) as f32;
+        let y = ((b.0 >> shift) & 0xFF) as f32;
+        (x + (y - x) * t).round().clamp(0.0, 255.0) as u32
+    };
+    COLORREF(channel(0) | (channel(8) << 8) | (channel(16) << 16))
 }
 
 fn accent() -> COLORREF {
-    rgb(76, 141, 255)
+    rgb(255, 255, 255)
 }
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
+
+fn force_dark_menu_theme() {
+    // uxtheme has no public header for these, but Windows 10/11 exports them
+    // at fixed ordinals. ForceDark makes owner-less Win32 popup menus follow
+    // the viewer's dark palette like the old owner-drawn tray menu.
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows::core::PCSTR;
+    unsafe {
+        let Ok(lib) = LoadLibraryW(windows::core::w!("uxtheme.dll")) else {
+            return;
+        };
+        if let Some(addr) = GetProcAddress(lib, PCSTR(135 as *const u8)) {
+            let set_preferred_app_mode: extern "system" fn(i32) -> i32 =
+                std::mem::transmute(addr);
+            set_preferred_app_mode(2);
+        }
+        if let Some(addr) = GetProcAddress(lib, PCSTR(136 as *const u8)) {
+            let flush_menu_themes: extern "system" fn() = std::mem::transmute(addr);
+            flush_menu_themes();
+        }
+    }
+}
+
+fn promote_tray_icon() {
+    // Match the old .NET viewer: Windows 11 remembers whether a notification
+    // icon is promoted out of the overflow area per executable.
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, RegCloseKey, RegEnumKeyExW,
+        RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    };
+    use windows::core::{PCWSTR, PWSTR};
+
+    unsafe {
+        let mut root = HKEY::default();
+        let path = windows::core::w!("Control Panel\\NotifyIconSettings");
+        if RegOpenKeyExW(HKEY_CURRENT_USER, path, 0, KEY_READ | KEY_WRITE, &mut root).0 != 0 {
+            return;
+        }
+        let exe = std::env::current_exe()
+            .map(|p| p.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let mut index = 0u32;
+        loop {
+            let mut name = [0u16; 256];
+            let mut name_len = name.len() as u32;
+            let rc = RegEnumKeyExW(
+                root,
+                index,
+                PWSTR(name.as_mut_ptr()),
+                &mut name_len,
+                None,
+                PWSTR::null(),
+                None,
+                None,
+            );
+            if rc.0 != 0 {
+                break;
+            }
+            index += 1;
+            let mut sub = HKEY::default();
+            if RegOpenKeyExW(root, PCWSTR(name.as_ptr()), 0, KEY_READ | KEY_WRITE, &mut sub).0 != 0
+            {
+                continue;
+            }
+            let mut buf = [0u16; 1024];
+            let mut size = (buf.len() * 2) as u32;
+            let mut value_type =
+                windows::Win32::System::Registry::REG_VALUE_TYPE::default();
+            let ok = RegQueryValueExW(
+                sub,
+                windows::core::w!("ExecutablePath"),
+                None,
+                Some(&mut value_type),
+                Some(buf.as_mut_ptr() as *mut u8),
+                Some(&mut size),
+            )
+            .0
+                == 0;
+            if ok {
+                let chars = (size as usize / 2).min(buf.len());
+                let end = if chars > 0 && buf[chars - 1] == 0 {
+                    chars - 1
+                } else {
+                    chars
+                };
+                let stored = String::from_utf16_lossy(&buf[..end]).to_lowercase();
+                if stored == exe {
+                    let one = 1u32;
+                    let _ = RegSetValueExW(
+                        sub,
+                        windows::core::w!("IsPromoted"),
+                        0,
+                        REG_DWORD,
+                        Some(&one.to_le_bytes()),
+                    );
+                }
+            }
+            let _ = RegCloseKey(sub);
+        }
+        let _ = RegCloseKey(root);
+    }
+}
+
+fn write_wide_tip(buffer: &mut [u16], text: &str) {
+    buffer.fill(0);
+    let max = buffer.len().saturating_sub(1);
+    for (slot, unit) in buffer.iter_mut().take(max).zip(text.encode_utf16()) {
+        *slot = unit;
+    }
+}
+
+
+

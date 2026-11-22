@@ -5,15 +5,134 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use serde_json::{json, Value};
 use windows::Win32::System::RemoteDesktop::WTSGetChildSessionId;
 
 use crate::rdp::{FocusRect, RdpEvent};
 
-const QUERY: &[u8] = br#"{"op":"foreground"}"#;
+#[derive(Clone, Debug)]
+pub struct WgcStream {
+    pub path: String,
+    pub width: u32,
+    pub height: u32,
+    pub origin_x: i32,
+    pub origin_y: i32,
+}
+
+static AGENT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn agent_lock() -> &'static Mutex<()> {
+    AGENT_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+pub fn agent_pipe() -> Result<String> {
+    let mut session_id = 0u32;
+    let ok = unsafe { WTSGetChildSessionId(&mut session_id) }.as_bool();
+    if !ok || session_id == 0 {
+        bail!("not running inside a child session");
+    }
+    Ok(format!(r"\\.\pipe\cua-child-agent-{session_id}"))
+}
+
+pub fn session_id() -> Result<u32> {
+    let mut session_id = 0u32;
+    let ok = unsafe { WTSGetChildSessionId(&mut session_id) }.as_bool();
+    if !ok || session_id == 0 {
+        bail!("not running inside a child session");
+    }
+    Ok(session_id)
+}
+
+fn agent_call(request: &Value) -> Result<Value> {
+    let _guard = agent_lock().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let pipe = agent_pipe()?;
+    let mut client = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&pipe)
+        .with_context(|| format!("open child agent pipe {pipe}"))?;
+    client.write_all(serde_json::to_string(request)?.as_bytes())?;
+    client.flush()?;
+    let mut buffer = vec![0u8; 64 * 1024];
+    let read = client.read(&mut buffer)?;
+    if read == 0 {
+        bail!("child agent closed the pipe");
+    }
+    serde_json::from_slice(&buffer[..read]).context("decode child agent response")
+}
+
+pub fn foreground_window() -> Result<(isize, String)> {
+    let value = agent_call(&json!({ "op": "foreground" }))?;
+    if !value.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+        bail!(
+            "{}",
+            value.get("error").and_then(Value::as_str).unwrap_or("no foreground application")
+        );
+    }
+    let hwnd = value.get("hwnd").and_then(Value::as_i64).unwrap_or(0);
+    if hwnd == 0 {
+        bail!("foreground response has no hwnd");
+    }
+    Ok((
+        hwnd as isize,
+        value.get("title").and_then(Value::as_str).unwrap_or_default().to_owned(),
+    ))
+}
+
+pub fn start_wgc(hwnd: isize, fps: u32) -> Result<WgcStream> {
+    let value = agent_call(&json!({ "op": "wgc_start", "hwnd": hwnd, "fps": fps }))?;
+    if !value.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+        bail!(
+            "{}",
+            value.get("error").and_then(Value::as_str).unwrap_or("WGC start failed")
+        );
+    }
+    let origin = value.get("origin").and_then(Value::as_array);
+    Ok(WgcStream {
+        path: value.get("path").and_then(Value::as_str).context("WGC response has no path")?.to_owned(),
+        width: value.get("width").and_then(Value::as_u64).unwrap_or(0) as u32,
+        height: value.get("height").and_then(Value::as_u64).unwrap_or(0) as u32,
+        origin_x: origin
+            .and_then(|a| a.first())
+            .and_then(Value::as_i64)
+            .unwrap_or(0) as i32,
+        origin_y: origin
+            .and_then(|a| a.get(1))
+            .and_then(Value::as_i64)
+            .unwrap_or(0) as i32,
+    })
+}
+
+pub fn stop_wgc() {
+    let _ = agent_call(&json!({ "op": "wgc_stop" }));
+}
+
+pub fn open_edge() -> Result<Value> {
+    let value = agent_call(&json!({ "op": "open_edge" }))?;
+    if !value.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+        bail!(
+            "{}",
+            value.get("error").and_then(Value::as_str).unwrap_or("open_edge failed")
+        );
+    }
+    Ok(value)
+}
+
+pub fn edge_status() -> Result<Value> {
+    let value = agent_call(&json!({ "op": "edge_status" }))?;
+    if !value.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+        bail!(
+            "{}",
+            value.get("error").and_then(Value::as_str).unwrap_or("edge status failed")
+        );
+    }
+    Ok(value)
+}
 
 pub struct AppFocusWatcher {
     stop: Arc<AtomicBool>,
@@ -105,11 +224,19 @@ fn launch_agent(session_id: u32) -> Result<()> {
         .map(PathBuf::from)
         .map(|path| path.join("cua"))
         .unwrap_or_default();
-    let working_dir = cua_exe
+    let arguments = format!("__agent --data-dir \"{}\"", data_dir.display());
+    launch_in_session(session_id, &cua_exe, &arguments)
+}
+
+/// Start a detached process in the child session through Task Scheduler.
+/// Task Scheduler is the only non-elevated way to cross the session boundary
+/// without an interactive logon.
+pub fn launch_in_session(session_id: u32, exe: &std::path::Path, arguments: &str) -> Result<()> {
+    let working_dir = exe
         .parent()
         .map(PathBuf::from)
         .unwrap_or_default();
-    let script = task_script(&cua_exe, &data_dir, &working_dir, session_id);
+    let script = task_script(exe, arguments, &working_dir, session_id);
     let output = Command::new("powershell.exe")
         .args([
             "-NoProfile",
@@ -124,15 +251,15 @@ fn launch_agent(session_id: u32) -> Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .output()
-        .context("start child agent task")?;
+        .context("start child-session task")?;
     if !output.status.success() {
         let reason = String::from_utf8_lossy(&output.stderr);
-        bail!("task scheduler rejected the child agent: {}", reason.trim());
+        bail!("task scheduler rejected the child process: {}", reason.trim());
     }
     Ok(())
 }
 
-fn find_cua_exe() -> Option<PathBuf> {
+pub fn find_cua_exe() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("CUA_AGENT_EXE") {
         let path = PathBuf::from(path);
         if path.is_file() {
@@ -157,13 +284,13 @@ fn ps_quote(text: &str) -> String {
 }
 
 fn task_script(
-    cua_exe: &std::path::Path,
-    data_dir: &std::path::Path,
+    exe_path: &std::path::Path,
+    arguments: &str,
     working_dir: &std::path::Path,
     session_id: u32,
 ) -> String {
-    let exe = ps_quote(&cua_exe.display().to_string());
-    let data = ps_quote(&data_dir.display().to_string());
+    let exe = ps_quote(&exe_path.display().to_string());
+    let args = ps_quote(arguments);
     let cwd = ps_quote(&working_dir.display().to_string());
     format!(
         r#"
@@ -187,7 +314,7 @@ $def.Principal.LogonType = 3
 $def.Principal.RunLevel = 0
 $action = $def.Actions.Create(0)
 $action.Path = {exe}
-$action.Arguments = '__agent --data-dir "' + {data} + '"'
+$action.Arguments = {args}
 $action.WorkingDirectory = {cwd}
 $null = $root.RegisterTaskDefinition($name, $def, 2, $user, $null, 3, $null)
 try {{
@@ -200,22 +327,8 @@ try {{
     )
 }
 
-fn query(pipe: &str, frame_width: u16, frame_height: u16) -> Result<Option<FocusRect>> {
-    let mut client = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(pipe)
-        .with_context(|| format!("open child agent pipe {pipe}"))?;
-    client.write_all(QUERY)?;
-    client.flush()?;
-
-    let mut buffer = vec![0u8; 8192];
-    let read = client.read(&mut buffer)?;
-    if read == 0 {
-        bail!("child agent closed the pipe");
-    }
-    let value: serde_json::Value =
-        serde_json::from_slice(&buffer[..read]).context("decode child agent response")?;
+fn query(_pipe: &str, frame_width: u16, frame_height: u16) -> Result<Option<FocusRect>> {
+    let value = agent_call(&json!({ "op": "foreground" }))?;
     if !value.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
         return Ok(None);
     }
@@ -274,6 +387,7 @@ fn query(pipe: &str, frame_width: u16, frame_height: u16) -> Result<Option<Focus
     }
 
     Ok(Some(FocusRect {
+        hwnd: value.get("hwnd").and_then(Value::as_i64).unwrap_or(0) as isize,
         left: left.clamp(0, i64::from(frame_width.saturating_sub(32))) as u16,
         top: top.clamp(0, i64::from(frame_height.saturating_sub(32))) as u16,
         width: width

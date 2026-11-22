@@ -5,8 +5,8 @@ fn main() {
 
     let mut resource = winresource::WindowsResource::new();
     resource.set_icon("assets/icon.ico");
-    resource.set("ProductName", "CUA RDP Viewer");
-    resource.set("FileDescription", "CUA Local Session Viewer");
+    resource.set("ProductName", "Cua 观察窗");
+    resource.set("FileDescription", "Cua 观察窗");
     resource.set("CompanyName", "CUA");
     resource.set("OriginalFilename", "cua-rdp-viewer.exe");
     if let Err(error) = resource.compile() {
