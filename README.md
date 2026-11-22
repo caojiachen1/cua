@@ -379,6 +379,27 @@ command's bubble labels the delivery type — `[键鼠]` real pointer/keyboard i
 accessibility patterns (the real pointer never moves), `[消息]` posted window messages,
 `[窗口]` window management, `[系统]` process launch, `[剪贴板]` clipboard writes.
 
+## Main-session control overlay
+
+`cua settings` → **主会话控制** has three independent opt-in switches (all default off):
+**主会话控制边框** draws the same rounded rim / haze / colour-breathing glow as the child-session
+viewer (1 px white rim, 10 px white haze, 30 px tint, 2.8 s breathing, 9 s cyan→violet→pink→amber
+cycle), but split across four thin edge windows so it does not upload a 2560×1440 layered surface
+every frame; **屏幕顶部被控提示** shows a agent-style one-line capsule at the top centre of the
+primary screen — black .88 fill, white .30 border, blinking 6 px dot, `CUA 正在控制这台电脑 · 点击已屏蔽`,
+and a `■ 停止代理` button; and **点击打断** installs a dedicated low-level mouse hook while
+control is active. A real user left click writes `control/interrupt.json`, switches the capsule to
+`⏸ 已接管` with a `▶ 继续代理` button, and makes the following `cua` commands exit with code 2 until
+the marker ages out (30 s). **继续代理** clears the marker immediately: a paused `cua wait` resumes
+on its next poll, and subsequent commands run normally. **停止代理** is a hard stop (a paused
+`wait` exits at once). Injected clicks from cua's own input path are ignored (`LLMHF_INJECTED`), so
+automation never interrupts itself. The capsule body is click-through (`WS_EX_TRANSPARENT`); a
+1/255-alpha hit window sits exactly over the active stop/resume button so that press is consumed
+instead of falling through, and the low-level hook records button presses on mouse-down so a
+mouse-up after the paused pill moves under the cursor cannot turn a stop into a resume. The border
+depth and highlight width scale with monitor DPI and screen width, and the hook runs on its own
+message thread so pointer input is never serialized behind the overlay renderer.
+
 ## Known limits
 
 The real-app suites need a quiet desktop: they click at screen coordinates, so an unrelated

@@ -8,6 +8,9 @@ mod action;
 mod agent;
 mod background;
 mod browser;
+mod control;
+mod control_overlay;
+mod control_tip;
 mod capture;
 mod capture_wgc;
 mod edge;
@@ -1326,6 +1329,19 @@ fn main() {
 }
 
 fn dispatch(cmd: Cmd) -> i32 {
+    // A real user click while the main-session control overlay is live leaves
+    // a marker. It is a latch, not a one-shot: every following command is
+    // refused until the 30 s TTL expires or the user presses the pill's
+    // "继续代理" button (which removes the marker). Child-session commands
+    // keep their own input path and are not governed by the main desktop overlay.
+    let in_child = std::env::var("CUA_CHILD_SESSION")
+        .map(|v| v == "1")
+        .unwrap_or(false);
+    if !in_child && control::take_interrupt() {
+        eprintln!("cua: 用户点击打断了控制，后续命令已停止");
+        control::end();
+        return 2;
+    }
     // pointer preview: one pre packet before the action and one post packet
     // after — fire-and-forget, gated by pointer_preview config /
     // CUA_POINTER_PREVIEW. Sandbox + browser + child-proxy commands are
@@ -1333,6 +1349,16 @@ fn dispatch(cmd: Cmd) -> i32 {
     // invisible, and the child-side dispatch emits its own preview inside
     // the child session.
     let pv = pointer::pre_spec(&cmd);
+    if !in_child {
+        if let Some(spec) = &pv {
+            control::begin(spec.verb, &spec.detail);
+        } else if matches!(&cmd, Cmd::State { .. } | Cmd::Shot { .. } | Cmd::Wait { .. }) {
+            // Observation and waiting are part of the same control burst even
+            // though they have no pointer packet. Renew the lease so the centre
+            // tip does not disappear while the agent is thinking.
+            control::begin("观察", "");
+        }
+    }
     let pre_emit = pv.as_ref().map(|spec| pointer::emit(spec.clone()));
     let r: Result<i32> = (|| {
         let head_cfg = util::load_config();
@@ -1545,6 +1571,12 @@ fn dispatch(cmd: Cmd) -> i32 {
             1
         }
     };
+    // Do not release the control overlay here: the CLI is one command per
+    // process, and the agent usually thinks for a moment between actions.
+    // The host uses a 12 s lease renewed by every command, so the border and
+    // the centre tip stay readable across the whole control burst and fade
+    // out on their own after the agent stops. A click-interrupt release is
+    // handled above before the next command.
     if let Some(spec) = &pv {
         // settle the pre packet first (fast actions would otherwise exit
         // before the pre thread's send ran), then the post synchronously —
@@ -4355,6 +4387,9 @@ fn cmd_wait(
     let started = std::time::Instant::now();
     let interval = std::time::Duration::from_millis(interval_ms.max(20));
     let timeout = std::time::Duration::from_millis(timeout_ms.max(50));
+    let in_child = std::env::var("CUA_CHILD_SESSION")
+        .map(|v| v == "1")
+        .unwrap_or(false);
 
     if let Some(el) = &element {
         if gone || foreground {
@@ -4512,6 +4547,23 @@ fn cmd_wait(
         if started.elapsed() >= timeout {
             let elapsed = started.elapsed().as_millis();
             return wait_report(sel, gone, foreground, &element, false, elapsed, last, None);
+        }
+        // A wait can be the longest single command in a control sequence.
+        // A generic click pauses it; the pill's "continue" clears the marker,
+        // and this loop keeps waiting. The pill's stop button is a hard stop.
+        if !in_child && control::interrupted() {
+            if control::stopped() || !control::flags().center_tip {
+                bail!("用户点击打断了控制");
+            }
+            eprintln!("控制已暂停：点击顶部胶囊的「继续代理」继续，或等待 30 秒自动停止");
+            let pause_deadline = std::time::Instant::now()
+                + std::time::Duration::from_secs(30);
+            while control::interrupted() && std::time::Instant::now() < pause_deadline {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            if control::interrupted() || control::interrupt_marker_present() {
+                bail!("用户点击打断了控制");
+            }
         }
         std::thread::sleep(interval);
     }

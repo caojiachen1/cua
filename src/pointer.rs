@@ -229,41 +229,7 @@ fn deliver(spec: Spec) {
     if spec.phase == "pre" {
         mirror_to_viewer(&spec);
     }
-    let ensure = |attempt: u8| -> Option<u16> {
-        if let Some((port, pid)) = read_port() {
-            if pid_alive(pid) {
-                return Some(port);
-            }
-        }
-        if attempt > 0 {
-            return None;
-        }
-        // another emitter (the pre/post pair race ~a few ms apart) may
-        // already be spawning the host — poll briefly before spawning a
-        // second one; two hosts mean takeover kills the one holding the
-        // half-drawn frame and the post packet lands on the wrong port
-        for _ in 0..8 {
-            std::thread::sleep(Duration::from_millis(150));
-            if let Some((port, pid)) = read_port() {
-                if pid_alive(pid) {
-                    return Some(port);
-                }
-            }
-        }
-        if !spawn_host() {
-            return None;
-        }
-        for _ in 0..20 {
-            std::thread::sleep(Duration::from_millis(100));
-            if let Some((port, pid)) = read_port() {
-                if pid_alive(pid) {
-                    return Some(port);
-                }
-            }
-        }
-        None
-    };
-    let Some(port) = ensure(0) else {
+    let Some(port) = ensure_host() else {
         return;
     };
     let Ok(sock) = UdpSocket::bind("127.0.0.1:0") else {
@@ -277,6 +243,68 @@ fn deliver(spec: Spec) {
         std::thread::sleep(Duration::from_millis(250));
         let _ = sock.send_to(payload.as_bytes(), &dst);
     }
+}
+
+/// Make sure the resident overlay host is alive and return its UDP port.
+/// Shared by the pointer packets and the main-session control overlay; the
+/// long polling is only on the cold-spawn path (≤2 s once per session).
+fn ensure_host() -> Option<u16> {
+    if let Some((port, pid)) = read_port() {
+        if pid_alive(pid) {
+            return Some(port);
+        }
+    }
+    // another emitter (the pre/post pair race ~a few ms apart) may
+    // already be spawning the host — poll briefly before spawning a
+    // second one; two hosts mean takeover kills the one holding the
+    // half-drawn frame and the post packet lands on the wrong port
+    for _ in 0..8 {
+        std::thread::sleep(Duration::from_millis(150));
+        if let Some((port, pid)) = read_port() {
+            if pid_alive(pid) {
+                return Some(port);
+            }
+        }
+    }
+    if !spawn_host() {
+        return None;
+    }
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(100));
+        if let Some((port, pid)) = read_port() {
+            if pid_alive(pid) {
+                return Some(port);
+            }
+        }
+    }
+    None
+}
+
+/// Send an arbitrary JSON packet to the resident overlay. Used by the main
+/// control overlay, which must work even when the dot preview itself is off.
+pub fn send_value(v: &Value) {
+    let Some(port) = ensure_host() else {
+        return;
+    };
+    send_to_port(port, v);
+}
+
+/// Best-effort send that never cold-spawns a host. Used to release/hide an
+/// overlay: if the host already exited there is nothing to hide, and starting
+/// a new one just to send an inactive frame would be waste.
+pub fn send_if_alive(v: &Value) {
+    if let Some((port, pid)) = read_port() {
+        if pid_alive(pid) {
+            send_to_port(port, v);
+        }
+    }
+}
+
+fn send_to_port(port: u16, v: &Value) {
+    let Ok(sock) = UdpSocket::bind("127.0.0.1:0") else {
+        return;
+    };
+    let _ = sock.send_to(v.to_string().as_bytes(), &format!("127.0.0.1:{port}"));
 }
 
 /// Best-effort: tell the session host where the agent is about to act, so it
@@ -664,6 +692,9 @@ pub fn serve() -> i32 {
 // ------------------------------------------------------------------ host side
 
 #[cfg(windows)]
+pub(crate) use host::INTERRUPT_PENDING;
+
+#[cfg(windows)]
 mod host {
     use super::*;
     use windows::core::PCWSTR;
@@ -671,16 +702,21 @@ mod host {
     use windows::Win32::Graphics::Gdi::{
         CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
         SelectObject, HDC, HBITMAP, HGDIOBJ, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-        DIB_RGB_COLORS, BLENDFUNCTION, GdiFlush,
+        DIB_RGB_COLORS, BLENDFUNCTION, GdiFlush, GetDeviceCaps, LOGPIXELSX,
     };
     use windows::Win32::Graphics::GdiPlus::{
         GdipCreateBitmapFromScan0, GdipCreateFont, GdipCreateFontFamilyFromName,
         GdipCreateFromHDC, GdipCreatePen1, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteFont,
         GdipDeleteFontFamily, GdipDeleteGraphics, GdipDeletePen, GdipDrawEllipse,
         GdipDrawRectangle, GdipDrawString, GdipFillEllipse, GdipFillRectangle, GdipGetImageGraphicsContext,
+        GdipFillPath,
         GdipDisposeImage, GdipFlush, FlushIntentionFlush, GdipSetSmoothingMode, GdipGraphicsClear, GdiplusShutdown, GdiplusStartup, GdiplusStartupInput, GpBrush,
         GpSolidFill, Status, FontStyleRegular, GdiplusStartupOutput, GpImage, GpBitmap,
         GpFont, GpFontFamily, GpGraphics, GpPen, RectF, SmoothingModeAntiAlias, UnitPixel,
+        GdipCreatePath, GdipAddPathArc, GdipClosePathFigure, GdipDrawPath, GdipDeletePath,
+        GdipCreateStringFormat, GdipDeleteStringFormat, GdipSetStringFormatAlign,
+        GdipSetStringFormatLineAlign, FillModeAlternate, GpPath, GpStringFormat,
+        StringAlignment, StringAlignmentCenter, StringAlignmentNear,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::Foundation::HINSTANCE;
@@ -691,7 +727,11 @@ mod host {
         WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
         WS_EX_TRANSPARENT, WS_POPUP, PM_REMOVE, SW_HIDE, SW_SHOWNOACTIVATE, WM_QUIT,
         SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        SM_CXSCREEN, SM_CYSCREEN,
         UpdateLayeredWindow, ULW_ALPHA,
+        SetWindowsHookExW, UnhookWindowsHookEx, CallNextHookEx, HHOOK, WH_MOUSE_LL,
+        MSLLHOOKSTRUCT, LLMHF_INJECTED, WM_LBUTTONDOWN, SetWindowPos,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_NOACTIVATE,
     };
 
     const WINDOW_W: i32 = 680;
@@ -710,7 +750,112 @@ mod host {
     // the dot's home position inside the window bitmap
     const DOT_HOME: (i32, i32) = (70, 110);
 
+    // main-session control overlay: a separate full-screen layered window.
+    // It is intentionally thin — a marker, not a frame — and the glow layers
+    // widen with the display scale instead of staying 2 px at 4K.
+    const CONTROL_FPS_MS: u64 = 33;
+    const CONTROL_LEASE_MS: u64 = 12_000;
+    const CONTROL_TAIL_MS: u64 = 700;
+    const CONTROL_INTERRUPT_HOLD_MS: u64 = 30_000;
+
     static RUNNING: AtomicBool = AtomicBool::new(false);
+    /// set by the WH_MOUSE_LL callback; the pump turns it into a marker file
+    pub(crate) static INTERRUPT_PENDING: AtomicBool = AtomicBool::new(false);
+
+    /// `control_overlay::ControlOverlay` owns the click-through edge/tip
+    /// windows. It draws only when the settings packet asks for it; the low-level
+    /// mouse hook is installed only while click-interrupt is on and the overlay
+    /// is live.
+    struct ControlState {
+        lease_until: std::time::Instant,
+        border: bool,
+        tip: bool,
+        interrupt: bool,
+        interrupted: bool,
+        detail: String,
+        task: String,
+    }
+
+    impl ControlState {
+        fn new() -> Self {
+            ControlState {
+                lease_until: std::time::Instant::now() - Duration::from_secs(1),
+                border: false,
+                tip: false,
+                interrupt: false,
+                interrupted: false,
+                detail: String::new(),
+                task: "main".into(),
+            }
+        }
+        fn active(&self) -> bool {
+            std::time::Instant::now() < self.lease_until
+        }
+        fn visible(&self) -> bool {
+            self.active() && (self.border || self.tip)
+        }
+    }
+
+    fn control_screen() -> (i32, i32, i32, i32) {
+        // primary display only: the centre tip must land on the screen the
+        // user is looking at, not on the midpoint of a multi-monitor desktop
+        unsafe {
+            (0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
+        }
+    }
+
+    fn control_dpi() -> f32 {
+        unsafe {
+            let dc = GetDC(HWND::default());
+            let dpi = GetDeviceCaps(dc, LOGPIXELSX).max(96) as f32 / 96.0;
+            ReleaseDC(HWND::default(), dc);
+            dpi.clamp(1.0, 3.0)
+        }
+    }
+
+    fn apply_control(state: &mut ControlState, v: &Value) {
+        let was_active = state.active();
+        if v.get("active").and_then(|a| a.as_bool()).unwrap_or(false) {
+            state.border = v.get("border").and_then(|x| x.as_bool()).unwrap_or(false);
+            state.tip = v.get("tip").and_then(|x| x.as_bool()).unwrap_or(false);
+            state.interrupt = v.get("interrupt").and_then(|x| x.as_bool()).unwrap_or(false);
+            state.detail = v
+                .get("detail")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            state.lease_until = std::time::Instant::now() + Duration::from_millis(CONTROL_LEASE_MS);
+            if !was_active {
+                state.interrupted = false;
+            }
+        } else {
+            // release: a short tail prevents a strobe between back-to-back
+            // actions, but a user interrupt keeps its status readable longer
+            let tail = if state.interrupted {
+                CONTROL_INTERRUPT_HOLD_MS
+            } else {
+                CONTROL_TAIL_MS
+            };
+            state.lease_until = std::time::Instant::now() + Duration::from_millis(tail);
+        }
+    }
+
+    unsafe extern "system" fn low_level_mouse(
+        code: i32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if code >= 0 && wparam.0 == WM_LBUTTONDOWN as usize {
+            let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+            // injected events are the agent's own clicks. Only a real user
+            // press may break the control loop.
+            if info.flags & LLMHF_INJECTED == 0 {
+                INTERRUPT_PENDING.store(true, Ordering::SeqCst);
+            }
+        }
+        CallNextHookEx(HHOOK::default(), code, wparam, lparam)
+    }
+
 
     extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         if msg == 0x0010 {
@@ -850,6 +995,484 @@ mod host {
     }
 
     unsafe impl Send for Ui {}
+
+    // ---------------------------------------------------------- control UI
+    // Separate from the 680×180 pointer bitmap because the border must cover
+    // the whole primary display. Everything here is best-effort: if GDI+ or a
+    // hook fails, the action still runs and the user simply sees no overlay.
+
+    struct ControlUi {
+        hwnd: HWND,
+        mem_dc: HDC,
+        dib: HBITMAP,
+        old_bmp: HGDIOBJ,
+        bits: *mut u8,
+        bmp: *mut GpBitmap,
+        graphics: *mut GpGraphics,
+        font_title: *mut GpFont,
+        font_body: *mut GpFont,
+        font_hint: *mut GpFont,
+        family: *mut GpFontFamily,
+        panel_brush: *mut GpBrush,
+        title_brush: *mut GpBrush,
+        body_brush: *mut GpBrush,
+        hint_brush: *mut GpBrush,
+        format: *mut GpStringFormat,
+        screen: (i32, i32, i32, i32),
+        scale: f32,
+        hinstance: HINSTANCE,
+        hook: HHOOK,
+        hook_failed: bool,
+        visible: bool,
+    }
+
+    unsafe impl Send for ControlUi {}
+
+    unsafe fn rounded_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<*mut GpPath> {
+        if w <= 0.0 || h <= 0.0 {
+            return None;
+        }
+        let d = (r * 2.0).min(w).min(h).max(1.0);
+        let mut path: *mut GpPath = std::ptr::null_mut();
+        if GdipCreatePath(FillModeAlternate, &mut path) != Status(0) {
+            return None;
+        }
+        let _ = GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
+        let _ = GdipAddPathArc(path, x + w - d, y, d, d, 270.0, 90.0);
+        let _ = GdipAddPathArc(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
+        let _ = GdipAddPathArc(path, x, y + h - d, d, d, 90.0, 90.0);
+        let _ = GdipClosePathFigure(path);
+        Some(path)
+    }
+
+    impl ControlUi {
+        unsafe fn new(hinstance: HINSTANCE, below: HWND) -> Option<Self> {
+            let (sx, sy, w, h) = control_screen();
+            if w <= 0 || h <= 0 {
+                return None;
+            }
+            let scale = control_dpi();
+            let class_name: Vec<u16> = "cua-control-overlay\0".encode_utf16().collect();
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(wndproc),
+                hInstance: hinstance.into(),
+                lpszClassName: PCWSTR::from_raw(class_name.as_ptr()),
+                ..Default::default()
+            };
+            RegisterClassExW(&wc);
+            let ex = WS_EX_LAYERED
+                | WS_EX_TRANSPARENT
+                | WS_EX_TOPMOST
+                | WS_EX_NOACTIVATE
+                | WS_EX_TOOLWINDOW;
+            let hwnd = CreateWindowExW(
+                ex,
+                PCWSTR::from_raw(class_name.as_ptr()),
+                PCWSTR::null(),
+                WS_POPUP,
+                sx,
+                sy,
+                w,
+                h,
+                None,
+                None,
+                hinstance,
+                None,
+            )
+            .ok()?;
+            // keep the dot/bubble above the frame and the centre panel: both
+            // are topmost, and the pointer window is older, so explicitly
+            // place the control window directly below it.
+            if !below.is_invalid() {
+                let _ = SetWindowPos(
+                    hwnd,
+                    below,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+            let mut bmi = BITMAPINFO::default();
+            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = w;
+            bmi.bmiHeader.biHeight = -h;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB.0;
+            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+            let screen_dc = GetDC(HWND::default());
+            let dib = CreateDIBSection(screen_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            ReleaseDC(HWND::default(), screen_dc);
+            let old_bmp = SelectObject(mem_dc, HGDIOBJ(dib.0));
+            const PIXEL_32BPP_ARGB: i32 = 0x0026200A;
+            let mut bmp: *mut GpBitmap = std::ptr::null_mut();
+            if GdipCreateBitmapFromScan0(
+                w,
+                h,
+                w * 4,
+                PIXEL_32BPP_ARGB,
+                Some(bits as *const u8),
+                &mut bmp,
+            ) != Status(0)
+            {
+                return None;
+            }
+            let mut graphics: *mut GpGraphics = std::ptr::null_mut();
+            if GdipGetImageGraphicsContext(bmp as *mut GpImage, &mut graphics) != Status(0) {
+                return None;
+            }
+            GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
+            let name_w: Vec<u16> = "Microsoft YaHei UI\0".encode_utf16().collect();
+            let mut family: *mut GpFontFamily = std::ptr::null_mut();
+            if GdipCreateFontFamilyFromName(
+                PCWSTR::from_raw(name_w.as_ptr()),
+                std::ptr::null_mut(),
+                &mut family,
+            ) != Status(0)
+            {
+                let fb: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
+                if GdipCreateFontFamilyFromName(
+                    PCWSTR::from_raw(fb.as_ptr()),
+                    std::ptr::null_mut(),
+                    &mut family,
+                ) != Status(0)
+                {
+                    return None;
+                }
+            }
+            let mut font_title: *mut GpFont = std::ptr::null_mut();
+            let mut font_body: *mut GpFont = std::ptr::null_mut();
+            let mut font_hint: *mut GpFont = std::ptr::null_mut();
+            if GdipCreateFont(family, 16.0 * scale, FontStyleRegular.0, UnitPixel, &mut font_title)
+                != Status(0)
+            {
+                return None;
+            }
+            if GdipCreateFont(family, 12.5 * scale, FontStyleRegular.0, UnitPixel, &mut font_body)
+                != Status(0)
+            {
+                return None;
+            }
+            if GdipCreateFont(family, 11.5 * scale, FontStyleRegular.0, UnitPixel, &mut font_hint)
+                != Status(0)
+            {
+                return None;
+            }
+            let mut panel: *mut GpSolidFill = std::ptr::null_mut();
+            let mut title: *mut GpSolidFill = std::ptr::null_mut();
+            let mut body: *mut GpSolidFill = std::ptr::null_mut();
+            let mut hint: *mut GpSolidFill = std::ptr::null_mut();
+            if GdipCreateSolidFill(argb(222, 10, 16, 24), &mut panel) != Status(0)
+                || GdipCreateSolidFill(argb(255, 255, 255, 255), &mut title) != Status(0)
+                || GdipCreateSolidFill(argb(205, 226, 238, 248), &mut body) != Status(0)
+                || GdipCreateSolidFill(argb(220, 255, 196, 84), &mut hint) != Status(0)
+            {
+                return None;
+            }
+            let mut format: *mut GpStringFormat = std::ptr::null_mut();
+            if GdipCreateStringFormat(0, 0, &mut format) != Status(0) {
+                return None;
+            }
+            let _ = GdipSetStringFormatAlign(format, StringAlignmentCenter);
+            let _ = GdipSetStringFormatLineAlign(format, StringAlignmentNear);
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            Some(ControlUi {
+                hwnd,
+                mem_dc,
+                dib,
+                old_bmp,
+                bits: bits as *mut u8,
+                bmp,
+                graphics,
+                font_title,
+                font_body,
+                font_hint,
+                family,
+                panel_brush: panel as *mut GpBrush,
+                title_brush: title as *mut GpBrush,
+                body_brush: body as *mut GpBrush,
+                hint_brush: hint as *mut GpBrush,
+                format,
+                screen: (sx, sy, w, h),
+                scale,
+                hinstance,
+                hook: HHOOK::default(),
+                hook_failed: false,
+                visible: false,
+            })
+        }
+
+        unsafe fn dispose(&mut self) {
+            if !self.hook.0.is_null() {
+                let _ = UnhookWindowsHookEx(self.hook);
+                self.hook = HHOOK::default();
+            }
+            let _ = DestroyWindow(self.hwnd);
+            GdipDeleteFont(self.font_title);
+            GdipDeleteFont(self.font_body);
+            GdipDeleteFont(self.font_hint);
+            GdipDeleteFontFamily(self.family);
+            GdipDeleteStringFormat(self.format);
+            GdipDeleteBrush(self.panel_brush);
+            GdipDeleteBrush(self.title_brush);
+            GdipDeleteBrush(self.body_brush);
+            GdipDeleteBrush(self.hint_brush);
+            GdipDeleteGraphics(self.graphics);
+            GdipDisposeImage(self.bmp as *mut GpImage);
+            let _ = SelectObject(self.mem_dc, self.old_bmp);
+            let _ = DeleteObject(self.dib);
+            let _ = DeleteDC(self.mem_dc);
+        }
+
+        unsafe fn sync_hook(&mut self, on: bool) {
+            if on && self.hook.0.is_null() && !self.hook_failed {
+                match SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse), self.hinstance, 0) {
+                    Ok(h) => self.hook = h,
+                    Err(e) => {
+                        self.hook_failed = true;
+                        eprintln!("control: low-level mouse hook failed: {e}");
+                    }
+                }
+            } else if !on && !self.hook.0.is_null() {
+                let _ = UnhookWindowsHookEx(self.hook);
+                self.hook = HHOOK::default();
+                self.hook_failed = false;
+            }
+        }
+
+        unsafe fn set_visible(&mut self, visible: bool) {
+            if visible == self.visible {
+                return;
+            }
+            self.visible = visible;
+            if visible {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            } else {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+        }
+
+        unsafe fn frame(&self, state: &ControlState) {
+            let (_, _, w, h) = self.screen;
+            let n = (w as usize) * (h as usize) * 4;
+            std::ptr::write_bytes(self.bits, 0, n);
+            if !state.active() {
+                return;
+            }
+            let scale = self.scale;
+            // continuous bright→dim→bright breathing; never a hard reset to
+            // full brightness when the cycle wraps.
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as f32)
+                .unwrap_or(0.0);
+            let breath = 0.5 + 0.5 * (now_ms / 1600.0 * std::f32::consts::PI * 2.0).sin();
+            let glow = 0.38 + 0.62 * breath;
+            let (cr, cg, cb) = if state.interrupted {
+                (255, 176, 32)
+            } else {
+                (56, 189, 248)
+            };
+
+            if state.border {
+                // anti-aliased rounded-rectangle strokes. Nine closely spaced
+                // rings approximate a smooth Gaussian halo instead of three
+                // visible bands; the core stays ~1.3 px at 100% DPI, so the
+                // frame reads as a highlight, not a border chrome.
+                let inset = 4.0 * scale;
+                let radius = 11.0 * scale;
+                let core_alpha = 0.86_f32;
+                for k in 0..9 {
+                    let (offset, width, alpha) = if k == 0 {
+                        (0.0, 1.3 * scale, core_alpha)
+                    } else {
+                        let kf = k as f32;
+                        let falloff = (-(kf / 2.6).powi(2)).exp();
+                        (kf * 1.1 * scale, 1.1 * scale, 0.24 * falloff)
+                    };
+                    let inset_px = inset + offset;
+                    let x = inset_px;
+                    let y = inset_px;
+                    let rw = w as f32 - inset_px * 2.0;
+                    let rh = h as f32 - inset_px * 2.0;
+                    let Some(path) = rounded_path(x, y, rw, rh, radius) else {
+                        continue;
+                    };
+                    let a = ((alpha * glow * 255.0) as u8).max(5);
+                    let mut pen: *mut GpPen = std::ptr::null_mut();
+                    if GdipCreatePen1(argb(a, cr, cg, cb), width, UnitPixel, &mut pen)
+                        == Status(0)
+                    {
+                        let _ = GdipDrawPath(self.graphics, pen, path);
+                        GdipDeletePen(pen);
+                    }
+                    GdipDeletePath(path);
+                }
+            }
+
+            if state.tip {
+                let pw = 360.0 * scale;
+                let ph = 118.0 * scale;
+                let px = (w as f32 - pw) * 0.5;
+                let py = (h as f32 - ph) * 0.5;
+                if let Some(path) = rounded_path(px, py, pw, ph, 18.0 * scale) {
+                    let _ = GdipFillPath(self.graphics, self.panel_brush, path);
+                    GdipDeletePath(path);
+                }
+                let mut edge: *mut GpPen = std::ptr::null_mut();
+                if GdipCreatePen1(
+                    argb((150.0 * glow) as u8, cr, cg, cb),
+                    (1.0 * scale).max(1.0),
+                    UnitPixel,
+                    &mut edge,
+                ) == Status(0)
+                {
+                    if let Some(path) = rounded_path(px, py, pw, ph, 18.0 * scale) {
+                        let _ = GdipDrawPath(self.graphics, edge, path);
+                        GdipDeletePath(path);
+                    }
+                    GdipDeletePen(edge);
+                }
+                // a short top accent makes the panel read as a status surface,
+                // not a dialog: it never blocks the app's content.
+                let _ = GdipFillRectangle(
+                    self.graphics,
+                    self.hint_brush,
+                    px + 22.0 * scale,
+                    py + 1.0 * scale,
+                    pw - 44.0 * scale,
+                    2.0 * scale,
+                );
+
+                let title = if state.interrupted {
+                    "已打断 · AI 正在停止"
+                } else {
+                    "CUA 正在控制这台电脑"
+                };
+                let detail = fit_width(&state.detail, pw - 36.0 * scale);
+                let hint = if state.interrupted {
+                    "已收到用户点击，后续操作将停止"
+                } else if state.interrupt {
+                    "点击屏幕任意位置可打断"
+                } else {
+                    ""
+                };
+                let tx = px + 18.0 * scale;
+                let tw = pw - 36.0 * scale;
+                let title_rect = RectF {
+                    X: tx,
+                    Y: py + 15.0 * scale,
+                    Width: tw,
+                    Height: 28.0 * scale,
+                };
+                let body_rect = RectF {
+                    X: tx,
+                    Y: py + 43.0 * scale,
+                    Width: tw,
+                    Height: 24.0 * scale,
+                };
+                let hint_rect = RectF {
+                    X: tx,
+                    Y: py + 82.0 * scale,
+                    Width: tw,
+                    Height: 22.0 * scale,
+                };
+                draw_control_text(
+                    self.graphics,
+                    self.font_title,
+                    title,
+                    &title_rect,
+                    self.format,
+                    self.title_brush,
+                );
+                draw_control_text(
+                    self.graphics,
+                    self.font_body,
+                    &detail,
+                    &body_rect,
+                    self.format,
+                    self.body_brush,
+                );
+                if !hint.is_empty() {
+                    draw_control_text(
+                        self.graphics,
+                        self.font_hint,
+                        hint,
+                        &hint_rect,
+                        self.format,
+                        self.hint_brush,
+                    );
+                }
+            }
+            GdipFlush(self.graphics, FlushIntentionFlush);
+        }
+
+        unsafe fn paint(&self, state: &ControlState) {
+            self.frame(state);
+            let _ = GdiFlush();
+            let dst = POINT {
+                x: self.screen.0,
+                y: self.screen.1,
+            };
+            let size = SIZE {
+                cx: self.screen.2,
+                cy: self.screen.3,
+            };
+            let src = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: 0,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: 1,
+            };
+            let screen_dc = GetDC(HWND::default());
+            let _ = UpdateLayeredWindow(
+                self.hwnd,
+                screen_dc,
+                Some(&dst),
+                Some(&size),
+                self.mem_dc,
+                Some(&src),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+            ReleaseDC(HWND::default(), screen_dc);
+        }
+    }
+
+    impl Drop for ControlUi {
+        fn drop(&mut self) {
+            unsafe { self.dispose() }
+        }
+    }
+
+    unsafe fn draw_control_text(
+        graphics: *mut GpGraphics,
+        font: *mut GpFont,
+        text: &str,
+        rect: &RectF,
+        format: *mut GpStringFormat,
+        brush: *mut GpBrush,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        let w: Vec<u16> = text.encode_utf16().collect();
+        let _ = GdipDrawString(
+            graphics,
+            PCWSTR::from_raw(w.as_ptr()),
+            w.len() as i32,
+            font,
+            rect,
+            format,
+            brush,
+        );
+    }
 
     unsafe fn create_ui(hinstance: HINSTANCE, gdi_token: &mut usize) -> Option<Ui> {
         // GDI+ must be initialised before any Gdip* call — missing this is
@@ -1084,7 +1707,7 @@ mod host {
             state.current.1 as i32 - dst_y,
         );
         draw_frame(ui, state, dot);
-        GdiFlush();
+        let _ = GdiFlush();
         let dst = POINT { x: dst_x, y: dst_y };
         let size = SIZE { cx: WINDOW_W, cy: WINDOW_H };
         let src = POINT { x: 0, y: 0 };
@@ -1218,16 +1841,25 @@ mod host {
             let mut last_packet = std::time::Instant::now();
             let mut last_alpha = 255u8;
             let mut idle = std::time::Instant::now();
+            let mut control_state = ControlState::new();
+            let mut control_ui: Option<crate::control_overlay::ControlOverlay> = None;
+            let mut control_failed = false;
+            let mut last_control_paint = std::time::Instant::now() - Duration::from_secs(1);
+            let mut last_tip_paint = std::time::Instant::now() - Duration::from_secs(1);
             let mut quit = false;
             loop {
                 let mut got = false;
+                let mut control_got = false;
                 while let Ok(v) = rx.try_recv() {
                     idle = std::time::Instant::now();
                     if v.get("phase").and_then(|p| p.as_str()) == Some("shutdown") {
                         quit = true;
                         break;
                     }
-                    if v.get("phase").and_then(|p| p.as_str()) == Some("cursor_hide") {
+                    if v.get("phase").and_then(|p| p.as_str()) == Some("control") {
+                        apply_control(&mut control_state, &v);
+                        control_got = true;
+                    } else if v.get("phase").and_then(|p| p.as_str()) == Some("cursor_hide") {
                         // 用户接管（宿主转发）：收起持久 AI 光标——立即走淡出
                         state.persistent = false;
                         last_packet = std::time::Instant::now()
@@ -1244,6 +1876,90 @@ mod host {
                 if got {
                     last_packet = std::time::Instant::now();
                     has_packet = true;
+                }
+                // a real user click breaks the current control action: the
+                // hook can only run in this process, so it leaves a marker the
+                // next CLI command consumes before doing anything.
+                let clicked = INTERRUPT_PENDING.swap(false, Ordering::SeqCst);
+                if clicked && control_state.active() && control_state.interrupt {
+                    control_state.interrupted = true;
+                    control_state.lease_until =
+                        std::time::Instant::now() + Duration::from_millis(CONTROL_INTERRUPT_HOLD_MS);
+                    let hard_stop = crate::control_tip::take_stop();
+                    crate::control::write_interrupt(
+                        &control_state.task,
+                        &control_state.detail,
+                        hard_stop,
+                    );
+                    control_got = true;
+                } else {
+                    crate::control_tip::take_stop();
+                }
+
+                // The pill's "continue" button clears the latch. A paused
+                // `cua wait` notices this within one poll and continues; the
+                // next dispatch also stops refusing new commands.
+                if crate::control_tip::take_resume() {
+                    crate::control::clear_interrupt();
+                    if control_state.interrupted {
+                        control_state.interrupted = false;
+                        control_state.lease_until = std::time::Instant::now()
+                            + Duration::from_millis(CONTROL_LEASE_MS);
+                    }
+                    control_got = true;
+                }
+
+                // (re)build the full-screen surface lazily and after a display
+                // mode / resolution change; the DIB dimensions are physical px.
+                let wanted_screen = control_screen();
+                if let Some(c) = control_ui.as_ref() {
+                    if c.screen() != wanted_screen {
+                        control_ui = None;
+                        control_failed = false;
+                    }
+                }
+                if control_state.active()
+                    && (control_state.border || control_state.tip || control_state.interrupt)
+                    && control_ui.is_none()
+                    && !control_failed
+                {
+                    control_ui = crate::control_overlay::ControlOverlay::new(
+                        hinstance,
+                        ui.hwnd,
+                    );
+                    if control_ui.is_none() {
+                        control_failed = true;
+                        eprintln!("control: control overlay init failed");
+                    }
+                }
+                if let Some(c) = control_ui.as_mut() {
+                    // Keep the lightweight hook alive while paused so the
+                    // resume button still works even if the tiny layered hit
+                    // window is not hit-testable on this compositor.
+                    c.sync_hook(control_state.active() && control_state.interrupt);
+                    let visible = control_state.visible();
+                    let snapshot = crate::control_overlay::Snapshot {
+                        active: control_state.active(),
+                        border: control_state.border,
+                        tip: control_state.tip,
+                        interrupt: control_state.interrupt,
+                        interrupted: control_state.interrupted,
+                    };
+                    if visible
+                        && (control_got
+                            || last_control_paint.elapsed()
+                                >= Duration::from_millis(CONTROL_FPS_MS))
+                    {
+                        let tip_dirty_now = control_got
+                            || last_tip_paint.elapsed() >= Duration::from_millis(100);
+                        c.paint(&snapshot, tip_dirty_now);
+                        last_control_paint = std::time::Instant::now();
+                        if tip_dirty_now {
+                            last_tip_paint = std::time::Instant::now();
+                        }
+                    } else if !visible {
+                        c.paint(&snapshot, false);
+                    }
                 }
                 // repaint only while something actually moves: a packet just
                 // landed, the dot is gliding, a ripple is expanding, or the
@@ -1295,6 +2011,7 @@ mod host {
                 }
                 std::thread::sleep(Duration::from_millis(FPS_MS));
             }
+            drop(control_ui);
             let _ = DestroyWindow(ui.hwnd);
             GdipDeleteFont(ui.font_main);
             GdipDeleteFont(ui.font_dim);

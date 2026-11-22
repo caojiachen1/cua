@@ -88,6 +88,11 @@ struct Settings {
     /// Run child-session automation without a visible viewer window by default
     /// (the "后台电脑控制" switch — maps to the same config key the CLI reads).
     session_headless: bool,
+    /// Main-session control overlay switches (all opt-in; the CLI reads the
+    /// same keys and the resident preview host draws the actual widgets).
+    control_border: bool,
+    control_center_tip: bool,
+    control_click_interrupt: bool,
     full_mode: bool,
     require_shot_id_for_coords: bool,
     /// Recorder JPEG quality 1-100 (cua rec --quality default).
@@ -177,6 +182,9 @@ impl Settings {
             pointer_preview: bool_of(&v, "pointer_preview", true),
             session_start_show_viewer: bool_of(&v, "session_start_show_viewer", false),
             session_headless: bool_of(&v, "session_headless", false),
+            control_border: bool_of(&v, "control_border", false),
+            control_center_tip: bool_of(&v, "control_center_tip", false),
+            control_click_interrupt: bool_of(&v, "control_click_interrupt", false),
             full_mode: bool_of(&v, "full_mode", false),
             require_shot_id_for_coords: bool_of(&v, "require_shot_id_for_coords", true),
             rec_quality: v
@@ -233,6 +241,9 @@ fn save_settings(s: &Settings) -> Result<(), String> {
     obj.insert("pointer_preview".into(), json!(s.pointer_preview));
     obj.insert("session_start_show_viewer".into(), json!(s.session_start_show_viewer));
     obj.insert("session_headless".into(), json!(s.session_headless));
+    obj.insert("control_border".into(), json!(s.control_border));
+    obj.insert("control_center_tip".into(), json!(s.control_center_tip));
+    obj.insert("control_click_interrupt".into(), json!(s.control_click_interrupt));
     obj.insert("full_mode".into(), json!(s.full_mode));
     obj.insert("require_shot_id_for_coords".into(), json!(s.require_shot_id_for_coords));
     obj.insert("rec_quality".into(), json!(s.rec_quality));
@@ -613,6 +624,9 @@ enum Toggle {
     Preview,
     ShowViewer,
     Headless,
+    ControlBorder,
+    ControlCenterTip,
+    ControlClickInterrupt,
     FullMode,
     RequireShot,
     ImportPasswords,
@@ -649,6 +663,11 @@ impl SettingsView {
             Toggle::Preview => self.cfg.pointer_preview = !self.cfg.pointer_preview,
             Toggle::ShowViewer => self.cfg.session_start_show_viewer = !self.cfg.session_start_show_viewer,
             Toggle::Headless => self.cfg.session_headless = !self.cfg.session_headless,
+            Toggle::ControlBorder => self.cfg.control_border = !self.cfg.control_border,
+            Toggle::ControlCenterTip => self.cfg.control_center_tip = !self.cfg.control_center_tip,
+            Toggle::ControlClickInterrupt => {
+                self.cfg.control_click_interrupt = !self.cfg.control_click_interrupt
+            }
             Toggle::FullMode => self.cfg.full_mode = !self.cfg.full_mode,
             Toggle::RequireShot => self.cfg.require_shot_id_for_coords = !self.cfg.require_shot_id_for_coords,
             Toggle::ImportPasswords => self.cfg.browser_import_passwords = !self.cfg.browser_import_passwords,
@@ -828,6 +847,31 @@ impl Render for SettingsView {
             cx,
         ));
 
+        // 主会话控制：叠层默认关闭，用户自行按需打开。三项互相独立，
+        // 因此可以只开顶部提示、只开边框，或只开点击打断。
+        let mut control_rows = div().flex().flex_col().gap(px(2.)).w_full();
+        control_rows = control_rows.child(row(
+            "主会话控制边框",
+            "AI 控制主桌面时，在屏幕四周显示呼吸辉光边框",
+            self.cfg.control_border,
+            Toggle::ControlBorder,
+            cx,
+        ));
+        control_rows = control_rows.child(row(
+            "屏幕顶部被控提示",
+            "在屏幕顶部显示agent同款控制胶囊，被打断后可点「继续代理」",
+            self.cfg.control_center_tip,
+            Toggle::ControlCenterTip,
+            cx,
+        ));
+        control_rows = control_rows.child(row(
+            "点击打断",
+            "控制期间点击鼠标可打断；继续按钮恢复，停止按钮立即停止",
+            self.cfg.control_click_interrupt,
+            Toggle::ControlClickInterrupt,
+            cx,
+        ));
+
         // 浏览器：独立 profile 的数据迁移 + 桥接连接参数
         let mut browser_rows = div().flex().flex_col().gap(px(2.)).w_full();
         browser_rows = browser_rows.child(row(
@@ -885,6 +929,7 @@ impl Render for SettingsView {
             .track_scroll(&self.scroll);
 
         body = body.child(section("常规", full_rows, cx));
+        body = body.child(section("主会话控制", control_rows, cx));
         body = body.child(section("浏览器", browser_rows, cx));
 
         // 感知：视觉布局检测（OmniParser 式）+ 推理设备 + CUDA 环境
@@ -1329,6 +1374,9 @@ mod tests {
             pointer_preview: false,
             session_start_show_viewer: true,
             session_headless: true,
+            control_border: true,
+            control_center_tip: true,
+            control_click_interrupt: true,
             full_mode: true,
             require_shot_id_for_coords: false,
             rec_quality: 65,
@@ -1350,6 +1398,9 @@ mod tests {
         );
         assert_eq!(raw.get("pointer_preview").and_then(|x| x.as_bool()), Some(false));
         assert_eq!(raw.get("session_headless").and_then(|x| x.as_bool()), Some(true));
+        assert_eq!(raw.get("control_border").and_then(|x| x.as_bool()), Some(true));
+        assert_eq!(raw.get("control_center_tip").and_then(|x| x.as_bool()), Some(true));
+        assert_eq!(raw.get("control_click_interrupt").and_then(|x| x.as_bool()), Some(true));
         assert_eq!(raw.get("rec_quality").and_then(|x| x.as_u64()), Some(65));
         assert_eq!(raw.get("rec_fps").and_then(|x| x.as_u64()), Some(5));
         // browser_port must survive as the user set it, not be overwritten by
@@ -1365,6 +1416,9 @@ mod tests {
         assert!(!reloaded.pointer_preview);
         assert!(reloaded.session_start_show_viewer);
         assert!(reloaded.session_headless);
+        assert!(reloaded.control_border);
+        assert!(reloaded.control_center_tip);
+        assert!(reloaded.control_click_interrupt);
         assert!(!reloaded.require_shot_id_for_coords);
         assert_eq!(reloaded.rec_quality, 65);
         assert_eq!(reloaded.rec_fps, 5);
