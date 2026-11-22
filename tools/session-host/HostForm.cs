@@ -28,6 +28,10 @@ namespace CuaSessionHost
         private const int HtBottomRight = 17;
         private const int WmSetCursor = 0x0020;
         private const int HtCaption = 2;
+        private const int WmEnterSizeMove = 0x0231;
+        private const int WmExitSizeMove = 0x0232;
+        private const int WmMouseActivate = 0x0021;
+        private const int MaNoActivate = 3;
 
         [Flags]
         private enum PipZone
@@ -127,6 +131,12 @@ namespace CuaSessionHost
         private bool _viewOnly = true;
         private bool _viewerShown;
         private bool _viewerInitialized;
+        /// <summary>只读观察的输入屏蔽层（alpha≈1，盖在 RDP 视频区上）。</summary>
+        private InputShield _shield;
+        /// <summary>原生拖拽循环（WM_ENTERSIZEMOVE/EXITSIZEMOVE）进行中。</summary>
+        private bool _nativeSizeMove;
+        /// <summary>只读显示不抢前台：下一次 Show 用 SW_SHOWNOACTIVATE 语义。</summary>
+        private bool _showNoActivate;
         private DateTime _reconnectAt = DateTime.MinValue;
         private bool _vncAutoDone;
         private uint? _lastChildId;
@@ -395,6 +405,25 @@ namespace CuaSessionHost
                 ApplySizingRules(m);
                 return;
             }
+            if (m.Msg == WmEnterSizeMove)
+            {
+                // 原生拖拽/缩放循环开始：冻结 RDP 控件尺寸（mstscax 逐帧重排
+                // 正是"拖拽不跟手"的根源），循环结束再一次性吸附到位。
+                _nativeSizeMove = true;
+                return;
+            }
+            if (m.Msg == WmExitSizeMove)
+            {
+                _nativeSizeMove = false;
+                LayoutContent();
+                return;
+            }
+            if (m.Msg == WmMouseActivate && _viewOnly)
+            {
+                // 只读观察：点击画面不抢前台（输入同时被屏蔽层挡在 mstscax 之外）
+                m.Result = (IntPtr)MaNoActivate;
+                return;
+            }
             // 只有边框热区需要拖拽光标；画面内部一律交回子控件的默认光标
             if (m.Msg == WmSetCursor && m.WParam == Handle)
             {
@@ -483,6 +512,9 @@ namespace CuaSessionHost
             if (_content == null || _rdp == null) return;
             Rectangle area = _content.ClientRectangle;
             if (area.Width <= 0 || area.Height <= 0) return;
+            // agent式去抖：拖拽/缩放循环里冻结 RDP 控件尺寸（mstscax 逐帧重排
+            // 正是"四边拖拽不跟手"的根源），循环结束再一次性吸附到位。
+            bool frozen = _inSizeMove || _nativeSizeMove;
             if (_opt.Width > 0 && _opt.Height > 0)
             {
                 double aspect = (double)_opt.Width / _opt.Height;
@@ -495,19 +527,73 @@ namespace CuaSessionHost
                 }
                 width = Math.Max(1, width);
                 height = Math.Max(1, height);
-                _rdp.Bounds = new Rectangle(
-                    area.X + (area.Width - width) / 2,
-                    area.Y + (area.Height - height) / 2,
-                    width,
-                    height);
-                if (_rfbCtl != null) _rfbCtl.Bounds = _rdp.Bounds;
+                if (!frozen)
+                {
+                    _rdp.Bounds = new Rectangle(
+                        area.X + (area.Width - width) / 2,
+                        area.Y + (area.Height - height) / 2,
+                        width,
+                        height);
+                    if (_rfbCtl != null) _rfbCtl.Bounds = _rdp.Bounds;
+                }
             }
             else
             {
-                _rdp.Bounds = area;
-                if (_rfbCtl != null) _rfbCtl.Bounds = area;
+                if (!frozen)
+                {
+                    _rdp.Bounds = area;
+                    if (_rfbCtl != null) _rfbCtl.Bounds = area;
+                }
             }
+            if (frozen) return;
+            UpdateShield();
             if (_cursor != null) _cursor.SyncLayout();
+        }
+
+        /// <summary>
+        /// 只读观察的输入屏蔽层：alpha≈1 的分层子窗口盖在 RDP 视频区上，
+        /// 鼠标/焦点从此进不了 mstscax（agent做法：输入走程序化通道，
+        /// ActiveX 只是渲染表面）。接管时移除，画面重新接收真实输入。
+        /// </summary>
+        private void UpdateShield()
+        {
+            if (_content == null || _rdp == null || !_viewOnly || _vncMode && _rfbCtl == null)
+            {
+                _shield?.Hide();
+                return;
+            }
+            Rectangle video = _rfbCtl != null && _rfbCtl.Visible ? _rfbCtl.Bounds : _rdp.Bounds;
+            if (video.Width <= 0 || video.Height <= 0)
+            {
+                _shield?.Hide();
+                return;
+            }
+            try
+            {
+                if (_shield == null || !_shield.IsAlive)
+                {
+                    _shield?.Dispose();
+                    _shield = new InputShield(_content.Handle);
+                    // 屏蔽层事件接管只读手势：与旧轮询同一套语义，但零延迟
+                    _shield.Press = delegate
+                    {
+                        Point p = PointToClient(Cursor.Position);
+                        PipZone zone = ZoneOf(p);
+                        if (zone != PipZone.None)
+                        {
+                            StartSystemDrag(HitTestOf(zone), Cursor.Position);
+                            return;
+                        }
+                        if (_isMaximized) return;
+                        StartSystemDrag(HtCaption, Cursor.Position);
+                    };
+                    _shield.DoubleClick = delegate { ToggleMaximize(); };
+                }
+                _shield.Move(video.X, video.Y, video.Width, video.Height);
+                _shield.RaiseAbove(_rfbCtl != null && _rfbCtl.Visible ? _rfbCtl.Handle : _rdp.Handle);
+                _shield.Show();
+            }
+            catch { }
         }
 
         /// <summary>DPI scale for the overlay art; the RDP picture is physical
@@ -1151,6 +1237,10 @@ namespace CuaSessionHost
                 }
             }
 
+            // DPI 变化会重建窗体句柄，分层屏蔽子窗口随之消失——按需重建，
+            // 否则只读模式要等到下一次布局才有输入保护。
+            if (_viewOnly && _viewerShown) UpdateShield();
+
             if (!_viewerInitialized)
             {
                 _viewerInitialized = true;
@@ -1418,6 +1508,7 @@ namespace CuaSessionHost
                     _modeVncItem.Checked = vnc;
                 }
                 UpdateMeta();
+                UpdateShield();
                 _lastError = null;
             }
             catch (Exception ex)
@@ -1435,6 +1526,9 @@ namespace CuaSessionHost
             }
             try
             {
+                IntPtr previousForeground = Native.GetForegroundWindow();
+                // 只读显示不抢前台（agent SW_SHOWNA 语义）：接管显示仍然激活
+                _showNoActivate = viewOnly;
                 ShowInTaskbar = true;
                 Opacity = 1;
                 WindowState = FormWindowState.Normal;
@@ -1450,9 +1544,14 @@ namespace CuaSessionHost
                 ApplyTopMost();
                 LayoutShell();
                 LayoutBar();
-                Activate();
                 SetViewOnly(viewOnly);
                 _viewerShown = true;
+                if (!viewOnly) Activate();
+                if (viewOnly && previousForeground != IntPtr.Zero && previousForeground != Handle)
+                {
+                    // 把 Show() 短暂拿走的前台还给原窗口：观察窗不该打断手头工作
+                    Native.SetForegroundWindow(previousForeground);
+                }
                 if (_cursor != null) _cursor.SetVisible(WindowState != FormWindowState.Minimized);
                 if (_viewOnly) _pipWatch.Start();
                 WriteState();
@@ -1512,7 +1611,8 @@ namespace CuaSessionHost
             LayoutShell();
             LayoutBar();
             UpdateWindowGlyph();
-            if (Visible) Activate();
+            // 只读观察（最大化/还原）不抢前台；接管时的还原才激活
+            if (Visible && !_viewOnly) Activate();
         }
 
         /// <summary>画中画悬浮在其他窗口之上；最大化时退回普通窗口。</summary>
@@ -1545,6 +1645,7 @@ namespace CuaSessionHost
                 _rdp.SetInputBlocked(viewOnly);
             }
             catch { }
+            UpdateShield();
             if (viewOnly)
             {
                 _statusPill.SetState("只读观察", Theme.Warn);
@@ -1729,6 +1830,10 @@ namespace CuaSessionHost
             Point cursor = Cursor.Position;
             Point p = PointToClient(cursor);
 
+            // 只读 + 屏蔽层在场：这次按下已由屏蔽层事件处理（拖动/缩放/双击），
+            // 轮询不再重复起手势——否则屏蔽层和轮询各来一次。
+            if (_viewOnly && _shield != null && _shield.IsAlive && _shield.Visible) return;
+
             // 四角：交给系统的缩放循环。画面（RDP 窗口）经常盖到角落，那些按下
             // 落在别的线程上，过滤器收不到，只能靠这里拦。
             PipZone zone = ZoneOf(p);
@@ -1795,6 +1900,7 @@ namespace CuaSessionHost
                 _inSizeMove = false;
                 _sizeZone = PipZone.None;
                 Cursor.Current = Cursors.Default;
+                LayoutContent();      // 拖拽结束：把冻结的 RDP 尺寸吸附到新窗口
             }
             if (!_isMaximized && WindowState == FormWindowState.Normal && Visible)
             {
