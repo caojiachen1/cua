@@ -13,8 +13,8 @@
 #![windows_subsystem = "windows"]
 
 use gpui::{
-    div, prelude::*, px, rgb, size, App, Application, Bounds, Context, FontWeight, SharedString,
-    Window, WindowBounds, WindowOptions,
+    div, prelude::*, px, rgb, rgba, size, App, Application, Bounds, Context, FontWeight,
+    SharedString, Window, WindowBounds, WindowOptions,
 };
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -281,6 +281,9 @@ struct SettingsView {
     /// `model_dir` when this window opened. A change is the trigger for the
     /// "move existing models too?" prompt; unrelated saves must stay quiet.
     model_dir_at_open: String,
+    /// Pending model move, rendered as an in-window confirmation. Nothing is
+    /// moved until the user picks "搬运模型".
+    model_move_prompt: Option<ModelMovePlan>,
     status: Option<&'static str>,
     error: Option<String>,
     /// Read-only environment probes, refreshed on open and on demand. They
@@ -345,18 +348,6 @@ fn session_host_path() -> std::path::PathBuf {
     exe_dir().join("cua-session-host.exe")
 }
 
-// Native yes/no dialog. A plain MessageBox avoids introducing a custom GPUI
-// modal; it blocks the settings thread only while the user answers.
-#[link(name = "user32")]
-extern "system" {
-    fn MessageBoxW(
-        hwnd: *mut core::ffi::c_void,
-        text: *const u16,
-        caption: *const u16,
-        u_type: u32,
-    ) -> i32;
-}
-
 struct ModelMovePlan {
     from: PathBuf,
     to: PathBuf,
@@ -409,33 +400,6 @@ fn model_move_plan(before: &str, after: &str) -> Option<ModelMovePlan> {
         from,
         to,
     })
-}
-
-fn confirm_model_move(plan: &ModelMovePlan) -> bool {
-    const MB_YESNO: u32 = 0x0000_0004;
-    const MB_ICONQUESTION: u32 = 0x0000_0020;
-    const MB_DEFBUTTON2: u32 = 0x0000_0100;
-    const MB_TOPMOST: u32 = 0x0000_4000;
-    const IDYES: i32 = 6;
-    let mut text = format!(
-        "模型目录已修改：\n\n原目录：{}\n新目录：{}\n\n是否把现有模型搬到新目录？\n\n“是”：后台搬运并移动文件，完成后原目录会清空。\n“否”：只保存地址，不移动文件。",
-        plan.from.display(),
-        plan.to.display(),
-    );
-    if plan.target_nonempty {
-        text.push_str("\n\n目标目录已有内容，同名文件会被覆盖。");
-    }
-    let text: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-    let caption: Vec<u16> = "CUA 模型目录".encode_utf16().chain(Some(0)).collect();
-    let answer = unsafe {
-        MessageBoxW(
-            std::ptr::null_mut(),
-            text.as_ptr(),
-            caption.as_ptr(),
-            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST,
-        )
-    };
-    answer == IDYES
 }
 
 /// Start robocopy detached so the settings window stays responsive. Models can
@@ -837,6 +801,7 @@ impl SettingsView {
         SettingsView {
             cfg,
             model_dir_at_open,
+            model_move_prompt: None,
             status: None,
             error: None,
             health: run_probes(),
@@ -905,6 +870,9 @@ impl SettingsView {
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
+        if self.model_move_prompt.is_some() {
+            return;
+        }
         let model_before = self.model_dir_at_open.clone();
         match save_settings(&self.cfg) {
             Ok(()) => {
@@ -913,19 +881,8 @@ impl SettingsView {
                 let mut status = "已保存 — 下一次 cua 命令即生效";
                 let mut error = None;
                 if let Some(plan) = model_move_plan(&model_before, &self.cfg.model_dir) {
-                    if confirm_model_move(&plan) {
-                        match spawn_model_move(&plan) {
-                            Ok(_) => {
-                                status = "已保存 — 模型正在后台搬运";
-                            }
-                            Err(e) => {
-                                status = "已保存 — 模型搬运未启动";
-                                error = Some(e);
-                            }
-                        }
-                    } else {
-                        status = "已保存 — 未搬运模型";
-                    }
+                    self.model_move_prompt = Some(plan);
+                    status = "已保存 — 是否搬运模型？";
                 }
                 if self.cfg.live_inspector {
                     match ensure_preview_host() {
@@ -938,6 +895,9 @@ impl SettingsView {
                         }
                     }
                 }
+                if self.model_move_prompt.is_some() {
+                    status = "已保存 — 是否搬运模型？";
+                }
                 self.status = Some(status);
                 self.error = error;
             }
@@ -946,6 +906,29 @@ impl SettingsView {
                 self.status = None;
             }
         }
+        cx.notify();
+    }
+
+    fn accept_model_move(&mut self, cx: &mut Context<Self>) {
+        let Some(plan) = self.model_move_prompt.take() else {
+            return;
+        };
+        match spawn_model_move(&plan) {
+            Ok(_) => {
+                self.status = Some("已保存 — 模型正在后台搬运");
+                self.error = None;
+            }
+            Err(e) => {
+                self.status = Some("已保存 — 模型搬运未启动");
+                self.error = Some(e);
+            }
+        }
+        cx.notify();
+    }
+
+    fn decline_model_move(&mut self, cx: &mut Context<Self>) {
+        self.model_move_prompt = None;
+        self.status = Some("已保存 — 未搬运模型");
         cx.notify();
     }
 
@@ -962,6 +945,195 @@ impl SettingsView {
         self.status = None;
         cx.notify();
     }
+}
+
+fn path_panel(label: &'static str, path: &Path) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(3.))
+        .w_full()
+        .child(
+            div()
+                .text_size(px(11.))
+                .text_color(rgb(0x737373))
+                .child(label.to_string()),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .w_full()
+                .px(px(9.))
+                .py(px(7.))
+                .rounded(px(7.))
+                .bg(rgb(0x202020))
+                .border_1()
+                .border_color(rgb(0x353535))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .w_full()
+                        .text_size(px(12.))
+                        .text_color(rgb(0xd6d6d6))
+                        .child(path.display().to_string()),
+                ),
+        )
+}
+
+/// In-window confirmation, deliberately built from the same primitives as the
+/// settings sections: #202020/#282828 surfaces, 11–13px labels, white primary
+/// actions. The overlay occludes the form beneath it until the user decides.
+fn model_move_dialog(plan: &ModelMovePlan, cx: &mut Context<SettingsView>) -> impl IntoElement {
+    let mut body = div()
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .w_full()
+        .child(path_panel("原目录", &plan.from))
+        .child(path_panel("新目录", &plan.to))
+        .child(
+            div()
+                .text_size(px(13.))
+                .text_color(rgb(0xffffff))
+                .font_weight(FontWeight::MEDIUM)
+                .child("是否把现有模型搬到新目录？"),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(0x8a8a8a))
+                        .child("搬运：后台移动文件；完成后原目录会清空。"),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(0x8a8a8a))
+                        .child("不搬：只保存新地址，不移动文件。"),
+                ),
+        );
+    if plan.target_nonempty {
+        body = body.child(
+            div()
+                .flex()
+                .items_start()
+                .gap(px(7.))
+                .w_full()
+                .px(px(9.))
+                .py(px(7.))
+                .rounded(px(8.))
+                .bg(rgb(0x3a2f1b))
+                .border_1()
+                .border_color(rgb(0x5c4926))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(0xe0b15a))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("!"),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(0xd8c08a))
+                        .child("目标目录已有内容，搬运会合并并覆盖同名文件。"),
+                ),
+        );
+    }
+
+    let decline = div()
+        .id("model-move-decline")
+        .flex()
+        .items_center()
+        .justify_center()
+        .px(px(16.))
+        .py(px(7.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(rgb(0x3d3d3d))
+        .text_size(px(12.))
+        .text_color(rgb(0xc9c9c9))
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(0x2b2b2b)))
+        .on_click(cx.listener(|this, _ev, _window, cx| this.decline_model_move(cx)))
+        .child("不搬");
+
+    let accept = div()
+        .id("model-move-accept")
+        .flex()
+        .items_center()
+        .justify_center()
+        .px(px(18.))
+        .py(px(7.))
+        .rounded(px(8.))
+        .bg(rgb(0xffffff))
+        .text_size(px(12.))
+        .text_color(rgb(0x000000))
+        .font_weight(FontWeight::SEMIBOLD)
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(0xd4d4d4)))
+        .on_click(cx.listener(|this, _ev, _window, cx| this.accept_model_move(cx)))
+        .child("搬运模型");
+
+    let card = div()
+        .id("model-move-dialog")
+        .flex()
+        .flex_col()
+        .gap(px(14.))
+        .w(px(470.))
+        .max_w_full()
+        .p(px(20.))
+        .rounded(px(12.))
+        .bg(rgb(0x282828))
+        .border_1()
+        .border_color(rgb(0x2e2e2e))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_size(px(16.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("模型目录已修改"),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(0x737373))
+                        .child("确认是否同时搬运本地模型"),
+                ),
+        )
+        .child(body)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(8.))
+                .w_full()
+                .child(decline)
+                .child(accept),
+        );
+
+    div()
+        .id("model-move-backdrop")
+        .absolute()
+        .top(px(0.))
+        .left(px(0.))
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgba(0x00000080))
+        .occlude()
+        .child(card)
 }
 
 impl Render for SettingsView {
@@ -1018,7 +1190,7 @@ impl Render for SettingsView {
                         .px(px(9.))
                         .py(px(5.))
                         .rounded(px(999.))
-                        .text_size(px(11.5))
+                        .text_size(px(12.))
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _ev, _window, cx| this.toggle_chip(chip(i), cx)))
                         .when(on, |s| {
@@ -1186,7 +1358,7 @@ impl Render for SettingsView {
                                 .rounded(px(8.))
                                 .border_1()
                                 .border_color(rgb(0x3d3d3d))
-                                .text_size(px(11.5))
+                                .text_size(px(12.))
                                 .text_color(rgb(0xc9c9c9))
                                 .cursor_pointer()
                                 .hover(|s| s.bg(rgb(0x2b2b2b)))
@@ -1204,7 +1376,7 @@ impl Render for SettingsView {
                                 .px(px(10.))
                                 .py(px(6.))
                                 .rounded(px(8.))
-                                .text_size(px(11.5))
+                                .text_size(px(12.))
                                 .text_color(rgb(0x8a8a8a))
                                 .cursor_pointer()
                                 .hover(|s| s.bg(rgb(0x2b2b2b)))
@@ -1299,7 +1471,7 @@ impl Render for SettingsView {
                     .px(px(11.))
                     .py(px(4.))
                     .rounded(px(999.))
-                    .text_size(px(11.5))
+                    .text_size(px(12.))
                     .cursor_pointer()
                     .when(on, |s| {
                         s.bg(rgb(0xffffff))
@@ -1359,7 +1531,7 @@ impl Render for SettingsView {
                 .rounded(px(8.))
                 .border_1()
                 .border_color(rgb(0x3d3d3d))
-                .text_size(px(11.5))
+                .text_size(px(12.))
                 .text_color(rgb(0xc9c9c9))
                 .cursor_pointer()
                 .hover(|s| s.bg(rgb(0x2b2b2b)))
@@ -1400,7 +1572,7 @@ impl Render for SettingsView {
                         div()
                             .flex_none()
                             .w(px(14.))
-                            .text_size(px(11.5))
+                            .text_size(px(12.))
                             .text_color(rgb(c))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(p.state.glyph()),
@@ -1419,7 +1591,7 @@ impl Render for SettingsView {
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(px(11.))
                                     .text_color(rgb(0x8a8a8a))
                                     .child(p.detail.clone()),
                             ),
@@ -1443,7 +1615,7 @@ impl Render for SettingsView {
                     .rounded(px(8.))
                     .border_1()
                     .border_color(rgb(0x3d3d3d))
-                    .text_size(px(11.5))
+                    .text_size(px(12.))
                     .text_color(rgb(0xc9c9c9))
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(0x2b2b2b)))
@@ -1457,14 +1629,14 @@ impl Render for SettingsView {
         bar = bar.child(
             div().flex().flex_col().gap(px(2.)).child(match (&self.status, &self.error) {
                 (Some(s), _) => div()
-                    .text_size(px(11.5))
+                    .text_size(px(12.))
                     .text_color(rgb(0xffffff))
                     .child(s.to_string()),
                 (_, Some(e)) => div()
-                    .text_size(px(11.5))
+                    .text_size(px(12.))
                     .text_color(rgb(0x8a8a8a))
                     .child(format!("保存失败：{e}")),
-                _ => div().text_size(px(11.5)).text_color(rgb(0x525252)).child("修改后点击保存"),
+                _ => div().text_size(px(12.)).text_color(rgb(0x525252)).child("修改后点击保存"),
             }),
         );
         bar = bar.child(
@@ -1484,8 +1656,14 @@ impl Render for SettingsView {
                 .on_click(cx.listener(|this, _ev, _window, cx| this.save(cx)))
                 .child("保存"),
         );
-        // 三段式根布局：头部固定、主体滚动、底栏固定
-        div()
+        // 三段式根布局：头部固定、主体滚动、底栏固定；确认弹窗是根布局上的
+        // 绝对定位覆盖层，避免另起原生窗口。
+        let modal = if let Some(plan) = &self.model_move_prompt {
+            Some(model_move_dialog(plan, cx))
+        } else {
+            None
+        };
+        let mut root = div()
             .flex()
             .flex_col()
             .size_full()
@@ -1496,7 +1674,11 @@ impl Render for SettingsView {
             .overflow_hidden()
             .child(header)
             .child(body)
-            .child(bar)
+            .child(bar);
+        if let Some(modal) = modal {
+            root = root.child(modal);
+        }
+        root
     }
 }
 
@@ -1829,3 +2011,4 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
