@@ -81,8 +81,8 @@ $hostCfg = Join-Path $root "target\session-host\cua-session-host.exe.config"
 if (Test-Path $hostCfg) { Copy-Item $hostCfg (Join-Path $stage "cua-session-host.exe.config") -Force }
 $viewerExe = Join-Path $root "target\release\cua-rdp-viewer.exe"
 if (Test-Path $viewerExe) { Copy-Item $viewerExe (Join-Path $stage "cua-rdp-viewer.exe") -Force }
-# Python SDK used by `cua python`; the interpreter itself comes from the host
-# machine (CUA_PYTHON, a bundled python\python.exe, or PATH).
+# Python SDK + embeddable interpreter used by `cua python`; cua settings can
+# switch the runtime to PATH or a chosen directory.
 $pythonSdk = Join-Path $root "python"
 if (Test-Path $pythonSdk) {
     Copy-Item $pythonSdk (Join-Path $stage "python") -Recurse -Force

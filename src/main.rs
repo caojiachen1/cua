@@ -21,6 +21,7 @@ mod ocr;
 mod perception;
 mod pointer;
 mod python_cell;
+mod python_runtime;
 mod rec;
 mod sandbox;
 mod session;
@@ -827,7 +828,7 @@ enum Cmd {
         /// Cell timeout in milliseconds; the whole process tree is killed on expiry
         #[arg(long, default_value_t = 120000)]
         timeout_ms: u64,
-        /// Python executable (default: CUA_PYTHON, bundled python, then PATH)
+        /// Python executable (default: --python, CUA_PYTHON, then cua settings → Python)
         #[arg(long)]
         python: Option<String>,
         /// Maximum screenshot width returned by observe/screenshot

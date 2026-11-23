@@ -148,40 +148,37 @@ fn python_path(sdk_dir: &Path) -> String {
 }
 
 fn find_python(explicit: Option<&str>) -> Result<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
+    // Explicit flags are strict: a typo must fail instead of silently falling
+    // through to another interpreter.
     if let Some(p) = explicit.filter(|s| !s.trim().is_empty()) {
-        candidates.push(PathBuf::from(p));
+        return crate::python_runtime::normalize(Path::new(p)).ok_or_else(|| {
+            anyhow::anyhow!("--python {p} does not point to python.exe or a directory containing it")
+        });
     }
     if let Ok(p) = std::env::var("CUA_PYTHON") {
         if !p.trim().is_empty() {
-            candidates.push(PathBuf::from(p));
+            return crate::python_runtime::normalize(Path::new(&p)).ok_or_else(|| {
+                anyhow::anyhow!("CUA_PYTHON={p} does not point to python.exe or a directory containing it")
+            });
         }
     }
-    let exe_dir = std::env::current_exe()?.parent().map(Path::to_path_buf).unwrap_or_default();
-    candidates.push(exe_dir.join("python").join("python.exe"));
-    candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python").join("python.exe"));
-    for name in ["python.exe", "python3.exe"] {
-        if let Some(path) = find_in_path(name) {
-            candidates.push(path);
-        }
-    }
-    for candidate in candidates {
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-    }
-    bail!("Python not found; set CUA_PYTHON or install Python 3, or use --python")
-}
 
-fn find_in_path(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path) {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+    let cfg = crate::util::load_config_json();
+    let mode = cfg
+        .get(crate::python_runtime::MODE_KEY)
+        .and_then(|v| v.as_str())
+        .map(crate::python_runtime::PythonMode::from_str)
+        .unwrap_or(crate::python_runtime::PythonMode::Bundled);
+    let custom = cfg
+        .get(crate::python_runtime::PATH_KEY)
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let exe_dir = std::env::current_exe()?.parent().map(Path::to_path_buf).unwrap_or_default();
+    let source_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python");
+    crate::python_runtime::resolve(mode, &custom, &exe_dir, Some(&source_dir))
+        .map_err(|e| anyhow::anyhow!("Python runtime: {e}; open cua settings → Python to choose one"))
 }
 
 fn python_sdk_dir() -> Result<PathBuf> {

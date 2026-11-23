@@ -119,7 +119,9 @@ cua host stop
 ```
 
 The SDK is preinstalled on `PYTHONPATH`; a cell does not need to install packages. A Python 3
-runtime ships next to the binary (`python\python.exe`); `CUA_PYTHON` can override it.
+runtime ships next to the binary (`python\python.exe`) and is the default. `cua settings` →
+`Python` → `Python 运行时` can switch to the first `python.exe` on `PATH`, or a directory
+containing `python.exe`; `--python` and `CUA_PYTHON` still override the saved choice.
 Python is only the orchestration layer: screenshots, UIA, coordinates, input and the browser
 bridge still run in the Rust host.
 

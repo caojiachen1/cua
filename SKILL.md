@@ -228,6 +228,10 @@ Use `cua.activate(...)` before real typing/key input; `background=True` keeps fo
 A cell has a fresh namespace; the host persists across cells. A timeout kills the Python tree,
 not the host.
 
+By default the cell uses the embeddable Python shipped beside `cua.exe`. `cua settings` →
+`Python` can switch to the first `python.exe` on `PATH` or a chosen directory containing
+`python.exe`; `--python` and `CUA_PYTHON` override that choice.
+
 `click --index --right/--double` always uses real coordinate events (UIA patterns have
 no right/double semantics). `key` sends real key events for shortcuts and navigation;
 bare printable keys are injected as unicode text so an active IME cannot swallow them.

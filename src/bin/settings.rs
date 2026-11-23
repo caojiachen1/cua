@@ -19,6 +19,10 @@ use gpui::{
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
+#[path = "../python_runtime.rs"]
+mod python_runtime;
+use python_runtime::PythonMode;
+
 const KNOWN_DENY_PROCESSES: &[&str] = &[
     "cmd",
     "powershell",
@@ -120,6 +124,11 @@ struct Settings {
     /// Local model root (`model_dir`). Empty means the default
     /// `%LOCALAPPDATA%\cua\models`; `CUA_MODEL_DIR` still wins when set.
     model_dir: String,
+    /// Which Python `cua python` uses when neither --python nor CUA_PYTHON
+    /// overrides it. `Bundled` is the shipped embeddable runtime.
+    python_mode: PythonMode,
+    /// Directory chosen for `PythonMode::Custom`; it must contain python.exe.
+    python_path: String,
     deny_processes: Vec<String>,
     deny_key_modifiers: Vec<String>,
 }
@@ -229,6 +238,17 @@ impl Settings {
                 .unwrap_or_default()
                 .trim()
                 .to_string(),
+            python_mode: v
+                .get(python_runtime::MODE_KEY)
+                .and_then(|x| x.as_str())
+                .map(PythonMode::from_str)
+                .unwrap_or(PythonMode::Bundled),
+            python_path: v
+                .get(python_runtime::PATH_KEY)
+                .and_then(|x| x.as_str())
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
             deny_processes,
             deny_key_modifiers,
         }
@@ -270,6 +290,8 @@ fn save_settings(s: &Settings) -> Result<(), String> {
     obj.insert("live_inspector".into(), json!(s.live_inspector));
     obj.insert("det_backend".into(), json!(s.det_backend.as_str()));
     obj.insert("model_dir".into(), json!(s.model_dir));
+    obj.insert(python_runtime::MODE_KEY.into(), json!(s.python_mode.as_str()));
+    obj.insert(python_runtime::PATH_KEY.into(), json!(s.python_path));
     obj.insert("deny_processes".into(), json!(s.deny_processes));
     obj.insert("deny_key_modifiers".into(), json!(s.deny_key_modifiers));
     let pretty = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?;
@@ -336,6 +358,22 @@ fn exe_dir() -> std::path::PathBuf {
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
+/// Source-tree `python/` for a dev build; installed builds rely on the copy
+/// next to cua.exe. `env!` is evaluated at compile time.
+fn source_python_dir() -> Option<PathBuf> {
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python");
+    p.is_dir().then_some(p)
+}
+
+/// `CUA_PYTHON` beats the settings file in python_cell.rs; surface that here
+/// so the window never promises a runtime the CLI will ignore.
+fn env_python_override() -> Option<PathBuf> {
+    std::env::var("CUA_PYTHON")
+        .ok()
+        .filter(|p| !p.trim().is_empty())
+        .and_then(|p| python_runtime::normalize(Path::new(p.trim())))
 }
 
 fn session_host_path() -> std::path::PathBuf {
@@ -744,10 +782,71 @@ fn open_url(url: &str) -> bool {
     rc.0 as usize > 32
 }
 
+/// Which interpreter `cua python` will actually launch. Mirrors the CLI's
+/// precedence: --python (invisible here) > CUA_PYTHON > config mode > PATH.
+fn probe_python() -> (ProbeState, String) {
+    if let Ok(raw) = std::env::var("CUA_PYTHON") {
+        if !raw.trim().is_empty() {
+            let path = Path::new(raw.trim());
+            return match python_runtime::normalize(path) {
+                Some(p) => (
+                    ProbeState::Ok,
+                    format!("{}（CUA_PYTHON 覆盖设置）", p.display()),
+                ),
+                None => (
+                    ProbeState::Fail,
+                    format!("CUA_PYTHON 无效：{raw}，需要 python.exe 或包含它的目录"),
+                ),
+            };
+        }
+    }
+    let cfg = load_config();
+    let mode = cfg
+        .get(python_runtime::MODE_KEY)
+        .and_then(|x| x.as_str())
+        .map(PythonMode::from_str)
+        .unwrap_or(PythonMode::Bundled);
+    let custom = cfg
+        .get(python_runtime::PATH_KEY)
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let exe = exe_dir();
+    let source = source_python_dir();
+    let bundled = python_runtime::bundled(&exe, source.as_deref());
+    match python_runtime::resolve(mode, &custom, &exe, source.as_deref()) {
+        Ok(p) => match mode {
+            PythonMode::Bundled if bundled.is_none() => (
+                ProbeState::Warn,
+                format!("内置运行时缺失，回退 PATH：{}", p.display()),
+            ),
+            _ => (
+                ProbeState::Ok,
+                format!("{}（{}）", p.display(), python_mode_label(mode)),
+            ),
+        },
+        Err(e) => (
+            ProbeState::Fail,
+            format!("{e} · 在设置里选择 Python 或改回内置"),
+        ),
+    }
+}
+
+fn python_mode_label(mode: PythonMode) -> &'static str {
+    match mode {
+        PythonMode::Bundled => "内置",
+        PythonMode::Path => "系统 PATH",
+        PythonMode::Custom => "选择目录",
+    }
+}
+
 fn run_probes() -> Vec<Probe> {
     let mut out = Vec::new();
     let (s, d) = probe_config();
     out.push(Probe { label: "配置文件", state: s, detail: d });
+    let (s, d) = probe_python();
+    out.push(Probe { label: "Python 运行时", state: s, detail: d });
     let (s, d) = probe_child_sessions();
     out.push(Probe { label: "子会话（WTS）", state: s, detail: d });
     let (s, d) = probe_session_host();
@@ -873,6 +972,14 @@ impl SettingsView {
         if self.model_move_prompt.is_some() {
             return;
         }
+        if self.cfg.python_mode == PythonMode::Custom
+            && python_runtime::normalize(Path::new(self.cfg.python_path.trim())).is_none()
+        {
+            self.error = Some("选择的 Python 目录中没有 python.exe，未保存".into());
+            self.status = None;
+            cx.notify();
+            return;
+        }
         let model_before = self.model_dir_at_open.clone();
         match save_settings(&self.cfg) {
             Ok(()) => {
@@ -942,6 +1049,22 @@ impl SettingsView {
 
     fn clear_model_dir(&mut self, cx: &mut Context<Self>) {
         self.cfg.model_dir.clear();
+        self.status = None;
+        cx.notify();
+    }
+
+    fn pick_python_dir(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = choose_python_dir() {
+            self.cfg.python_path = path;
+            self.cfg.python_mode = PythonMode::Custom;
+            self.status = None;
+            cx.notify();
+        }
+    }
+
+    fn clear_python_path(&mut self, cx: &mut Context<Self>) {
+        self.cfg.python_path.clear();
+        self.cfg.python_mode = PythonMode::Bundled;
         self.status = None;
         cx.notify();
     }
@@ -1410,6 +1533,194 @@ impl Render for SettingsView {
                 ),
         );
 
+        // Python：cua python 使用哪个解释器。默认使用随包附带的嵌入版，
+        // 也可以明确选 PATH 或一个安装目录；两者都比 CUA_PYTHON/--python 低。
+        let source_python = source_python_dir();
+        let bundled_python = python_runtime::bundled(&exe_dir(), source_python.as_deref());
+        let path_python = python_runtime::find_on_path();
+        let custom_python = python_runtime::normalize(Path::new(self.cfg.python_path.trim()));
+        let env_python = env_python_override();
+        let (python_display, python_color, python_note) = match self.cfg.python_mode {
+            PythonMode::Bundled => match &bundled_python {
+                Some(p) => (
+                    p.display().to_string(),
+                    0xd6d6d6,
+                    "随 cua 附带的嵌入运行时，不依赖系统 Python".to_string(),
+                ),
+                None => (
+                    "未找到内置 Python，将回退 PATH".to_string(),
+                    0xc9c9c9,
+                    "重新运行 install.ps1，或改选系统 PATH / 选择目录".to_string(),
+                ),
+            },
+            PythonMode::Path => match &path_python {
+                Some(p) => (
+                    p.display().to_string(),
+                    0xd6d6d6,
+                    "系统 PATH 中检测到的解释器".to_string(),
+                ),
+                None => (
+                    "PATH 中没有 python.exe".to_string(),
+                    0xc9c9c9,
+                    "可改回内置，或选择一个 Python 安装目录".to_string(),
+                ),
+            },
+            PythonMode::Custom => {
+                if self.cfg.python_path.trim().is_empty() {
+                    (
+                        "尚未选择目录".to_string(),
+                        0xc9c9c9,
+                        "目录中必须包含 python.exe".to_string(),
+                    )
+                } else if let Some(p) = &custom_python {
+                    (
+                        p.display().to_string(),
+                        0xd6d6d6,
+                        "自定义目录中的解释器".to_string(),
+                    )
+                } else {
+                    (
+                        format!("{} 下没有 python.exe", self.cfg.python_path.trim()),
+                        0xc9c9c9,
+                        "请选择 Python 安装目录，而不是 Scripts 子目录".to_string(),
+                    )
+                }
+            }
+        };
+        let python_note = if let Some(p) = &env_python {
+            format!("CUA_PYTHON 正在覆盖设置：{}", p.display())
+        } else {
+            python_note
+        };
+
+        let mut python_pills = div().flex().items_center().gap(px(6.));
+        for mode in [PythonMode::Bundled, PythonMode::Path, PythonMode::Custom] {
+            let on = self.cfg.python_mode == mode;
+            python_pills = python_pills.child(
+                div()
+                    .id(SharedString::from(format!("python-mode-{}", mode.as_str())))
+                    .px(px(11.))
+                    .py(px(4.))
+                    .rounded(px(999.))
+                    .text_size(px(12.))
+                    .cursor_pointer()
+                    .when(on, |s| {
+                        s.bg(rgb(0xffffff))
+                            .text_color(rgb(0x000000))
+                            .font_weight(FontWeight::MEDIUM)
+                    })
+                    .when(!on, |s| {
+                        s.bg(rgb(0x2b2b2b))
+                            .text_color(rgb(0x8a8a8a))
+                            .border_1()
+                            .border_color(rgb(0x3d3d3d))
+                    })
+                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                        this.cfg.python_mode = mode;
+                        this.status = None;
+                        cx.notify();
+                    }))
+                    .child(python_mode_label(mode)),
+            );
+        }
+
+        let mut python_rows = div().flex().flex_col().gap(px(8.)).w_full();
+        python_rows = python_rows.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .w_full()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w(px(0.))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(rgb(0xffffff))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("Python 运行时"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(0x8a8a8a))
+                                .child("cua python 使用的解释器；--python 和 CUA_PYTHON 优先"),
+                        ),
+                )
+                .child(python_pills),
+        );
+        python_rows = python_rows.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .w_full()
+                .px(px(10.))
+                .py(px(8.))
+                .rounded(px(8.))
+                .bg(rgb(0x202020))
+                .border_1()
+                .border_color(rgb(0x353535))
+                .min_w(px(0.))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.))
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(12.))
+                        .text_color(rgb(python_color))
+                        .child(python_display),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(0x8a8a8a))
+                        .child(python_note),
+                ),
+        );
+        let pick_python = div()
+            .id("pick-python-dir")
+            .flex()
+            .items_center()
+            .justify_center()
+            .px(px(12.))
+            .py(px(6.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(0x3d3d3d))
+            .text_size(px(12.))
+            .text_color(rgb(0xc9c9c9))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(0x2b2b2b)))
+            .on_click(cx.listener(|this, _ev, _window, cx| this.pick_python_dir(cx)))
+            .child("选择目录…");
+        let mut python_actions = div().flex().items_center().gap(px(6.)).w_full().child(pick_python);
+        if !self.cfg.python_path.trim().is_empty() || self.cfg.python_mode != PythonMode::Bundled {
+            python_actions = python_actions.child(
+                div()
+                    .id("clear-python-path")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(8.))
+                    .text_size(px(12.))
+                    .text_color(rgb(0x8a8a8a))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(0x2b2b2b)))
+                    .on_click(cx.listener(|this, _ev, _window, cx| this.clear_python_path(cx)))
+                    .child("改用内置"),
+            );
+        }
+        python_rows = python_rows.child(python_actions);
+
         // 固定头部（标题 + 配置路径）
         let header = div()
             .flex()
@@ -1442,6 +1753,7 @@ impl Render for SettingsView {
 
         body = body.child(section("常规", full_rows, cx));
         body = body.child(section("模型", model_rows, cx));
+        body = body.child(section("Python", python_rows, cx));
         body = body.child(section("主会话控制", control_rows, cx));
         body = body.child(section("浏览器", browser_rows, cx));
 
@@ -1874,6 +2186,16 @@ fn main() {
 /// window has no text input, so a folder picker is the only way to choose an
 /// arbitrary path without asking the user to edit config.json by hand.
 fn choose_model_dir() -> Option<String> {
+    choose_folder("选择本地模型目录")
+}
+
+/// Python installations live in a directory, so the same folder picker is
+/// enough; the runtime resolver appends python.exe.
+fn choose_python_dir() -> Option<String> {
+    choose_folder("选择 Python 安装目录（含 python.exe）")
+}
+
+fn choose_folder(title: &str) -> Option<String> {
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::System::Com::{
         CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED,
@@ -1887,7 +2209,7 @@ fn choose_model_dir() -> Option<String> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let mut display = [0u16; 260];
-        let title: Vec<u16> = "选择本地模型目录\0".encode_utf16().collect();
+        let title: Vec<u16> = format!("{title}\0").encode_utf16().collect();
         let bi = BROWSEINFOW {
             hwndOwner: GetForegroundWindow(),
             pszDisplayName: PWSTR(display.as_mut_ptr()),
@@ -1935,6 +2257,8 @@ mod tests {
             s.deny_processes,
             DEFAULT_DENY_PROCESSES.iter().map(|x| x.to_string()).collect::<Vec<_>>()
         );
+        assert_eq!(s.python_mode, PythonMode::Bundled);
+        assert!(s.python_path.is_empty());
 
         // 2. save round-trips and preserves unknown keys
         std::fs::write(
@@ -1960,6 +2284,8 @@ mod tests {
             live_inspector: true,
             det_backend: DetBackend::Cuda,
             model_dir: "D:\\cua-models".into(),
+            python_mode: PythonMode::Custom,
+            python_path: "D:\\Python313".into(),
             deny_processes: vec!["cmd".into(), "extra-custom".into()],
             deny_key_modifiers: vec!["win".into()],
         };
@@ -1988,6 +2314,8 @@ mod tests {
         assert_eq!(raw.get("live_inspector").and_then(|x| x.as_bool()), Some(true));
         assert_eq!(raw.get("det_backend").and_then(|x| x.as_str()), Some("cuda"));
         assert_eq!(raw.get("model_dir").and_then(|x| x.as_str()), Some("D:\\cua-models"));
+        assert_eq!(raw.get("python_mode").and_then(|x| x.as_str()), Some("custom"));
+        assert_eq!(raw.get("python_path").and_then(|x| x.as_str()), Some("D:\\Python313"));
         let reloaded = Settings::load();
         assert!(!reloaded.pointer_preview);
         assert!(reloaded.session_start_show_viewer);
@@ -1999,6 +2327,8 @@ mod tests {
         assert_eq!(reloaded.rec_quality, 65);
         assert_eq!(reloaded.rec_fps, 5);
         assert_eq!(reloaded.model_dir, "D:\\cua-models");
+        assert_eq!(reloaded.python_mode, PythonMode::Custom);
+        assert_eq!(reloaded.python_path, "D:\\Python313");
         assert_eq!(reloaded.deny_processes, vec!["cmd".to_string(), "extra-custom".to_string()]);
 
         // 3. a malformed config is never overwritten
