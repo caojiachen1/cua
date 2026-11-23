@@ -224,6 +224,10 @@ cua python .\task.py --timeout-ms 60000
 
 `cua` is preloaded; `observe` returns `observation_id`/`shot_id`, `nodes`, and a downscaled
 screenshot path. Index actions bind to the observation id; coordinate clicks need `shot_id`.
+When `window`/`hwnd` is explicit, index actions use that window's latest observation unless
+`observation_id` pins a snapshot. The SDK mirrors the core CLI actions: `get_value`/`set_value`,
+`toggle`, `select`/`select_add`/`select_remove`, `expand`/`collapse`, `set_range`/`get_range`,
+`hover`, `minimize`/`maximize`/`restore`, `resize`, and `close(confirm=True)`.
 Use `cua.activate(...)` before real typing/key input; `background=True` keeps focus untouched.
 A cell has a fresh namespace; the host persists across cells. A timeout kills the Python tree,
 not the host.

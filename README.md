@@ -138,10 +138,17 @@ print(cua.browser("status"))
 ```
 
 Coordinates use `x_pct`/`y_pct` in `0..1000` window space or absolute screen `x`/`y`; both
-require the latest `shot_id`. Index actions resolve against the immutable observation id.
-Screenshots are written to `%LOCALAPPDATA%\cua\cache` and returned as paths, downscaled to
-1280 px wide by default; only one encode happens per capture. `observe` walks UIA first and
-`observe(..., screenshot=False)` skips pixels when structure is enough.
+require the latest `shot_id`. Index actions resolve against the immutable observation id. When
+`window` or `hwnd` is explicit, they use that window's latest observation unless
+`observation_id` pins a snapshot. Screenshots are written to `%LOCALAPPDATA%\cua\cache` and
+returned as paths, downscaled to 1280 px wide by default; only one encode happens per capture.
+`observe` walks UIA first and `observe(..., screenshot=False)` skips pixels when structure is enough.
+
+The SDK covers the core CLI action set: `set_value`/`get_value`, `toggle`,
+`select`/`select_add`/`select_remove`, `expand`/`collapse`, `set_range`/`get_range`, `hover`,
+`minimize`/`maximize`/`restore`, `resize`, and `close` (which requires `confirm=True`). The
+first cold `cua python` starts the host detached, without inheriting the caller's stdout pipe,
+so a shell that captures the cell output returns normally.
 
 A cell runs with the current user's permissions. Treat `cua python` as an opt-in power tool:
 review the script before running it, keep the timeout (default 120 s) and the output envelope

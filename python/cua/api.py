@@ -63,6 +63,16 @@ def _target(window: str | None, hwnd: int | None, observation: dict | None = Non
     return {}
 
 
+def _obs_id(window: str | None, hwnd: int | None, observation_id: str | None = None) -> str | None:
+    if observation_id:
+        return observation_id
+    if window or hwnd:
+        # Let the host use its per-window last observation; a global `_last`
+        # may point at another window after a selector switch.
+        return None
+    return (_last or {}).get("observation_id")
+
+
 def _record(op: str, detail: dict, response: dict, started: float) -> None:
     images = []
     shot = response.get("screenshot")
@@ -146,11 +156,8 @@ def click(
     consume_shot: bool = False,
     **kwargs: Any,
 ) -> dict:
-    obs = None
-    if observation_id:
-        obs = {"observation_id": observation_id}
-    elif _last:
-        obs = _last
+    obs_id = _obs_id(window, hwnd, observation_id)
+    obs = {"observation_id": obs_id} if obs_id else None
     req: dict[str, Any] = {
         **_target(window, hwnd, obs),
         "right": bool(right),
@@ -161,7 +168,8 @@ def click(
     }
     if index is not None:
         req["index"] = int(index)
-        req["observation_id"] = observation_id or (_last or {}).get("observation_id")
+        if obs_id:
+            req["observation_id"] = obs_id
     else:
         if x is not None:
             req["x"] = int(x)
@@ -189,15 +197,18 @@ def type(
     observation_id: str | None = None,
     **kwargs: Any,
 ) -> dict:
+    obs_id = _obs_id(window, hwnd, observation_id)
+    obs = {"observation_id": obs_id} if obs_id else None
     req: dict[str, Any] = {
         "text": str(text),
         "background": bool(background),
-        **_target(window, hwnd, _last if observation_id is None else {"observation_id": observation_id}),
+        **_target(window, hwnd, obs),
         **kwargs,
     }
     if index is not None:
         req["index"] = int(index)
-        req["observation_id"] = observation_id or (_last or {}).get("observation_id")
+        if obs_id:
+            req["observation_id"] = obs_id
     started = time.perf_counter()
     response = _host().call("type", **req)
     _record("type", {"chars": len(str(text)), "index": index}, response, started)
@@ -212,16 +223,232 @@ def set_value(
     observation_id: str | None = None,
     **kwargs: Any,
 ) -> dict:
+    obs_id = _obs_id(window, hwnd, observation_id)
     req: dict[str, Any] = {
         "value": str(value),
         "index": int(index),
-        "observation_id": observation_id or (_last or {}).get("observation_id"),
-        **_target(window, hwnd, _last),
+        **_target(window, hwnd, {"observation_id": obs_id} if obs_id else None),
         **kwargs,
     }
+    if obs_id:
+        req["observation_id"] = obs_id
     started = time.perf_counter()
     response = _host().call("set_value", **req)
     _record("set_value", {"index": index}, response, started)
+    return response
+
+
+def _index_action(
+    op: str,
+    index: int,
+    window: str | None = None,
+    hwnd: int | None = None,
+    observation_id: str | None = None,
+    **kwargs: Any,
+) -> dict:
+    obs_id = _obs_id(window, hwnd, observation_id)
+    req: dict[str, Any] = {
+        "index": int(index),
+        **_target(window, hwnd, {"observation_id": obs_id} if obs_id else None),
+        **kwargs,
+    }
+    if obs_id:
+        req["observation_id"] = obs_id
+    started = time.perf_counter()
+    response = _host().call(op, **req)
+    _record(op, {"index": index}, response, started)
+    return response
+
+
+def get_value(
+    index: int,
+    window: str | None = None,
+    hwnd: int | None = None,
+    observation_id: str | None = None,
+    **kwargs: Any,
+) -> Any:
+    response = _index_action("get_value", index, window, hwnd, observation_id, **kwargs)
+    return response.get("value")
+
+
+def get_range(
+    index: int,
+    window: str | None = None,
+    hwnd: int | None = None,
+    observation_id: str | None = None,
+    **kwargs: Any,
+) -> dict:
+    response = _index_action("get_range", index, window, hwnd, observation_id, **kwargs)
+    return response.get("range", {})
+
+
+def toggle(
+    index: int,
+    window: str | None = None,
+    hwnd: int | None = None,
+    observation_id: str | None = None,
+    **kwargs: Any,
+) -> dict:
+    return _index_action("toggle", index, window, hwnd, observation_id, **kwargs)
+
+
+def select(
+    index: int,
+    window: str | None = None,
+    hwnd: int | None = None,
+    observation_id: str | None = None,
+    **kwargs: Any,
+) -> dict:
+    return _index_action("select", index, window, hwnd, observation_id, **kwargs)
+
+
+def select_add(
+    index: int,
+    window: str | None = None,
+    hwnd: int | None = None,
+    observation_id: str | None = None,
+    **kwargs: Any,
+) -> dict:
+    return _index_action("select_add", index, window, hwnd, observation_id, **kwargs)
+
+
+def select_remove(
+    index: int,
+    window: str | None = None,
+    hwnd: int | None = None,
+    observation_id: str | None = None,
+    **kwargs: Any,
+) -> dict:
+    return _index_action("select_remove", index, window, hwnd, observation_id, **kwargs)
+
+
+def expand(
+    index: int,
+    window: str | None = None,
+    hwnd: int | None = None,
+    observation_id: str | None = None,
+    **kwargs: Any,
+) -> dict:
+    return _index_action("expand", index, window, hwnd, observation_id, **kwargs)
+
+
+def collapse(
+    index: int,
+    window: str | None = None,
+    hwnd: int | None = None,
+    observation_id: str | None = None,
+    **kwargs: Any,
+) -> dict:
+    return _index_action("collapse", index, window, hwnd, observation_id, **kwargs)
+
+
+def set_range(
+    index: int,
+    value: float,
+    window: str | None = None,
+    hwnd: int | None = None,
+    observation_id: str | None = None,
+    **kwargs: Any,
+) -> dict:
+    return _index_action(
+        "set_range",
+        index,
+        window,
+        hwnd,
+        observation_id,
+        value=float(value),
+        **kwargs,
+    )
+
+
+def hover(
+    index: int | None = None,
+    x: int | None = None,
+    y: int | None = None,
+    window: str | None = None,
+    hwnd: int | None = None,
+    background: bool = False,
+    observation_id: str | None = None,
+    shot_id: str | None = None,
+    **kwargs: Any,
+) -> dict:
+    obs_id = _obs_id(window, hwnd, observation_id)
+    req: dict[str, Any] = {
+        "background": bool(background),
+        **_target(window, hwnd, {"observation_id": obs_id} if obs_id else None),
+        **kwargs,
+    }
+    if index is not None:
+        req["index"] = int(index)
+        if obs_id:
+            req["observation_id"] = obs_id
+    else:
+        if x is None or y is None:
+            raise CuaError("hover needs index=... or both x and y")
+        req["x"] = int(x)
+        req["y"] = int(y)
+        req["shot_id"] = shot_id or (_last or {}).get("shot_id")
+        if req["shot_id"] is None:
+            raise CuaError("coordinate hover needs shot_id; call observe()/screenshot() first")
+    started = time.perf_counter()
+    response = _host().call("hover", **req)
+    _record("hover", {"index": index, "x": x, "y": y}, response, started)
+    return response
+
+
+def _window_op(
+    op: str,
+    window: str | None = None,
+    hwnd: int | None = None,
+    **kwargs: Any,
+) -> dict:
+    req: dict[str, Any] = {**_target(window, hwnd), **kwargs}
+    started = time.perf_counter()
+    response = _host().call(op, **req)
+    _record(op, {}, response, started)
+    return response
+
+
+def minimize(window: str | None = None, hwnd: int | None = None, **kwargs: Any) -> dict:
+    return _window_op("minimize", window, hwnd, **kwargs)
+
+
+def maximize(window: str | None = None, hwnd: int | None = None, **kwargs: Any) -> dict:
+    return _window_op("maximize", window, hwnd, **kwargs)
+
+
+def restore(window: str | None = None, hwnd: int | None = None, **kwargs: Any) -> dict:
+    return _window_op("restore", window, hwnd, **kwargs)
+
+
+def resize(
+    window: str | None = None,
+    hwnd: int | None = None,
+    width: int | None = None,
+    height: int | None = None,
+    x: int | None = None,
+    y: int | None = None,
+    **kwargs: Any,
+) -> dict:
+    req: dict[str, Any] = dict(kwargs)
+    for key, value in (("width", width), ("height", height), ("x", x), ("y", y)):
+        if value is not None:
+            req[key] = int(value)
+    return _window_op("resize", window, hwnd, **req)
+
+
+def close(
+    window: str | None = None,
+    hwnd: int | None = None,
+    confirm: bool = False,
+    **kwargs: Any,
+) -> dict:
+    if not confirm:
+        raise CuaError("close requires confirm=True (Always-Confirm policy)")
+    req: dict[str, Any] = {"confirm": True, **_target(window, hwnd), **kwargs}
+    started = time.perf_counter()
+    response = _host().call("close", **req)
+    _record("close", {}, response, started)
     return response
 
 

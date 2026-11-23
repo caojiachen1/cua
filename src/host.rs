@@ -8,24 +8,28 @@ use anyhow::{anyhow, bail, Context, Result};
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Write;
-use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_PIPE_CONNECTED, HANDLE, HWND};
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_PIPE_CONNECTED, HANDLE, HWND, INVALID_HANDLE_VALUE,
+};
 use windows::Win32::Storage::FileSystem::{
     FlushFileBuffers, ReadFile, WriteFile, PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_MESSAGE,
-    PIPE_TYPE_MESSAGE, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PeekNamedPipe,
+    PIPE_READMODE_MESSAGE, PIPE_TYPE_MESSAGE, PIPE_WAIT,
+};
+use windows::Win32::System::Threading::{
+    CreateProcessW, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS, PROCESS_INFORMATION,
+    STARTF_USESTDHANDLES, STARTUPINFOW,
 };
 
 const MAX_MESSAGE: usize = 32 * 1024 * 1024;
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const MAX_OBSERVATIONS: usize = 64;
 
 #[derive(Subcommand)]
 pub enum HostOp {
@@ -93,6 +97,29 @@ fn read_message(handle: HANDLE, buffer: &mut [u8]) -> Result<usize> {
     Ok(read as usize)
 }
 
+/// Read one message, but never block past `timeout`. A stale metadata file can
+/// point at a pipe instance that accepts a connection and then never answers;
+/// an unbounded ReadFile there would hang `cua python` before the cell starts.
+fn read_message_timeout(handle: HANDLE, buffer: &mut [u8], timeout: Duration) -> Result<usize> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let mut available = 0u32;
+        let peek = unsafe {
+            PeekNamedPipe(handle, None, 0, None, Some(&mut available), None)
+        };
+        if let Err(e) = peek {
+            bail!("PeekNamedPipe: {e}");
+        }
+        if available > 0 {
+            return read_message(handle, buffer);
+        }
+        if Instant::now() >= deadline {
+            bail!("cua host response timed out after {} ms", timeout.as_millis());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn write_message(handle: HANDLE, bytes: &[u8]) -> Result<()> {
     let mut written = 0u32;
     unsafe {
@@ -156,7 +183,7 @@ fn close(handle: HANDLE) {
 
 /// One request/response on a fresh connection. Used for ping/stop, not for a
 /// cell's long-lived connection.
-fn call_once(name: &str, token: &str, request: &Value, _timeout: Duration) -> Result<Value> {
+fn call_once(name: &str, token: &str, request: &Value, timeout: Duration) -> Result<Value> {
     let handle = connect_pipe(name)?;
     let result = (|| -> Result<Value> {
         let mut req = request.clone();
@@ -166,7 +193,7 @@ fn call_once(name: &str, token: &str, request: &Value, _timeout: Duration) -> Re
         let bytes = serde_json::to_vec(&req)?;
         write_message(handle, &bytes)?;
         let mut buffer = vec![0u8; MAX_MESSAGE];
-        let n = read_message(handle, &mut buffer)?;
+        let n = read_message_timeout(handle, &mut buffer, timeout)?;
         if n == 0 {
             bail!("cua host closed the pipe");
         }
@@ -195,14 +222,7 @@ pub fn ensure_host() -> Result<HostInfo> {
         }
     }
     let exe = std::env::current_exe().context("current executable")?;
-    Command::new(exe)
-        .args(["host", "serve"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("start cua host")?;
+    spawn_host(&exe).context("start cua host")?;
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(4) {
         std::thread::sleep(Duration::from_millis(50));
@@ -213,6 +233,43 @@ pub fn ensure_host() -> Result<HostInfo> {
         }
     }
     bail!("cua host did not become ready")
+}
+
+/// Start the host with `bInheritHandles = FALSE`. A plain `Command::spawn`
+/// passes the parent's inheritable handles (including the caller's stdout pipe)
+/// to the detached host, so a shell capturing `cua python` waits forever for
+/// EOF after the cell exits.
+fn spawn_host(exe: &Path) -> Result<()> {
+    let cmdline = format!("\"{}\" host serve", exe.display());
+    let mut cmdline_w: Vec<u16> = cmdline.encode_utf16().collect();
+    cmdline_w.push(0);
+    let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    // Standard handles are copied to a child even when bInheritHandles is
+    // false. Give the host invalid standard handles so it cannot keep the
+    // caller's captured stdout pipe open after `cua python` exits.
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = INVALID_HANDLE_VALUE;
+    startup.hStdOutput = INVALID_HANDLE_VALUE;
+    startup.hStdError = INVALID_HANDLE_VALUE;
+    let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    unsafe {
+        CreateProcessW(
+            None,
+            PWSTR(cmdline_w.as_mut_ptr()),
+            None,
+            None,
+            false,
+            DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+            None,
+            None,
+            &startup,
+            &mut info,
+        )?;
+        let _ = CloseHandle(info.hProcess);
+        let _ = CloseHandle(info.hThread);
+    }
+    Ok(())
 }
 
 pub fn dispatch(op: HostOp) -> Result<i32> {
@@ -275,6 +332,7 @@ struct Observation {
 #[derive(Default)]
 struct HostState {
     observations: HashMap<String, Observation>,
+    observation_order: VecDeque<String>,
     last_by_hwnd: HashMap<isize, String>,
     last: Option<String>,
 }
@@ -288,6 +346,7 @@ fn serve(pipe: Option<String>, token: Option<String>) -> Result<i32> {
     crate::win::dpi_aware();
     let pipe = pipe.filter(|s| !s.trim().is_empty()).unwrap_or_else(new_pipe_name);
     let token = token.filter(|s| !s.trim().is_empty()).unwrap_or_else(new_token);
+    let handle = create_pipe(&pipe)?;
     let info = HostInfo {
         pipe: pipe.clone(),
         token: token.clone(),
@@ -295,7 +354,6 @@ fn serve(pipe: Option<String>, token: Option<String>) -> Result<i32> {
         started: crate::util::now_iso(),
     };
     write_info(&info)?;
-    let handle = create_pipe(&pipe)?;
     let mut buffer = vec![0u8; MAX_MESSAGE];
     let mut host = Host { token, state: HostState::default() };
     loop {
@@ -356,6 +414,19 @@ impl Host {
             "scroll" => self.scroll(request),
             "drag" => self.drag(request),
             "set_value" => self.set_value(request),
+            "get_value" => self.get_value(request),
+            "toggle" => self.toggle(request),
+            "select" => self.select(request),
+            "select_add" => self.select_many(request, true),
+            "select_remove" => self.select_many(request, false),
+            "expand" => self.expand(request),
+            "collapse" => self.collapse(request),
+            "set_range" => self.set_range(request),
+            "get_range" => self.get_range(request),
+            "hover" => self.hover(request),
+            "minimize" | "maximize" | "restore" => self.window_state(request, op),
+            "resize" => self.resize(request),
+            "close" => self.close(request),
             "browser" => self.browser(request),
             "stop" => Ok(json!({"ok": true, "stopping": true})),
             other => bail!("unknown op: {other}"),
@@ -411,6 +482,8 @@ impl Host {
                 nodes: Vec::new(),
                 shot: shot_json.clone(),
             });
+            self.state.observation_order.push_back(id.clone());
+            self.trim_observations();
             return Ok(json!({
                 "ok": true,
                 "observation_id": id,
@@ -477,6 +550,7 @@ impl Host {
             nodes: nodes.clone(),
             shot: shot_json.clone(),
         });
+        self.state.observation_order.push_back(id.clone());
         self.trim_observations();
         Ok(json!({
             "ok": true,
@@ -703,11 +777,171 @@ impl Host {
         let hwnd = self.target_hwnd(request)?;
         let index = request.get("index").and_then(Value::as_u64).ok_or_else(|| anyhow!("index required"))?;
         let value = request.get("value").and_then(Value::as_str).unwrap_or("");
+        let rid = self.action_rid(request, hwnd, "set_value")?;
+        let detail = crate::uia::set_value_element(hwnd, &rid, value)?;
+        Ok(json!({"ok": true, "action": "set_value", "index": index, "detail": detail}))
+    }
+
+    fn action_rid(&self, request: &Value, hwnd: HWND, action: &str) -> Result<Vec<i32>> {
+        let index = request.get("index").and_then(Value::as_u64)
+            .ok_or_else(|| anyhow!("{action}: index required"))?;
         let obs = self.resolve_observation(request, hwnd)?;
         let node = obs.nodes.iter().find(|n| n.i as u64 == index)
             .ok_or_else(|| anyhow!("element index {index} not in observation {}", obs.id))?;
-        let detail = crate::uia::set_value_element(hwnd, &node.rid, value)?;
-        Ok(json!({"ok": true, "action": "set_value", "detail": detail}))
+        if node.rid.is_empty() {
+            bail!("index {index} has no runtime id; this app's UIA provider does not expose one, so pattern actions cannot target it");
+        }
+        Ok(node.rid.clone())
+    }
+
+    fn get_value(&self, request: &Value) -> Result<Value> {
+        let hwnd = self.target_hwnd(request)?;
+        let index = request.get("index").and_then(Value::as_u64).ok_or_else(|| anyhow!("index required"))?;
+        let rid = self.action_rid(request, hwnd, "get_value")?;
+        let value = crate::uia::get_value_element(hwnd, &rid)?;
+        Ok(json!({"ok": true, "action": "get_value", "index": index, "value": value}))
+    }
+
+    fn toggle(&self, request: &Value) -> Result<Value> {
+        let hwnd = self.target_hwnd(request)?;
+        let index = request.get("index").and_then(Value::as_u64).ok_or_else(|| anyhow!("index required"))?;
+        let rid = self.action_rid(request, hwnd, "toggle")?;
+        let (detail, state) = crate::uia::toggle_element(hwnd, &rid)?;
+        Ok(json!({"ok": true, "action": "toggle", "index": index, "detail": format!("{detail} (now {state})"), "state": state}))
+    }
+
+    fn select(&self, request: &Value) -> Result<Value> {
+        let hwnd = self.target_hwnd(request)?;
+        let index = request.get("index").and_then(Value::as_u64).ok_or_else(|| anyhow!("index required"))?;
+        let rid = self.action_rid(request, hwnd, "select")?;
+        let (detail, selected) = crate::uia::select_element(hwnd, &rid)?;
+        Ok(json!({"ok": true, "action": "select", "index": index, "detail": format!("{detail} (selected={selected})"), "selected": selected}))
+    }
+
+    fn select_many(&self, request: &Value, add: bool) -> Result<Value> {
+        let hwnd = self.target_hwnd(request)?;
+        let index = request.get("index").and_then(Value::as_u64).ok_or_else(|| anyhow!("index required"))?;
+        let action = if add { "select_add" } else { "select_remove" };
+        let rid = self.action_rid(request, hwnd, action)?;
+        let detail = if add {
+            crate::uia::select_add_element(hwnd, &rid)?
+        } else {
+            crate::uia::select_remove_element(hwnd, &rid)?
+        };
+        Ok(json!({"ok": true, "action": action, "index": index, "detail": detail}))
+    }
+
+    fn expand(&self, request: &Value) -> Result<Value> {
+        let hwnd = self.target_hwnd(request)?;
+        let index = request.get("index").and_then(Value::as_u64).ok_or_else(|| anyhow!("index required"))?;
+        let rid = self.action_rid(request, hwnd, "expand")?;
+        let (detail, state) = crate::uia::expand_element(hwnd, &rid)?;
+        Ok(json!({"ok": true, "action": "expand", "index": index, "detail": format!("{detail} (now {state})"), "state": state}))
+    }
+
+    fn collapse(&self, request: &Value) -> Result<Value> {
+        let hwnd = self.target_hwnd(request)?;
+        let index = request.get("index").and_then(Value::as_u64).ok_or_else(|| anyhow!("index required"))?;
+        let rid = self.action_rid(request, hwnd, "collapse")?;
+        let (detail, state) = crate::uia::collapse_element(hwnd, &rid)?;
+        Ok(json!({"ok": true, "action": "collapse", "index": index, "detail": format!("{detail} (now {state})"), "state": state}))
+    }
+
+    fn set_range(&self, request: &Value) -> Result<Value> {
+        let hwnd = self.target_hwnd(request)?;
+        let index = request.get("index").and_then(Value::as_u64).ok_or_else(|| anyhow!("index required"))?;
+        let value = request.get("value").and_then(Value::as_f64)
+            .ok_or_else(|| anyhow!("numeric value required"))?;
+        let rid = self.action_rid(request, hwnd, "set_range")?;
+        let detail = crate::uia::set_range_element(hwnd, &rid, value)?;
+        Ok(json!({"ok": true, "action": "set_range", "index": index, "detail": detail, "value": value}))
+    }
+
+    fn get_range(&self, request: &Value) -> Result<Value> {
+        let hwnd = self.target_hwnd(request)?;
+        let index = request.get("index").and_then(Value::as_u64).ok_or_else(|| anyhow!("index required"))?;
+        let rid = self.action_rid(request, hwnd, "get_range")?;
+        let range = crate::uia::get_range_element(hwnd, &rid)?;
+        Ok(json!({"ok": true, "action": "get_range", "index": index, "range": range}))
+    }
+
+    fn hover(&mut self, request: &Value) -> Result<Value> {
+        let hwnd = self.target_hwnd(request)?;
+        let background = request.get("background").and_then(Value::as_bool).unwrap_or(false);
+        let index = request.get("index").and_then(Value::as_u64);
+        let (x, y, label) = if index.is_some() {
+            let rid = self.action_rid(request, hwnd, "hover")?;
+            let (_rect, (cx, cy), name) = crate::uia::element_center(hwnd, &rid)?;
+            (cx, cy, format!("over '{name}': "))
+        } else {
+            let shot = request.get("shot_id").and_then(Value::as_str);
+            crate::check_shot_id(shot, hwnd).map_err(|e| anyhow!(e))?;
+            let x = request.get("x").and_then(Value::as_i64).ok_or_else(|| anyhow!("x required"))? as i32;
+            let y = request.get("y").and_then(Value::as_i64).ok_or_else(|| anyhow!("y required"))? as i32;
+            (x, y, String::new())
+        };
+        let detail = if background {
+            crate::input::post_hover(crate::win::root_window(hwnd), x, y)?;
+            format!("{label}hovered ({x},{y}) via message-level input (background; pointer untouched)")
+        } else {
+            crate::win::ensure_point_hits(hwnd, x, y)?;
+            crate::input::move_to(x, y)?;
+            format!("{label}hovered at ({x},{y})")
+        };
+        Ok(json!({"ok": true, "action": "hover", "x": x, "y": y, "detail": detail}))
+    }
+
+    fn window_state(&mut self, request: &Value, op: &str) -> Result<Value> {
+        use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE};
+        let hwnd = self.target_hwnd(request)?;
+        let ok = unsafe {
+            match op {
+                "minimize" => ShowWindow(hwnd, SW_MINIMIZE),
+                "maximize" => ShowWindow(hwnd, SW_MAXIMIZE),
+                "restore" => ShowWindow(hwnd, SW_RESTORE),
+                _ => bail!("unknown window state"),
+            }
+        };
+        let changed = ok.as_bool();
+        Ok(json!({"ok": true, "action": op, "changed": changed}))
+    }
+
+    fn resize(&mut self, request: &Value) -> Result<Value> {
+        use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER};
+        let hwnd = self.target_hwnd(request)?;
+        let cur = self.rect(hwnd)?;
+        let x = request.get("x").and_then(Value::as_i64).unwrap_or(cur[0] as i64) as i32;
+        let y = request.get("y").and_then(Value::as_i64).unwrap_or(cur[1] as i64) as i32;
+        let width = request.get("width").and_then(Value::as_i64).unwrap_or(cur[2] as i64) as i32;
+        let height = request.get("height").and_then(Value::as_i64).unwrap_or(cur[3] as i64) as i32;
+        if width < 50 || height < 50 {
+            bail!("refusing resize below 50x50 (got {width}x{height})");
+        }
+        unsafe {
+            SetWindowPos(hwnd, None, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE)
+                .map_err(|e| anyhow!("SetWindowPos: {e}"))?;
+        }
+        Ok(json!({"ok": true, "action": "resize", "rect": [x, y, width, height]}))
+    }
+
+    fn close(&mut self, request: &Value) -> Result<Value> {
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, PostMessageW, WM_CLOSE};
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        if !request.get("confirm").and_then(Value::as_bool).unwrap_or(false) {
+            bail!("close requires confirm=true (Always-Confirm policy)");
+        }
+        let hwnd = self.target_hwnd(request)?;
+        let _ = unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        for _ in 0..30 {
+            if !crate::win::is_window_alive(hwnd) {
+                return Ok(json!({"ok": true, "action": "close", "detail": "window closed gracefully"}));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let mut pid = 0u32;
+        let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        let killed = crate::win::kill_process_tree(pid);
+        Ok(json!({"ok": true, "action": "close", "detail": format!("window did not close in 3s; force-terminated {killed} process(es)")}))
     }
 
     fn browser(&mut self, request: &Value) -> Result<Value> {
@@ -795,9 +1029,16 @@ impl Host {
     }
 
     fn trim_observations(&mut self) {
-        while self.state.observations.len() > 16 {
-            let Some(oldest) = self.state.observations.keys().next().cloned() else { break; };
+        // Evict in insertion order, not by randomized HashMap iteration. The
+        // previous `keys().next()` could delete the observation just created,
+        // making the very next index action fail with "not found".
+        while self.state.observations.len() > MAX_OBSERVATIONS {
+            let Some(oldest) = self.state.observation_order.pop_front() else { break; };
             self.state.observations.remove(&oldest);
+            self.state.last_by_hwnd.retain(|_, id| id != &oldest);
+            if self.state.last.as_ref() == Some(&oldest) {
+                self.state.last = None;
+            }
         }
     }
 

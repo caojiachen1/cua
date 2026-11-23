@@ -1252,6 +1252,27 @@ pub fn element_at_point(x: i32, y: i32) -> Result<ElementHit> {
     Ok(hit_of(&automation, &refined, seed_type == "TabItem"))
 }
 
+/// Point hit-test bounded to one top-level window. `element_at_point` also
+/// walks the desktop ancestors; for a plain custom child that can mean
+/// scanning tens of thousands of desktop nodes and turn one background click
+/// into a 10-second operation. The host already knows the target window, so
+/// refine only inside its UIA subtree and preserve the innermost-control rule.
+pub fn element_at_point_in_window(hwnd: HWND, x: i32, y: i32) -> Result<Option<ElementHit>> {
+    let automation = automation()?;
+    let root = automation
+        .element_from_handle(Handle::from(hwnd.0 as isize))
+        .map_err(|e| anyhow!("UIA element_from_handle failed for {:#x}: {e}", hwnd.0 as isize))?;
+    let cw = automation.get_control_view_walker().ok();
+    let rw = automation.get_raw_view_walker().ok();
+    let mut best: Option<PointCand> = None;
+    for walker in [&cw, &rw].into_iter().flatten() {
+        if let Some(c) = best_point_hit_in_subtree(walker, &root, x, y, 0) {
+            best = pick_better_point_hit(best, Some(c));
+        }
+    }
+    Ok(best.map(|c| hit_of(&automation, &c.el, false)))
+}
+
 fn hit_of(automation: &UIAutomation, el: &UIElement, tab_item: bool) -> ElementHit {
     let rect = el
         .get_bounding_rectangle()
@@ -1450,7 +1471,9 @@ fn click_element_rect(el: &UIElement, top: HWND, double: bool, right: bool) -> R
 /// PostMessage. A pattern that exists but fails is an error: silently falling
 /// through could click the same point twice.
 pub fn click_at_point_background(hwnd: HWND, x: i32, y: i32) -> Result<Option<String>> {
-    let hit = element_at_point(x, y)?;
+    let Some(hit) = element_at_point_in_window(hwnd, x, y)? else {
+        return Ok(None);
+    };
     let root = crate::win::root_window(hwnd);
     if hit.root_hwnd == 0 || hit.root_hwnd != root.0 as isize || hit.rid.is_empty() {
         return Ok(None);

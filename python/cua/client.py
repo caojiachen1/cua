@@ -19,6 +19,8 @@ from typing import Any
 
 MAX_MESSAGE = 32 * 1024 * 1024
 CREATE_NO_WINDOW = 0x08000000
+DEFAULT_CALL_TIMEOUT = 30.0
+PING_TIMEOUT = 2.0
 
 
 class CuaError(RuntimeError):
@@ -74,6 +76,15 @@ _kernel32.ReadFile.argtypes = [
     ctypes.c_void_p,
 ]
 _kernel32.ReadFile.restype = wintypes.BOOL
+_kernel32.PeekNamedPipe.argtypes = [
+    wintypes.HANDLE,
+    ctypes.c_void_p,
+    wintypes.DWORD,
+    ctypes.POINTER(wintypes.DWORD),
+    ctypes.POINTER(wintypes.DWORD),
+    ctypes.POINTER(wintypes.DWORD),
+]
+_kernel32.PeekNamedPipe.restype = wintypes.BOOL
 _kernel32.WriteFile.argtypes = [
     wintypes.HANDLE,
     ctypes.c_void_p,
@@ -110,7 +121,28 @@ def _connect(pipe: str):
     return handle
 
 
-def _read(handle, buffer) -> bytes:
+def _read(handle, buffer, timeout: float = DEFAULT_CALL_TIMEOUT) -> bytes:
+    # ReadFile on a synchronous pipe has no timeout. A stale host metadata
+    # entry can accept the connection and never answer; poll availability so
+    # ping/ensure_host cannot hang a cell forever.
+    deadline = time.monotonic() + max(0.001, float(timeout))
+    while True:
+        available = wintypes.DWORD(0)
+        peek = _kernel32.PeekNamedPipe(
+            handle,
+            None,
+            0,
+            None,
+            ctypes.byref(available),
+            None,
+        )
+        if not peek:
+            raise CuaError(f"cua host PeekNamedPipe failed (error {ctypes.get_last_error()})")
+        if available.value:
+            break
+        if time.monotonic() >= deadline:
+            raise CuaError("cua host response timed out")
+        time.sleep(0.01)
     read = wintypes.DWORD(0)
     ok = _kernel32.ReadFile(handle, buffer, MAX_MESSAGE, ctypes.byref(read), None)
     if not ok:
@@ -136,8 +168,9 @@ def _write(handle, data: bytes) -> None:
 class HostClient:
     """One connection to the persistent host. Thread-safe for simple cells."""
 
-    def __init__(self, info: _Info | None = None):
+    def __init__(self, info: _Info | None = None, call_timeout: float = DEFAULT_CALL_TIMEOUT):
         self.info = info or _read_info() or ensure_host()
+        self.call_timeout = float(call_timeout)
         self._handle = None
         self._buffer = ctypes.create_string_buffer(MAX_MESSAGE)
         self._lock = threading.Lock()
@@ -161,7 +194,7 @@ class HostClient:
             if len(raw) > MAX_MESSAGE:
                 raise CuaError("request exceeds host message limit")
             _write(handle, raw)
-            data = json.loads(_read(handle, self._buffer).decode("utf-8"))
+            data = json.loads(_read(handle, self._buffer, self.call_timeout).decode("utf-8"))
         if not data.get("ok"):
             raise CuaError(str(data.get("error") or "cua host error"), int(data.get("code") or 1))
         return data
@@ -188,7 +221,7 @@ def ensure_host() -> _Info:
     info = _read_info()
     if info:
         try:
-            client = HostClient(info)
+            client = HostClient(info, call_timeout=PING_TIMEOUT)
             if client.ping():
                 client.close()
                 return info
@@ -212,7 +245,7 @@ def ensure_host() -> _Info:
         if not fresh:
             continue
         try:
-            client = HostClient(fresh)
+            client = HostClient(fresh, call_timeout=PING_TIMEOUT)
             if client.ping():
                 client.close()
                 return fresh
