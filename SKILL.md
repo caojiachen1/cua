@@ -75,7 +75,8 @@ cua perception serve --idle-minutes 30 | --stop     # resident models; CUA_PERCE
 
 If the user declines, do not download anything and continue with UIA-only. Do not
 silently enable the models later without asking again. The model root is
-`CUA_MODEL_DIR` or `%LOCALAPPDATA%\cua\models`; model repos are
+`CUA_MODEL_DIR` or the local folder chosen in `cua settings` → 模型 → 模型本地地址,
+falling back to `%LOCALAPPDATA%\cua\models`; model repos are
 `cjc1887415157/yolov9e`, `cjc1887415157/florence2-caption`,
 `cjc1887415157/ppocr-v4`, and `cjc1887415157/easyocr-en-reference`. `CUA_FLORENCE_BATCH=0` uses the single-image
 Florence graph on CPU when both graph variants are installed.

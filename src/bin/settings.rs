@@ -112,6 +112,9 @@ struct Settings {
     /// Preferred inference device for the visual detector.
     /// Written to config as `det_backend`.
     det_backend: DetBackend,
+    /// Local model root (`model_dir`). Empty means the default
+    /// `%LOCALAPPDATA%\cua\models`; `CUA_MODEL_DIR` still wins when set.
+    model_dir: String,
     deny_processes: Vec<String>,
     deny_key_modifiers: Vec<String>,
 }
@@ -214,6 +217,12 @@ impl Settings {
                 .and_then(|x| x.as_str())
                 .map(DetBackend::from_str)
                 .unwrap_or(DetBackend::Auto),
+            model_dir: v
+                .get("model_dir")
+                .and_then(|x| x.as_str())
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
             deny_processes,
             deny_key_modifiers,
         }
@@ -253,6 +262,7 @@ fn save_settings(s: &Settings) -> Result<(), String> {
     obj.insert("browser_timeout_ms".into(), json!(s.browser_timeout_ms));
     obj.insert("perception_layout".into(), json!(s.perception_layout));
     obj.insert("det_backend".into(), json!(s.det_backend.as_str()));
+    obj.insert("model_dir".into(), json!(s.model_dir));
     obj.insert("deny_processes".into(), json!(s.deny_processes));
     obj.insert("deny_key_modifiers".into(), json!(s.deny_key_modifiers));
     let pretty = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?;
@@ -730,6 +740,20 @@ impl SettingsView {
         }
         cx.notify();
     }
+
+    fn pick_model_dir(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = choose_model_dir() {
+            self.cfg.model_dir = path;
+            self.status = None;
+            cx.notify();
+        }
+    }
+
+    fn clear_model_dir(&mut self, cx: &mut Context<Self>) {
+        self.cfg.model_dir.clear();
+        self.status = None;
+        cx.notify();
+    }
 }
 
 impl Render for SettingsView {
@@ -859,7 +883,7 @@ impl Render for SettingsView {
         ));
         control_rows = control_rows.child(row(
             "屏幕顶部被控提示",
-            "在屏幕顶部显示agent同款控制胶囊，被打断后可点「继续代理」",
+            "在屏幕顶部显示控制胶囊，被打断后可点「继续代理」",
             self.cfg.control_center_tip,
             Toggle::ControlCenterTip,
             cx,
@@ -898,6 +922,114 @@ impl Render for SettingsView {
             cx,
         ));
 
+        // 模型：本地根目录。留空走默认路径，环境变量仍然最优先。
+        let default_model_dir = data_dir().join("models");
+        let model_path = if self.cfg.model_dir.trim().is_empty() {
+            format!("默认：{}", default_model_dir.display())
+        } else {
+            self.cfg.model_dir.clone()
+        };
+        let model_path_color = if self.cfg.model_dir.trim().is_empty() {
+            0x8a8a8a
+        } else {
+            0xd6d6d6
+        };
+        let mut model_rows = div().flex().flex_col().gap(px(2.)).w_full();
+        model_rows = model_rows.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .w_full()
+                .py(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w(px(0.))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(rgb(0xffffff))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("模型本地地址"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(0x8a8a8a))
+                                .child("本地模型根目录；CUA_MODEL_DIR 环境变量优先，留空用默认目录"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .id("pick-model-dir")
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .px(px(12.))
+                                .py(px(6.))
+                                .rounded(px(8.))
+                                .border_1()
+                                .border_color(rgb(0x3d3d3d))
+                                .text_size(px(11.5))
+                                .text_color(rgb(0xc9c9c9))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(0x2b2b2b)))
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    this.pick_model_dir(cx)
+                                }))
+                                .child("选择文件夹…"),
+                        )
+                        .child(
+                            div()
+                                .id("clear-model-dir")
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .px(px(10.))
+                                .py(px(6.))
+                                .rounded(px(8.))
+                                .text_size(px(11.5))
+                                .text_color(rgb(0x8a8a8a))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(0x2b2b2b)))
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    this.clear_model_dir(cx)
+                                }))
+                                .child("默认"),
+                        ),
+                ),
+        );
+        model_rows = model_rows.child(
+            div()
+                .flex()
+                .items_center()
+                .w_full()
+                .px(px(10.))
+                .py(px(7.))
+                .rounded(px(8.))
+                .bg(rgb(0x202020))
+                .border_1()
+                .border_color(rgb(0x353535))
+                .min_w(px(0.))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(px(11.))
+                        .text_color(rgb(model_path_color))
+                        .child(model_path),
+                ),
+        );
+
         // 固定头部（标题 + 配置路径）
         let header = div()
             .flex()
@@ -929,6 +1061,7 @@ impl Render for SettingsView {
             .track_scroll(&self.scroll);
 
         body = body.child(section("常规", full_rows, cx));
+        body = body.child(section("模型", model_rows, cx));
         body = body.child(section("主会话控制", control_rows, cx));
         body = body.child(section("浏览器", browser_rows, cx));
 
@@ -1340,6 +1473,48 @@ fn main() {
     });
 }
 
+/// Pick a local model root with the classic shell folder dialog. The settings
+/// window has no text input, so a folder picker is the only way to choose an
+/// arbitrary path without asking the user to edit config.json by hand.
+fn choose_model_dir() -> Option<String> {
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::System::Com::{
+        CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Shell::{
+        SHBrowseForFolderW, SHGetPathFromIDListW, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS,
+        BROWSEINFOW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let mut display = [0u16; 260];
+        let title: Vec<u16> = "选择本地模型目录\0".encode_utf16().collect();
+        let bi = BROWSEINFOW {
+            hwndOwner: GetForegroundWindow(),
+            pszDisplayName: PWSTR(display.as_mut_ptr()),
+            lpszTitle: PCWSTR(title.as_ptr()),
+            ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
+            ..Default::default()
+        };
+        let pidl = SHBrowseForFolderW(&bi);
+        if pidl.is_null() {
+            return None;
+        }
+        let mut path = [0u16; 260];
+        let ok = SHGetPathFromIDListW(pidl, &mut path).as_bool();
+        CoTaskMemFree(Some(pidl as *const core::ffi::c_void));
+        if !ok {
+            return None;
+        }
+        let len = path.iter().position(|&c| c == 0).unwrap_or(path.len());
+        let value = String::from_utf16_lossy(&path[..len]);
+        let value = value.trim().to_string();
+        (!value.is_empty()).then_some(value)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1386,6 +1561,7 @@ mod tests {
             browser_timeout_ms: 25_000,
             perception_layout: true,
             det_backend: DetBackend::Cuda,
+            model_dir: "D:\\cua-models".into(),
             deny_processes: vec!["cmd".into(), "extra-custom".into()],
             deny_key_modifiers: vec!["win".into()],
         };
@@ -1412,6 +1588,7 @@ mod tests {
         );
         assert_eq!(raw.get("perception_layout").and_then(|x| x.as_bool()), Some(true));
         assert_eq!(raw.get("det_backend").and_then(|x| x.as_str()), Some("cuda"));
+        assert_eq!(raw.get("model_dir").and_then(|x| x.as_str()), Some("D:\\cua-models"));
         let reloaded = Settings::load();
         assert!(!reloaded.pointer_preview);
         assert!(reloaded.session_start_show_viewer);
@@ -1422,6 +1599,7 @@ mod tests {
         assert!(!reloaded.require_shot_id_for_coords);
         assert_eq!(reloaded.rec_quality, 65);
         assert_eq!(reloaded.rec_fps, 5);
+        assert_eq!(reloaded.model_dir, "D:\\cua-models");
         assert_eq!(reloaded.deny_processes, vec!["cmd".to_string(), "extra-custom".to_string()]);
 
         // 3. a malformed config is never overwritten

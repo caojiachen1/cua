@@ -209,7 +209,7 @@ fn deliver(spec: Spec) {
         }
         _ => spec.clone(),
     };
-    // 实现（agent previewOverlay/cursorService）：子会话里的 AI 光标是
+    // 实现（设计 previewOverlay/cursorService）：子会话里的 AI 光标是
     // 持久预览——不随 8s 空闲淡出，而是常驻在最后一次动作的位置上
     // （RDP 画面/WGC 应用流/截图都能看到"AI 正在操作"的标记）。
     // keep 标记只对子会话里的宿主生效；主桌面预览仍遵循淡出语义。
@@ -453,6 +453,18 @@ mod tests {
     }
 }
 
+/// Percent coordinates are relative to the target window. Resolve them at
+/// preview time so a coordinate-only click anchors on the point the real
+/// pointer is about to hit, not on the window centre.
+fn window_pct_xy(window: &Option<String>, xp: i32, yp: i32) -> Option<(Option<i32>, Option<i32>)> {
+    let sel = window.as_deref()?;
+    let hwnd = crate::win::resolve_window(sel).ok()?;
+    let [rx, ry, rw, rh] = crate::win::window_rect(hwnd).ok()?;
+    let x = rx + (xp as i64 * rw as i64 / 1000) as i32;
+    let y = ry + (yp as i64 * rh as i64 / 1000) as i32;
+    Some((Some(x), Some(y)))
+}
+
 /// Maps a dispatched command to its preview packet, or None for commands that
 /// must not show one: read-only probes, the browser (its own in-page cursor
 /// covers it), the sandbox (the hidden desktop is invisible), and the child
@@ -488,7 +500,7 @@ pub fn pre_spec(cmd: &crate::Cmd) -> Option<Spec> {
         // actually be delivered — 键鼠 moves the real pointer/keyboard, UIA
         // drives accessibility patterns without touching the pointer, 消息
         // posts window messages, 窗口/系统 manage windows and processes.
-        Cmd::Click { window, index, x, y, sandbox, double, background, delivery, .. } if !*sandbox => {
+        Cmd::Click { window, index, x, y, x_pct, y_pct, sandbox, double, background, delivery, .. } if !*sandbox => {
             let tag = if *background || delivery.as_deref() == Some("background") {
                 "消息"
             } else if index.is_some() {
@@ -496,13 +508,24 @@ pub fn pre_spec(cmd: &crate::Cmd) -> Option<Spec> {
             } else {
                 "键鼠"
             };
+            // Percent coordinates are window-relative; resolve them here so
+            // the preview anchors on the real click point instead of falling
+            // through to the window centre (which made every pct click look
+            // like it happened in the middle of the window).
+            let (px, py) = match (*x, *y) {
+                (Some(px), Some(py)) => (Some(px), Some(py)),
+                _ => match (*x_pct, *y_pct) {
+                    (Some(xp), Some(yp)) => window_pct_xy(window, xp, yp).unwrap_or((None, None)),
+                    _ => (None, None),
+                },
+            };
             Some(Spec {
                 phase: "pre",
                 verb: if *double { "双击" } else { "点击" },
                 tag,
-                detail: d(window, *x, *y),
-                x: *x,
-                y: *y,
+                detail: d(window, px, py),
+                x: px,
+                y: py,
                 click: true,
                 ok: None,
                 window_sel: window.clone(),
@@ -725,13 +748,11 @@ mod host {
         GdipCreateFromHDC, GdipCreatePen1, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteFont,
         GdipDeleteFontFamily, GdipDeleteGraphics, GdipDeletePen, GdipDrawEllipse,
         GdipDrawRectangle, GdipDrawString, GdipFillEllipse, GdipFillRectangle, GdipGetImageGraphicsContext,
-        GdipFillPath,
+        GdipFillPath, GdipDrawImageRect, GdipSetInterpolationMode, InterpolationModeHighQualityBicubic,
         GdipDisposeImage, GdipFlush, FlushIntentionFlush, GdipSetSmoothingMode, GdipGraphicsClear, GdiplusShutdown, GdiplusStartup, GdiplusStartupInput, GpBrush,
         GpSolidFill, Status, FontStyleRegular, GdiplusStartupOutput, GpImage, GpBitmap,
         GpFont, GpFontFamily, GpGraphics, GpPen, RectF, SmoothingModeAntiAlias, UnitPixel,
         GdipCreatePath, GdipAddPathArc, GdipClosePathFigure, GdipDrawPath, GdipDeletePath,
-        GdipAddPathPolygon, GdipCreateLineBrushFromRect,
-        LinearGradientModeVertical, WrapModeTile, GpLineGradient, PointF,
         GdipCreateStringFormat, GdipDeleteStringFormat, GdipSetStringFormatAlign,
         GdipSetStringFormatLineAlign, FillModeAlternate, GpPath, GpStringFormat,
         StringAlignment, StringAlignmentCenter, StringAlignmentNear,
@@ -903,7 +924,7 @@ mod host {
         /// false until the first packet: the very first appearance must JUMP to
         /// its target, not glide in from the virtual-screen origin
         anchored: bool,
-        /// 实现（agent previewOverlay）：子会话里的持久 AI 光标——keep 包把它钉在
+        /// 实现（设计 previewOverlay）：子会话里的持久 AI 光标——keep 包把它钉在
         /// 最后一次动作的位置上，空闲不淡出（用户接管经 cursor_hide 收起）
         persistent: bool,
     }
@@ -989,7 +1010,7 @@ mod host {
         if state.phase == "post" && state.click && state.ok != Some(false) {
             state.ripple_start = Some(std::time::Instant::now());
         }
-        // 实现（agent）：keep 包 = 持久 AI 光标；主桌面包保持淡出语义
+        // 实现（设计）：keep 包 = 持久 AI 光标；主桌面包保持淡出语义
         state.persistent = v
             .get("keep")
             .and_then(|k| k.as_bool())
@@ -1013,6 +1034,13 @@ mod host {
         /// New default: agent-style gradient arrow. `classic` is kept as the
         /// archived dot-and-bubble fallback (`CUA_CURSOR_STYLE=classic`).
         agent_cursor: bool,
+        /// Exact blue-white triangle sheet decoded once at host startup. The Vec
+        /// must outlive the GDI+ bitmap, which wraps this scan0 buffer.
+        agent_bmp: *mut GpBitmap,
+        agent_pixels: Vec<u8>,
+        /// Faint copies of the same triangle for the short motion trail.
+        trail_bmps: Vec<*mut GpBitmap>,
+        trail_pixels: Vec<Vec<u8>>,
     }
 
     unsafe impl Send for Ui {}
@@ -1611,6 +1639,56 @@ mod host {
         let bubble_brush = bubble_sf as *mut GpBrush;
         let text_brush = text_sf as *mut GpBrush;
         let dim_brush = dim_sf as *mut GpBrush;
+        // The viewer and the main desktop must use the same silhouette. Load
+        // the exact blue-white triangle sheet embedded in the binary once.
+        let mut agent_bmp: *mut GpBitmap = std::ptr::null_mut();
+        let mut agent_pixels: Vec<u8> = Vec::new();
+        let mut trail_bmps: Vec<*mut GpBitmap> = Vec::new();
+        let mut trail_pixels: Vec<Vec<u8>> = Vec::new();
+        if let Ok(decoded) = image::load_from_memory(include_bytes!("../assets/cursor-blue-white.png")) {
+            let rgba = decoded.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            let mut bgra = vec![0u8; (w * h * 4) as usize];
+            for (i, px) in rgba.pixels().enumerate() {
+                let o = i * 4;
+                bgra[o] = px[2];
+                bgra[o + 1] = px[1];
+                bgra[o + 2] = px[0];
+                bgra[o + 3] = px[3];
+            }
+            if GdipCreateBitmapFromScan0(
+                w as i32,
+                h as i32,
+                (w * 4) as i32,
+                PIXEL_32BPP_ARGB,
+                Some(bgra.as_ptr()),
+                &mut agent_bmp,
+            ) == Status(0)
+            {
+                // Faint alpha-scaled siblings, kept alive with their scan0
+                // buffers for the motion trail.
+                for level in [104u8, 68, 40, 18] {
+                    let mut faded = bgra.clone();
+                    for px in faded.chunks_exact_mut(4) {
+                        px[3] = (px[3] as u16 * level as u16 / 255) as u8;
+                    }
+                    let mut bmp: *mut GpBitmap = std::ptr::null_mut();
+                    if GdipCreateBitmapFromScan0(
+                        w as i32,
+                        h as i32,
+                        (w * 4) as i32,
+                        PIXEL_32BPP_ARGB,
+                        Some(faded.as_ptr()),
+                        &mut bmp,
+                    ) == Status(0)
+                    {
+                        trail_pixels.push(faded);
+                        trail_bmps.push(bmp);
+                    }
+                }
+                agent_pixels = bgra;
+            }
+        }
         Some(Ui {
             hwnd,
             mem_dc,
@@ -1626,6 +1704,10 @@ mod host {
             text_brush,
             dim_brush,
             agent_cursor: use_agent_cursor(),
+            agent_bmp,
+            agent_pixels,
+            trail_bmps,
+            trail_pixels,
         })
     }
 
@@ -1645,6 +1727,8 @@ mod host {
             ("post", Some(false)) => argb(255, 239, 68, 68),
             _ => argb(255, 34, 197, 94),
         };
+        // Behind the bubble and the live tip: the faint moving tail.
+        draw_arrow_trail(ui, state, dot);
         // bubble: right of the dot when it fits, otherwise flipped to the left;
         // above the dot unless that would leave the window
         let bx = {
@@ -1729,64 +1813,59 @@ mod host {
         }
     }
 
-    /// agent-style gradient arrow. The tip is exactly at `dot`; the path is
-    /// the same silhouette as the viewer's archived arrow, with a blue-to-white
-    /// fill and a soft blue halo.
-    unsafe fn draw_agent_arrow(ui: &Ui, dot: (i32, i32)) -> bool {
+    /// Exact blue-white triangle cursor. The PNG already carries the rounded
+    /// silhouette and blue-to-white gradient; draw it with its tip pinned to
+    /// `dot`. Keeping the asset square preserves the original proportions.
+    unsafe fn draw_arrow_bitmap(ui: &Ui, bmp: *mut GpBitmap, dot: (i32, i32)) -> bool {
+        if bmp.is_null() {
+            return false;
+        }
         let s = 1.1f32;
-        let ox = dot.0 as f32 - 2.2 * s;
-        let oy = dot.1 as f32 - 2.0 * s;
-        let pts = [
-            PointF { X: ox + 2.2 * s,  Y: oy + 2.0 * s },
-            PointF { X: ox + 2.2 * s,  Y: oy + 22.0 * s },
-            PointF { X: ox + 7.0 * s,  Y: oy + 17.6 * s },
-            PointF { X: ox + 11.2 * s, Y: oy + 27.0 * s },
-            PointF { X: ox + 15.0 * s, Y: oy + 25.4 * s },
-            PointF { X: ox + 10.9 * s, Y: oy + 16.2 * s },
-            PointF { X: ox + 18.4 * s, Y: oy + 15.4 * s },
-        ];
-        let mut path: *mut GpPath = std::ptr::null_mut();
-        if GdipCreatePath(FillModeAlternate, &mut path) != Status(0) {
-            return false;
-        }
-        let _ = GdipAddPathPolygon(path, pts.as_ptr(), pts.len() as i32);
-        let _ = GdipClosePathFigure(path);
+        let side = 24.0 * s;
+        let tip_x = side * 63.0 / 256.0;
+        let tip_y = side * 61.0 / 256.0;
+        let _ = GdipSetInterpolationMode(ui.graphics, InterpolationModeHighQualityBicubic);
+        GdipDrawImageRect(
+            ui.graphics,
+            bmp as *mut GpImage,
+            dot.0 as f32 - tip_x,
+            dot.1 as f32 - tip_y,
+            side,
+            side,
+        ) == Status(0)
+    }
 
-        // soft blue halo around the silhouette
-        let mut glow: *mut GpPen = std::ptr::null_mut();
-        if GdipCreatePen1(argb(72, 96, 185, 255), 6.0 * s, UnitPixel, &mut glow) == Status(0) {
-            let _ = GdipDrawPath(ui.graphics, glow, path);
-            GdipDeletePen(glow);
-        }
+    unsafe fn draw_agent_arrow(ui: &Ui, dot: (i32, i32)) -> bool {
+        draw_arrow_bitmap(ui, ui.agent_bmp, dot)
+    }
 
-        let rect = RectF {
-            X: ox + 2.2 * s,
-            Y: oy + 2.0 * s,
-            Width: 16.2 * s,
-            Height: 25.0 * s,
-        };
-        let mut grad: *mut GpLineGradient = std::ptr::null_mut();
-        if GdipCreateLineBrushFromRect(
-            &rect,
-            argb(255, 38, 126, 255),
-            argb(255, 245, 250, 255),
-            LinearGradientModeVertical,
-            WrapModeTile,
-            &mut grad,
-        ) != Status(0) {
-            GdipDeletePath(path);
-            return false;
+    /// Short ghost tail behind the live tip, drawn along the current glide
+    /// direction. Four tiny offsets keep the trail readable in the 680px host
+    /// window without needing a second full-screen surface.
+    unsafe fn draw_arrow_trail(ui: &Ui, state: &HostState, dot: (i32, i32)) {
+        if !ui.agent_cursor || ui.trail_bmps.is_empty() {
+            return;
         }
-        let _ = GdipFillPath(ui.graphics, grad as *mut GpBrush, path);
-        GdipDeleteBrush(grad as *mut GpBrush);
-
-        let mut edge: *mut GpPen = std::ptr::null_mut();
-        if GdipCreatePen1(argb(190, 10, 28, 52), 1.2 * s, UnitPixel, &mut edge) == Status(0) {
-            let _ = GdipDrawPath(ui.graphics, edge, path);
-            GdipDeletePen(edge);
+        let t = state.glide_start.elapsed().as_millis() as f64 / super::GLIDE_MS as f64;
+        if t >= 1.0 || t < 0.04 {
+            return;
         }
-        GdipDeletePath(path);
-        true
+        let dx = state.target.0 as f32 - state.glide_from.0 as f32;
+        let dy = state.target.1 as f32 - state.glide_from.1 as f32;
+        let len = (dx * dx + dy * dy).sqrt();
+        if len < 8.0 {
+            return;
+        }
+        let ux = dx / len;
+        let uy = dy / len;
+        for (i, bmp) in ui.trail_bmps.iter().enumerate() {
+            let off = 10.0 + i as f32 * 12.0;
+            let ghost = (
+                dot.0 - (ux * off).round() as i32,
+                dot.1 - (uy * off).round() as i32,
+            );
+            let _ = draw_arrow_bitmap(ui, *bmp, ghost);
+        }
     }
 
     unsafe fn paint(hwnd: HWND, ui: &Ui, state: &mut HostState, alpha: u8) {
@@ -2078,7 +2157,7 @@ mod host {
                         .ripple_start
                         .map_or(false, |t| t.elapsed().as_millis() < 600);
                     let since = last_packet.elapsed().as_millis();
-                    // 实现（agent previewOverlay）：子会话里的持久 AI 光标不淡出，
+                    // 实现（设计 previewOverlay）：子会话里的持久 AI 光标不淡出，
                     // 常驻标记"AI 正在操作"；主桌面预览保持原有淡出语义
                     let fade_t = if state.persistent {
                         0.0
@@ -2125,6 +2204,14 @@ mod host {
             GdipDeleteBrush(ui.text_brush);
             GdipDeleteBrush(ui.dim_brush);
             GdipDeleteGraphics(ui.graphics);
+            if !ui.agent_bmp.is_null() {
+                GdipDisposeImage(ui.agent_bmp as *mut GpImage);
+            }
+            for bmp in &ui.trail_bmps {
+                if !bmp.is_null() {
+                    GdipDisposeImage(*bmp as *mut GpImage);
+                }
+            }
             GdipDisposeImage(ui.bmp as *mut GpImage);
             GdiplusShutdown(gdi_token);
             let _ = SelectObject(ui.mem_dc, ui.old_bmp);

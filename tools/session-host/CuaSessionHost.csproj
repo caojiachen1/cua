@@ -15,6 +15,7 @@
   </PropertyGroup>
   <ItemGroup>
     <EmbeddedResource Include="cua-session.ico" LogicalName="CuaSessionHost.cua-session.ico" />
+    <EmbeddedResource Include="..\..\assets\cursor-blue-white.png" LogicalName="CuaSessionHost.cursor-blue-white.png" />
     <Reference Include="System.Web.Extensions" />
     <Reference Include="Microsoft.CSharp" />
   </ItemGroup>

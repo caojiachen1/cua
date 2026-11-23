@@ -322,7 +322,9 @@ latency on the built-in fixture (or a `-Manifest` of images + expected strings),
 claims can be re-run instead of eyeballed. `tools/gen-ui-dataset.ps1` renders a six-case
 light/dark, English/Chinese, small/large dataset with known labels and a manifest; no real
 screen content is captured. `tools\install-models.ps1`
-can instead copy a locally prepared model directory. The offline exporter
+can instead copy a locally prepared model directory. The model root defaults to
+`%LOCALAPPDATA%\cua\models`; **cua settings → 模型 → 模型本地地址** can point it at another
+local folder, while `CUA_MODEL_DIR` still wins when set. The offline exporter
 `tools/dev/export_omni_onnx.py` is a development tool only; it produces the fixed
 ONNX/Burn assets from the official TorchScript/Florence weights. Florence uses a fixed B=8 graph for dense icon sets; set
 `CUA_FLORENCE_BATCH=0` to prefer the single-image graph on CPU. Florence prefers
@@ -362,16 +364,17 @@ ladder without touching any app.
 Every mutating desktop command (`click`, `set-value`, `type`, `key`, `drag`, window moves, …)
 drives a click-through topmost overlay that shows a fake cursor where the action will land,
 what it is doing while it runs, and what it did afterwards — a11y actions point at the target
-window even though the real cursor never moves, and coordinate actions are exact (the dot is
-pinned to the true target even at screen edges, where the bubble flips sides). The dot is
+window even though the real cursor never moves, and coordinate actions are exact (the cursor is
+pinned to the true target even at screen edges, where the bubble flips sides). The cursor is
 colour-coded by phase — amber 即将, blue 正在, green 已 (+ ripple), red ✗ — matching the
 browser's in-page cursor. It holds ~8 s after the last action for the user to read the
 outcome, then fades out: nothing stays parked on screen. Sandbox commands show no preview
 (the hidden desktop is invisible). Inside a Child Session the preview runs in that session,
 but RDP only reliably carries its bubble; the read-only viewer therefore draws its own fake
-cursor on top of the RDP picture — same 180 ms glide, ripple on click, 8 s idle hide, and the
-layer is click-through, so it never eats input meant for the session. Turn that viewer layer
-off with `cua session start --no-cursor` (or restart with it) when recording a clean screen.
+cursor on top of the RDP picture — same 220 ms ease-out glide with four fading trail layers,
+ripple on click, 8 s idle hide, and the layer is click-through, so it never eats input meant
+for the session. Turn that viewer layer off with `cua session start --no-cursor` (or restart
+with it) when recording a clean screen.
 The overlay is a resident host (`cua preview serve`,
 auto-spawned on first use, `cua preview stop` to exit, idle-exits after 30 minutes); disable
 with `pointer_preview: false` in config.json or `CUA_POINTER_PREVIEW=0`. Every mutating
@@ -385,7 +388,7 @@ accessibility patterns (the real pointer never moves), `[消息]` posted window 
 **主会话控制边框** draws the same rounded rim / haze / colour-breathing glow as the child-session
 viewer (1 px white rim, 10 px white haze, 30 px tint, 2.8 s breathing, 9 s cyan→violet→pink→amber
 cycle), but split across four thin edge windows so it does not upload a 2560×1440 layered surface
-every frame; **屏幕顶部被控提示** shows a agent-style one-line capsule at the top centre of the
+every frame; **屏幕顶部被控提示** shows a one-line capsule at the top centre of the
 primary screen — black .88 fill, white .30 border, blinking 6 px dot, `CUA 正在控制这台电脑 · 点击已屏蔽`,
 and a `■ 停止代理` button; and **点击打断** installs a dedicated low-level mouse hook while
 control is active. A real user left click writes `control/interrupt.json`, switches the capsule to

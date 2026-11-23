@@ -22,6 +22,14 @@ pub fn root() -> PathBuf {
             return PathBuf::from(p);
         }
     }
+    if let Some(p) = crate::util::load_config_json()
+        .get("model_dir")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        return PathBuf::from(p);
+    }
     crate::util::data_dir().join("models")
 }
 

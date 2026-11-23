@@ -11,7 +11,17 @@ param(
 )
 $ErrorActionPreference = "Stop"
 if (-not (Test-Path $Source)) { throw "model source not found: $Source" }
-$destRoot = Join-Path $env:LOCALAPPDATA "cua\models"
+$destRoot = $env:CUA_MODEL_DIR
+if (-not $destRoot) {
+    $cfgPath = Join-Path $env:LOCALAPPDATA "cua\config.json"
+    if (Test-Path $cfgPath) {
+        try {
+            $cfg = Get-Content -LiteralPath $cfgPath -Raw | ConvertFrom-Json
+            if ($cfg.model_dir) { $destRoot = [string]$cfg.model_dir }
+        } catch { }
+    }
+}
+if (-not $destRoot) { $destRoot = Join-Path $env:LOCALAPPDATA "cua\models" }
 New-Item -ItemType Directory -Force -Path $destRoot | Out-Null
 
 foreach ($item in @("omni-v2", "ppocr-v4", "florence2-caption", "models")) {

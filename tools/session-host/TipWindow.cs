@@ -6,7 +6,7 @@ using System.Runtime.InteropServices;
 namespace CuaSessionHost
 {
     /// <summary>
-    /// 头顶提示（agent tipWindow / 浏览器 shield .pill 式）：alpha≈1 分层子窗口不可见
+    /// 头顶提示（设计 tipWindow / 浏览器 shield .pill 式）：alpha≈1 分层子窗口不可见
     /// 但占据 z-order 合成层——普通 Label 会被同父的 layered 窗口永远盖住
     /// （DWM 对 layered 兄弟恒定置顶），所以提示自己也必须是 layered 窗口。
     /// 视觉：胶囊形（黑 .88 底、白 .30 描边）、白点闪烁（1.2s）、白粗体文字。
@@ -94,13 +94,19 @@ namespace CuaSessionHost
         private void DrawPill(Graphics g, int w, int h, float uiScale)
         {
             using (var font = Theme.Ui(9.5f, FontStyle.Bold))
+            using (var fmt = new StringFormat(StringFormat.GenericTypographic))
             {
-                var textSize = g.MeasureString(_text, font);
+                fmt.Alignment = StringAlignment.Near;
+                fmt.LineAlignment = StringAlignment.Center;
+                fmt.FormatFlags |= StringFormatFlags.NoWrap | StringFormatFlags.NoClip;
+
+                var textSize = g.MeasureString(_text, font, new PointF(0, 0), fmt);
                 float dotR = 3f * uiScale;
-                float padX = 12f * uiScale;
+                float padX = 8f * uiScale;
                 float gap = 8f * uiScale;
+                float textW = textSize.Width + 1f;
                 float pillH = Math.Max((int)Math.Round(26 * uiScale), (int)Math.Ceiling(textSize.Height));
-                float pillW = dotR * 2 + gap + textSize.Width + padX * 2;
+                float pillW = padX + dotR * 2 + gap + textW + padX;
                 float pillX = Math.Max(2, (w - pillW) / 2f);
                 float pillY = Math.Max(2, (int)Math.Round(8 * uiScale));
 
@@ -126,9 +132,13 @@ namespace CuaSessionHost
 
                 using (var brush = new SolidBrush(Color.White))
                 {
-                    g.DrawString(_text, font, brush,
-                        pillX + padX + dotR * 2 + gap * 0.6f,
-                        pillY + pillH / 2f - textSize.Height / 2f);
+                    // Center the text line and the dot on the same pill midline.
+                    var textRect = new RectangleF(
+                        pillX + padX + dotR * 2 + gap,
+                        pillY,
+                        textW,
+                        pillH);
+                    g.DrawString(_text, font, brush, textRect, fmt);
                 }
             }
         }
@@ -154,7 +164,9 @@ namespace CuaSessionHost
         {
             var path = new GraphicsPath();
             float d = radius * 2;
-            if (d <= 0 || rc.Width <= d || rc.Height <= d)
+            // A full-height pill has rc.Height == d; that must still take the
+            // arc path, otherwise the left/right ends collapse to a square.
+            if (d <= 0 || rc.Width < d || rc.Height < d)
             {
                 path.AddRectangle(rc);
                 return path;

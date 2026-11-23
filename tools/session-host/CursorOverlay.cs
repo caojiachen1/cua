@@ -29,9 +29,14 @@ namespace CuaSessionHost
     /// </summary>
     internal sealed class CursorOverlay : IDisposable
     {
-        private const int GlideMs = 180;
+        private const int GlideMs = 220;
         private const int RippleMs = 360;
         private const int IdleHideMs = 8000;
+        private const int TrailCount = 4;
+        private const int TrailLagMs = 26;
+        // Faint ghosts sampled along the same eased path; they make the cursor
+        // read as a moving object instead of teleporting between targets.
+        private static readonly byte[] TrailAlpha = { 104, 68, 40, 18 };
         // CUA_CURSOR_STYLE=classic keeps the archived white arrow as a fallback.
         // The default is the agent-style blue-to-white arrow.
         private static readonly bool UseClassicCursor = string.Equals(
@@ -44,6 +49,7 @@ namespace CuaSessionHost
 
         private readonly HostForm _owner;
         private readonly IntPtr _parent;
+        private readonly SpriteWindow[] _trail = new SpriteWindow[TrailCount];
         private readonly SpriteWindow _cursor;
         private readonly SpriteWindow _ripple;
         private readonly Timer _timer = new Timer { Interval = 15 };
@@ -75,6 +81,8 @@ namespace CuaSessionHost
         {
             _owner = owner;
             _parent = owner.CursorLayerParent;
+            for (int i = 0; i < _trail.Length; i++)
+                _trail[i] = new SpriteWindow(_parent);
             _cursor = new SpriteWindow(_parent);
             _ripple = new SpriteWindow(_parent);
             _scale = Math.Max(1f, owner.UiScale) * SpriteZoom;
@@ -127,7 +135,10 @@ namespace CuaSessionHost
             {
                 if (_disposed) return false;
                 if (_parent != _owner.CursorLayerParent) return false;
-                return _cursor.IsAlive && _ripple.IsAlive;
+                if (!_cursor.IsAlive || !_ripple.IsAlive) return false;
+                for (int i = 0; i < _trail.Length; i++)
+                    if (!_trail[i].IsAlive) return false;
+                return true;
             }
         }
 
@@ -150,6 +161,7 @@ namespace CuaSessionHost
             {
                 _cursor.Hide();
                 _ripple.Hide();
+                HideTrail();
                 return;
             }
             // viewer was hidden while the last action aged out: show a blank
@@ -188,10 +200,27 @@ namespace CuaSessionHost
 
         private void RebuildSprites()
         {
-            _cursorSize = new Size((int)Math.Round(22 * _scale), (int)Math.Round(32 * _scale));
-            _hotX = (int)Math.Round(2 * _scale);
-            _hotY = (int)Math.Round(2 * _scale);
-            _cursor.Apply(DrawCursor(_cursorSize, _scale));
+            if (UseClassicCursor)
+            {
+                _cursorSize = new Size((int)Math.Round(22 * _scale), (int)Math.Round(32 * _scale));
+                _hotX = (int)Math.Round(2 * _scale);
+                _hotY = (int)Math.Round(2 * _scale);
+            }
+            else
+            {
+                // The PNG is a square 256x256 sheet with the hard tip at (63,61)
+                // and the visible triangle filling only the middle. A 30px sheet
+                // makes the triangle about 16px wide, smaller than the old arrow.
+                _cursorSize = new Size((int)Math.Round(30 * _scale), (int)Math.Round(30 * _scale));
+                _hotX = (int)Math.Round(_cursorSize.Width * 63f / 256f);
+                _hotY = (int)Math.Round(_cursorSize.Height * 61f / 256f);
+            }
+            using (var cursorBitmap = DrawCursor(_cursorSize, _scale))
+            {
+                _cursor.Apply(cursorBitmap);
+                for (int i = 0; i < _trail.Length; i++)
+                    _trail[i].Apply(cursorBitmap, TrailAlpha[i]);
+            }
             _rippleSize = new Size((int)Math.Round(64 * _scale), (int)Math.Round(64 * _scale));
             Place();
         }
@@ -250,6 +279,7 @@ namespace CuaSessionHost
                 _idleHidden = true;
                 _cursor.Hide();
                 _ripple.Hide();
+                HideTrail();
             }
 
             if (!busy) return;
@@ -258,11 +288,46 @@ namespace CuaSessionHost
         private void Place()
         {
             if (!_anchored) return;
+            if (_visible && _glideStart >= 0)
+            {
+                double t = (_clock.ElapsedMilliseconds - _glideStart) / (double)GlideMs;
+                if (t < 1)
+                {
+                    for (int i = 0; i < _trail.Length; i++)
+                    {
+                        double trailT = t - (i + 1) * TrailLagMs / (double)GlideMs;
+                        if (trailT <= 0)
+                        {
+                            _trail[i].Hide();
+                            continue;
+                        }
+                        double e = 1 - Math.Pow(1 - trailT, 3);
+                        _trail[i].Move(
+                            (int)Math.Round(_from.X + (_to.X - _from.X) * e - _hotX),
+                            (int)Math.Round(_from.Y + (_to.Y - _from.Y) * e - _hotY));
+                    }
+                }
+                else
+                {
+                    HideTrail();
+                }
+            }
+            else
+            {
+                HideTrail();
+            }
+            // Main cursor last so it stays above its faint trail.
             if (_visible) _cursor.Move((int)Math.Round(_pos.X - _hotX), (int)Math.Round(_pos.Y - _hotY));
             if (_visible && _rippleStart >= 0)
                 _ripple.Move(
                     (int)Math.Round(_pos.X - _rippleSize.Width / 2.0),
                     (int)Math.Round(_pos.Y - _rippleSize.Height / 2.0));
+        }
+
+        private void HideTrail()
+        {
+            for (int i = 0; i < _trail.Length; i++)
+                _trail[i].Hide();
         }
 
         public void Dispose()
@@ -271,6 +336,8 @@ namespace CuaSessionHost
             _disposed = true;
             _timer.Stop();
             _timer.Dispose();
+            for (int i = 0; i < _trail.Length; i++)
+                _trail[i].Dispose();
             _cursor.Dispose();
             _ripple.Dispose();
         }
@@ -287,8 +354,25 @@ namespace CuaSessionHost
             return DrawClassicCursor(size, scale);
         }
 
-        // agent-style blue-to-white arrow. The silhouette is shared with the
-        // archived sprite; only the fill and edge treatment changed.
+        // Cursor sheet shipped with the runtime. Keeping the original PNG
+        // original PNG (instead of approximating it with a path) preserves the
+        // rounded triangular silhouette and the blue-to-white gradient.
+        private static Bitmap _agentSource;
+
+        private static Bitmap agentSource()
+        {
+            if (_agentSource == null)
+            {
+                using (var stream = typeof(CursorOverlay).Assembly.GetManifestResourceStream(
+                    "CuaSessionHost.cursor-blue-white.png"))
+                {
+                    if (stream == null) throw new InvalidOperationException("cursor asset missing");
+                    _agentSource = new Bitmap(stream);
+                }
+            }
+            return _agentSource;
+        }
+
         private static Bitmap DrawagentArrow(Size size, float scale)
         {
             var bmp = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppArgb);
@@ -297,40 +381,8 @@ namespace CuaSessionHost
                 g.Clear(Color.Transparent);
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                float s = scale;
-                var pts = new[]
-                {
-                    new PointF(2.2f * s, 2.0f * s),
-                    new PointF(2.2f * s, 22.0f * s),
-                    new PointF(7.0f * s, 17.6f * s),
-                    new PointF(11.2f * s, 27.0f * s),
-                    new PointF(15.0f * s, 25.4f * s),
-                    new PointF(10.9f * s, 16.2f * s),
-                    new PointF(18.4f * s, 15.4f * s),
-                };
-                using (var path = new GraphicsPath())
-                {
-                    path.AddPolygon(pts);
-                    using (var halo = new Pen(Color.FromArgb(72, 96, 185, 255), 6.0f * s))
-                    {
-                        halo.LineJoin = LineJoin.Round;
-                        g.DrawPath(halo, path);
-                    }
-                    var rect = new RectangleF(2.2f * s, 2.0f * s, 16.2f * s, 25.0f * s);
-                    using (var fill = new LinearGradientBrush(
-                        rect,
-                        Color.FromArgb(255, 38, 126, 255),
-                        Color.FromArgb(255, 245, 250, 255),
-                        LinearGradientMode.Vertical))
-                    {
-                        g.FillPath(fill, path);
-                    }
-                    using (var edge = new Pen(Color.FromArgb(190, 10, 28, 52), 1.2f * s))
-                    {
-                        edge.LineJoin = LineJoin.Round;
-                        g.DrawPath(edge, path);
-                    }
-                }
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.DrawImage(agentSource(), new Rectangle(0, 0, size.Width, size.Height));
             }
             return bmp;
         }
@@ -460,7 +512,7 @@ namespace CuaSessionHost
             /// the copy into the DIB section premultiplies explicitly (the
             /// GetHbitmap shortcut drops alpha and renders the window invisible).
             /// </summary>
-            public void Apply(Bitmap bitmap)
+            public void Apply(Bitmap bitmap, byte constantAlpha = 255)
             {
                 _size = bitmap.Size;
                 int w = bitmap.Width;
@@ -524,7 +576,7 @@ namespace CuaSessionHost
                     {
                         BlendOp = AC_SRC_OVER,
                         BlendFlags = 0,
-                        SourceConstantAlpha = 255,
+                        SourceConstantAlpha = constantAlpha,
                         AlphaFormat = AC_SRC_ALPHA
                     };
                     UpdateLayeredWindow(_hwnd, screen, ref dstPoint, ref size, mem, ref src,
