@@ -324,7 +324,10 @@ light/dark, English/Chinese, small/large dataset with known labels and a manifes
 screen content is captured. `tools\install-models.ps1`
 can instead copy a locally prepared model directory. The model root defaults to
 `%LOCALAPPDATA%\cua\models`; **cua settings → 模型 → 模型本地地址** can point it at another
-local folder, while `CUA_MODEL_DIR` still wins when set. The offline exporter
+local folder, while `CUA_MODEL_DIR` still wins when set. After a model-path change is
+saved, cua asks whether to move the existing models; **是** starts a background move
+(source is cleared after copying, destination merges and overwrites) and **否** only
+keeps the new path. The move log is `%LOCALAPPDATA%\cua\model-move.log`. The offline exporter
 `tools/dev/export_omni_onnx.py` is a development tool only; it produces the fixed
 ONNX/Burn assets from the official TorchScript/Florence weights. Florence uses a fixed B=8 graph for dense icon sets; set
 `CUA_FLORENCE_BATCH=0` to prefer the single-image graph on CPU. Florence prefers

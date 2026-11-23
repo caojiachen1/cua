@@ -17,6 +17,7 @@ use gpui::{
     Window, WindowBounds, WindowOptions,
 };
 use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
 
 const KNOWN_DENY_PROCESSES: &[&str] = &[
     "cmd",
@@ -277,6 +278,9 @@ fn save_settings(s: &Settings) -> Result<(), String> {
 
 struct SettingsView {
     cfg: Settings,
+    /// `model_dir` when this window opened. A change is the trigger for the
+    /// "move existing models too?" prompt; unrelated saves must stay quiet.
+    model_dir_at_open: String,
     status: Option<&'static str>,
     error: Option<String>,
     /// Read-only environment probes, refreshed on open and on demand. They
@@ -339,6 +343,145 @@ fn session_host_path() -> std::path::PathBuf {
         }
     }
     exe_dir().join("cua-session-host.exe")
+}
+
+// Native yes/no dialog. A plain MessageBox avoids introducing a custom GPUI
+// modal; it blocks the settings thread only while the user answers.
+#[link(name = "user32")]
+extern "system" {
+    fn MessageBoxW(
+        hwnd: *mut core::ffi::c_void,
+        text: *const u16,
+        caption: *const u16,
+        u_type: u32,
+    ) -> i32;
+}
+
+struct ModelMovePlan {
+    from: PathBuf,
+    to: PathBuf,
+    target_nonempty: bool,
+}
+
+/// Resolve the same directory the runtime will use. An explicit
+/// `CUA_MODEL_DIR` overrides the config, so changing the setting cannot move
+/// models that are actually loaded from the environment path.
+fn effective_model_dir(raw: &str) -> PathBuf {
+    if let Ok(p) = std::env::var("CUA_MODEL_DIR") {
+        let p = p.trim();
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    let raw = raw.trim();
+    if !raw.is_empty() {
+        return PathBuf::from(raw);
+    }
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("cua")
+        .join("models")
+}
+
+fn path_key(p: &Path) -> String {
+    p.to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+fn dir_has_entries(p: &Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(p) else {
+        return false;
+    };
+    rd.filter_map(Result::ok).next().is_some()
+}
+
+fn model_move_plan(before: &str, after: &str) -> Option<ModelMovePlan> {
+    let from = effective_model_dir(before);
+    let to = effective_model_dir(after);
+    if path_key(&from) == path_key(&to) || !dir_has_entries(&from) {
+        return None;
+    }
+    Some(ModelMovePlan {
+        target_nonempty: dir_has_entries(&to),
+        from,
+        to,
+    })
+}
+
+fn confirm_model_move(plan: &ModelMovePlan) -> bool {
+    const MB_YESNO: u32 = 0x0000_0004;
+    const MB_ICONQUESTION: u32 = 0x0000_0020;
+    const MB_DEFBUTTON2: u32 = 0x0000_0100;
+    const MB_TOPMOST: u32 = 0x0000_4000;
+    const IDYES: i32 = 6;
+    let mut text = format!(
+        "模型目录已修改：\n\n原目录：{}\n新目录：{}\n\n是否把现有模型搬到新目录？\n\n“是”：后台搬运并移动文件，完成后原目录会清空。\n“否”：只保存地址，不移动文件。",
+        plan.from.display(),
+        plan.to.display(),
+    );
+    if plan.target_nonempty {
+        text.push_str("\n\n目标目录已有内容，同名文件会被覆盖。");
+    }
+    let text: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    let caption: Vec<u16> = "CUA 模型目录".encode_utf16().chain(Some(0)).collect();
+    let answer = unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            caption.as_ptr(),
+            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST,
+        )
+    };
+    answer == IDYES
+}
+
+/// Start robocopy detached so the settings window stays responsive. Models can
+/// be several GB; the move must outlive the settings process.
+fn spawn_model_move(plan: &ModelMovePlan) -> Result<PathBuf, String> {
+    let robocopy = std::env::var_os("SystemRoot")
+        .map(|root| PathBuf::from(root).join("System32").join("robocopy.exe"))
+        .unwrap_or_else(|| PathBuf::from("robocopy.exe"));
+    if robocopy.is_absolute() && !robocopy.is_file() {
+        return Err("找不到 robocopy.exe，无法搬运模型".into());
+    }
+    let log = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("cua")
+        .join("model-move.log");
+    if let Some(parent) = log.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut cmd = std::process::Command::new(&robocopy);
+    cmd.arg(&plan.from)
+        .arg(&plan.to)
+        .args([
+            "/E",
+            "/MOVE",
+            "/R:2",
+            "/W:2",
+            "/MT:8",
+            "/NFL",
+            "/NDL",
+            "/NJH",
+            "/NP",
+        ])
+        .arg(format!("/LOG+:{}", log.display()))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.spawn()
+        .map(|_| log)
+        .map_err(|e| format!("启动模型搬运失败：{e}"))
 }
 
 /// Start the resident preview host so the live inspector appears immediately
@@ -689,8 +832,11 @@ enum Num {
 
 impl SettingsView {
     fn new() -> Self {
+        let cfg = Settings::load();
+        let model_dir_at_open = cfg.model_dir.clone();
         SettingsView {
-            cfg: Settings::load(),
+            cfg,
+            model_dir_at_open,
             status: None,
             error: None,
             health: run_probes(),
@@ -759,21 +905,41 @@ impl SettingsView {
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
+        let model_before = self.model_dir_at_open.clone();
         match save_settings(&self.cfg) {
             Ok(()) => {
+                self.model_dir_at_open = self.cfg.model_dir.clone();
                 self.error = None;
-                self.status = Some("已保存 — 下一次 cua 命令即生效");
+                let mut status = "已保存 — 下一次 cua 命令即生效";
+                let mut error = None;
+                if let Some(plan) = model_move_plan(&model_before, &self.cfg.model_dir) {
+                    if confirm_model_move(&plan) {
+                        match spawn_model_move(&plan) {
+                            Ok(_) => {
+                                status = "已保存 — 模型正在后台搬运";
+                            }
+                            Err(e) => {
+                                status = "已保存 — 模型搬运未启动";
+                                error = Some(e);
+                            }
+                        }
+                    } else {
+                        status = "已保存 — 未搬运模型";
+                    }
+                }
                 if self.cfg.live_inspector {
                     match ensure_preview_host() {
                         Ok(()) => {
-                            self.status = Some("已保存 — 控件查看宿主已启动");
+                            status = "已保存 — 控件查看宿主已启动";
                         }
                         Err(e) => {
-                            self.status = Some("已保存 — 控件查看宿主未启动");
-                            self.error = Some(e);
+                            status = "已保存 — 控件查看宿主未启动";
+                            error = Some(e);
                         }
                     }
                 }
+                self.status = Some(status);
+                self.error = error;
             }
             Err(e) => {
                 self.error = Some(e);
