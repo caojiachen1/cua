@@ -10,6 +10,7 @@ mod background;
 mod browser;
 mod control;
 mod control_overlay;
+mod inspector;
 mod control_tip;
 mod capture;
 mod capture_wgc;

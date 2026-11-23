@@ -109,6 +109,10 @@ struct Settings {
     /// Use the visual layout detector (YOLO/OCR "OmniParser-style" grounding)
     /// in addition to the UIA tree. Maps to `perception_layout`.
     perception_layout: bool,
+    /// On-screen inspector for the foreground window: UIA control rectangles,
+    /// plus OCR/detector rectangles when `perception_layout` is on. Maps to
+    /// `live_inspector` (default off).
+    live_inspector: bool,
     /// Preferred inference device for the visual detector.
     /// Written to config as `det_backend`.
     det_backend: DetBackend,
@@ -212,6 +216,7 @@ impl Settings {
                 .map(|t| t.clamp(1000, 300_000))
                 .unwrap_or(40_000),
             perception_layout: bool_of(&v, "perception_layout", false),
+            live_inspector: bool_of(&v, "live_inspector", false),
             det_backend: v
                 .get("det_backend")
                 .and_then(|x| x.as_str())
@@ -261,6 +266,7 @@ fn save_settings(s: &Settings) -> Result<(), String> {
     obj.insert("browser_port".into(), json!(s.browser_port));
     obj.insert("browser_timeout_ms".into(), json!(s.browser_timeout_ms));
     obj.insert("perception_layout".into(), json!(s.perception_layout));
+    obj.insert("live_inspector".into(), json!(s.live_inspector));
     obj.insert("det_backend".into(), json!(s.det_backend.as_str()));
     obj.insert("model_dir".into(), json!(s.model_dir));
     obj.insert("deny_processes".into(), json!(s.deny_processes));
@@ -333,6 +339,29 @@ fn session_host_path() -> std::path::PathBuf {
         }
     }
     exe_dir().join("cua-session-host.exe")
+}
+
+/// Start the resident preview host so the live inspector appears immediately
+/// after saving. `cua preview serve` takes over from an older host itself; a
+/// hidden console keeps the settings window clean. A missing cua.exe is not
+/// fatal — the switch is still saved and the next CLI run creates the host.
+fn ensure_preview_host() -> Result<(), String> {
+    let exe = exe_dir().join("cua.exe");
+    if !exe.is_file() {
+        return Err("找不到 cua.exe，设置已保存；下次运行 cua 时会自动启动控件查看".into());
+    }
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.args(["preview", "serve"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.spawn().map(|_| ()).map_err(|e| format!("启动控件查看宿主失败：{e}"))
 }
 
 /// Child Sessions (WTS) — the hard prerequisite for `cua session start`.
@@ -641,6 +670,7 @@ enum Toggle {
     RequireShot,
     ImportPasswords,
     PerceptionLayout,
+    LiveInspector,
 }
 
 #[derive(Clone, Copy)]
@@ -682,6 +712,7 @@ impl SettingsView {
             Toggle::RequireShot => self.cfg.require_shot_id_for_coords = !self.cfg.require_shot_id_for_coords,
             Toggle::ImportPasswords => self.cfg.browser_import_passwords = !self.cfg.browser_import_passwords,
             Toggle::PerceptionLayout => self.cfg.perception_layout = !self.cfg.perception_layout,
+            Toggle::LiveInspector => self.cfg.live_inspector = !self.cfg.live_inspector,
         }
         self.status = None;
         cx.notify();
@@ -732,6 +763,17 @@ impl SettingsView {
             Ok(()) => {
                 self.error = None;
                 self.status = Some("已保存 — 下一次 cua 命令即生效");
+                if self.cfg.live_inspector {
+                    match ensure_preview_host() {
+                        Ok(()) => {
+                            self.status = Some("已保存 — 控件查看宿主已启动");
+                        }
+                        Err(e) => {
+                            self.status = Some("已保存 — 控件查看宿主未启动");
+                            self.error = Some(e);
+                        }
+                    }
+                }
             }
             Err(e) => {
                 self.error = Some(e);
@@ -1072,6 +1114,13 @@ impl Render for SettingsView {
             "OCR/目标检测辅助定位（OmniParser 式）；关闭则只用 UIA 元素树",
             self.cfg.perception_layout,
             Toggle::PerceptionLayout,
+            cx,
+        ));
+        perception_rows = perception_rows.child(row(
+            "实时控件查看",
+            "跟随前台窗口叠加控件框：UIA 绿色；开启视觉布局后叠加 OCR/YOLO 橙色框",
+            self.cfg.live_inspector,
+            Toggle::LiveInspector,
             cx,
         ));
         // device picker: four pills, the selected one inverted
@@ -1560,6 +1609,7 @@ mod tests {
             browser_port: 9001,
             browser_timeout_ms: 25_000,
             perception_layout: true,
+            live_inspector: true,
             det_backend: DetBackend::Cuda,
             model_dir: "D:\\cua-models".into(),
             deny_processes: vec!["cmd".into(), "extra-custom".into()],
@@ -1587,6 +1637,7 @@ mod tests {
             Some(false)
         );
         assert_eq!(raw.get("perception_layout").and_then(|x| x.as_bool()), Some(true));
+        assert_eq!(raw.get("live_inspector").and_then(|x| x.as_bool()), Some(true));
         assert_eq!(raw.get("det_backend").and_then(|x| x.as_str()), Some("cuda"));
         assert_eq!(raw.get("model_dir").and_then(|x| x.as_str()), Some("D:\\cua-models"));
         let reloaded = Settings::load();

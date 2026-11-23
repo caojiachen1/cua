@@ -330,6 +330,14 @@ ONNX/Burn assets from the official TorchScript/Florence weights. Florence uses a
 `CUA_FLORENCE_BATCH=0` to prefer the single-image graph on CPU. Florence prefers
 the DirectML GPU session; ONNX Runtime CPU and tract are fallbacks.
 
+**cua settings → 感知 → 实时控件查看** is an optional click-through overlay for the
+foreground window: UIA controls are outlined in green, and when 视觉布局检测 is on,
+OCR/detector boxes from the latest perception observation are outlined in orange/red
+with their provenance in the label. The switch writes `live_inspector` (default off);
+saving it starts `cua preview serve` in the background so the overlay appears
+immediately, and turning it off hides the overlay without stopping normal pointer
+previews.
+
 OCR profiles: `paddleocr` is the default and was better on the mixed
 Chinese/English OCR benchmark; `easyocr-en-reference` is the official
 OmniParser EasyOCR English path (CRAFT + english_g2, English-only); and

@@ -1500,6 +1500,318 @@ mod host {
         }
     }
 
+    // ------------------------------------------------------- live inspector
+    // A third whole-screen layered window, independent of the pointer and the
+    // control septum. It is transparent to hit testing and never activates, so
+    // the user can inspect a foreground app without the inspector stealing
+    // focus. One canvas is created lazily the first time the switch is on.
+    struct InspectorUi {
+        hwnd: HWND,
+        mem_dc: HDC,
+        dib: HBITMAP,
+        old_bmp: HGDIOBJ,
+        bits: *mut u8,
+        bmp: *mut GpBitmap,
+        graphics: *mut GpGraphics,
+        font: *mut GpFont,
+        family: *mut GpFontFamily,
+        text_brush: *mut GpBrush,
+        label_brush: *mut GpBrush,
+        panel_brush: *mut GpBrush,
+        pens: [*mut GpPen; 5],
+        screen: (i32, i32, i32, i32),
+        visible: bool,
+    }
+
+    unsafe impl Send for InspectorUi {}
+
+    #[allow(non_snake_case)]
+    extern "system" fn inspector_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+    }
+
+    impl InspectorUi {
+        unsafe fn new(hinstance: HINSTANCE, below: HWND) -> Option<Self> {
+            let (sx, sy, w, h) = control_screen();
+            if w <= 0 || h <= 0 {
+                return None;
+            }
+            let scale = control_dpi();
+            let class_name: Vec<u16> = "cua-inspector-overlay\0".encode_utf16().collect();
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(inspector_wndproc),
+                hInstance: hinstance.into(),
+                lpszClassName: PCWSTR::from_raw(class_name.as_ptr()),
+                ..Default::default()
+            };
+            RegisterClassExW(&wc);
+            let ex = WS_EX_LAYERED
+                | WS_EX_TRANSPARENT
+                | WS_EX_TOPMOST
+                | WS_EX_NOACTIVATE
+                | WS_EX_TOOLWINDOW;
+            let hwnd = CreateWindowExW(
+                ex,
+                PCWSTR::from_raw(class_name.as_ptr()),
+                PCWSTR::null(),
+                WS_POPUP,
+                sx,
+                sy,
+                w,
+                h,
+                None,
+                None,
+                hinstance,
+                None,
+            )
+            .ok()?;
+            // Keep it below the interactive pointer canvas so the arrow is not
+            // covered by a control label when both are on screen.
+            if !below.is_invalid() {
+                let _ = SetWindowPos(
+                    hwnd,
+                    below,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+            let mut bmi = BITMAPINFO::default();
+            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = w;
+            bmi.bmiHeader.biHeight = -h;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB.0;
+            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+            let screen_dc = GetDC(HWND::default());
+            let dib = CreateDIBSection(screen_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            ReleaseDC(HWND::default(), screen_dc);
+            let old_bmp = SelectObject(mem_dc, HGDIOBJ(dib.0));
+            const PIXEL_32BPP_ARGB: i32 = 0x0026200A;
+            let mut bmp: *mut GpBitmap = std::ptr::null_mut();
+            if GdipCreateBitmapFromScan0(
+                w,
+                h,
+                w * 4,
+                PIXEL_32BPP_ARGB,
+                Some(bits as *const u8),
+                &mut bmp,
+            ) != Status(0)
+            {
+                return None;
+            }
+            let mut graphics: *mut GpGraphics = std::ptr::null_mut();
+            if GdipGetImageGraphicsContext(bmp as *mut GpImage, &mut graphics) != Status(0) {
+                return None;
+            }
+            GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
+            let name_w: Vec<u16> = "Microsoft YaHei UI\0".encode_utf16().collect();
+            let mut family: *mut GpFontFamily = std::ptr::null_mut();
+            if GdipCreateFontFamilyFromName(
+                PCWSTR::from_raw(name_w.as_ptr()),
+                std::ptr::null_mut(),
+                &mut family,
+            ) != Status(0)
+            {
+                let fb: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
+                if GdipCreateFontFamilyFromName(
+                    PCWSTR::from_raw(fb.as_ptr()),
+                    std::ptr::null_mut(),
+                    &mut family,
+                ) != Status(0)
+                {
+                    return None;
+                }
+            }
+            let mut font: *mut GpFont = std::ptr::null_mut();
+            if GdipCreateFont(family, 11.0 * scale, FontStyleRegular.0, UnitPixel, &mut font)
+                != Status(0)
+            {
+                return None;
+            }
+            let mut text_brush: *mut GpSolidFill = std::ptr::null_mut();
+            let mut label_brush: *mut GpSolidFill = std::ptr::null_mut();
+            let mut panel_brush: *mut GpSolidFill = std::ptr::null_mut();
+            if GdipCreateSolidFill(argb(255, 255, 255, 255), &mut text_brush) != Status(0)
+                || GdipCreateSolidFill(argb(205, 10, 12, 16), &mut label_brush) != Status(0)
+                || GdipCreateSolidFill(argb(225, 10, 12, 16), &mut panel_brush) != Status(0)
+            {
+                return None;
+            }
+            let colors = [
+                argb(230, 74, 222, 128),   // UIA
+                argb(235, 251, 146, 60),    // OCR
+                argb(235, 248, 113, 113),   // detector
+                argb(235, 196, 181, 253),   // fused
+                argb(220, 147, 197, 253),   // caption
+            ];
+            let mut pens: [*mut GpPen; 5] = [std::ptr::null_mut(); 5];
+            for (i, color) in colors.iter().enumerate() {
+                if GdipCreatePen1(*color, 1.6 * scale, UnitPixel, &mut pens[i]) != Status(0) {
+                    return None;
+                }
+            }
+            Some(InspectorUi {
+                hwnd,
+                mem_dc,
+                dib,
+                old_bmp,
+                bits: bits as *mut u8,
+                bmp,
+                graphics,
+                font,
+                family,
+                text_brush: text_brush as *mut GpBrush,
+                label_brush: label_brush as *mut GpBrush,
+                panel_brush: panel_brush as *mut GpBrush,
+                pens,
+                screen: (sx, sy, w, h),
+                visible: false,
+            })
+        }
+
+        unsafe fn paint(&mut self, snap: &crate::inspector::Snapshot) {
+            let w = self.screen.2 as f32;
+            let h = self.screen.3 as f32;
+            GdipGraphicsClear(self.graphics, 0);
+            // Bigger boxes first: a full-window pane must not hide the small
+            // buttons drawn later.
+            let mut rects: Vec<&crate::inspector::BoxItem> = snap.boxes.iter().collect();
+            rects.sort_by_key(|b| {
+                std::cmp::Reverse((b.rect[2] as i64).saturating_mul(b.rect[3] as i64))
+            });
+            for b in rects {
+                let x = b.rect[0] as f32 - self.screen.0 as f32;
+                let y = b.rect[1] as f32 - self.screen.1 as f32;
+                let bw = b.rect[2] as f32;
+                let bh = b.rect[3] as f32;
+                if x + bw < 0.0 || y + bh < 0.0 || x > w || y > h {
+                    continue;
+                }
+                let pen = self.pens[b.kind as usize];
+                let _ = GdipDrawRectangle(self.graphics, pen, x, y, bw, bh);
+                let label = fit_width(&b.label, 300.0);
+                if label.is_empty() {
+                    continue;
+                }
+                let mut tw: f32 = 4.0;
+                for c in label.chars() {
+                    tw += if (c as u32) > 0x2E7F { 11.0 } else { 6.0 };
+                }
+                let lw = tw.min(310.0);
+                let ly = if y >= 20.0 { y - 19.0 } else { y + bh + 2.0 };
+                let _ = GdipFillRectangle(self.graphics, self.label_brush, x, ly, lw, 18.0);
+                let rect = RectF { X: x + 4.0, Y: ly + 1.5, Width: lw - 4.0, Height: 16.0 };
+                let wide: Vec<u16> = label.encode_utf16().collect();
+                let _ = GdipDrawString(
+                    self.graphics,
+                    PCWSTR::from_raw(wide.as_ptr()),
+                    wide.len() as i32,
+                    self.font,
+                    &rect,
+                    std::ptr::null(),
+                    self.text_brush,
+                );
+            }
+            // Legend bottom-left: always says which window is being inspected
+            // and how many boxes came from each source.
+            let legend = format!("实时控件 · UIA {} · OCR/视觉 {}", snap.uia, snap.vision);
+            let title = fit_width(&snap.title, 470.0);
+            // Keep the legend clear of the Windows taskbar (typically 48–72
+            // physical px at 100–150% DPI); bottom-left above it.
+            let panel = RectF { X: 16.0, Y: h - 120.0, Width: 500.0, Height: 46.0 };
+            let _ = GdipFillRectangle(
+                self.graphics,
+                self.panel_brush,
+                panel.X,
+                panel.Y,
+                panel.Width,
+                panel.Height,
+            );
+            let text1 = RectF { X: 24.0, Y: h - 115.0, Width: 484.0, Height: 20.0 };
+            let text2 = RectF { X: 24.0, Y: h - 95.0, Width: 484.0, Height: 18.0 };
+            for (text, rect) in [(&legend, &text1), (&title, &text2)] {
+                if text.is_empty() {
+                    continue;
+                }
+                let wide: Vec<u16> = text.encode_utf16().collect();
+                let _ = GdipDrawString(
+                    self.graphics,
+                    PCWSTR::from_raw(wide.as_ptr()),
+                    wide.len() as i32,
+                    self.font,
+                    rect,
+                    std::ptr::null(),
+                    self.text_brush,
+                );
+            }
+            GdipFlush(self.graphics, FlushIntentionFlush);
+            let _ = GdiFlush();
+            let dst = POINT { x: self.screen.0, y: self.screen.1 };
+            let size = SIZE { cx: self.screen.2, cy: self.screen.3 };
+            let src = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: 0,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: 1,
+            };
+            let screen_dc = GetDC(HWND::default());
+            let _ = UpdateLayeredWindow(
+                self.hwnd,
+                screen_dc,
+                Some(&dst),
+                Some(&size),
+                self.mem_dc,
+                Some(&src),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+            ReleaseDC(HWND::default(), screen_dc);
+            if !self.visible {
+                self.visible = true;
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+
+        unsafe fn hide(&mut self) {
+            if self.visible {
+                self.visible = false;
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+        }
+
+        unsafe fn dispose(&mut self) {
+            let _ = DestroyWindow(self.hwnd);
+            GdipDeleteFont(self.font);
+            GdipDeleteFontFamily(self.family);
+            GdipDeleteBrush(self.text_brush);
+            GdipDeleteBrush(self.label_brush);
+            GdipDeleteBrush(self.panel_brush);
+            for p in self.pens.iter() {
+                GdipDeletePen(*p);
+            }
+            GdipDeleteGraphics(self.graphics);
+            GdipDisposeImage(self.bmp as *mut GpImage);
+            let _ = SelectObject(self.mem_dc, self.old_bmp);
+            let _ = DeleteObject(self.dib);
+            let _ = DeleteDC(self.mem_dc);
+            let _ = self.bits;
+        }
+    }
+
+    impl Drop for InspectorUi {
+        fn drop(&mut self) {
+            unsafe { self.dispose() }
+        }
+    }
+
     unsafe fn draw_control_text(
         graphics: *mut GpGraphics,
         font: *mut GpFont,
@@ -2030,10 +2342,30 @@ mod host {
             let mut control_failed = false;
             let mut last_control_paint = std::time::Instant::now() - Duration::from_secs(1);
             let mut last_tip_paint = std::time::Instant::now() - Duration::from_secs(1);
+            // Live inspector is separate from the control lease: it follows
+            // whichever window is foreground, not the agent's current action.
+            let (inspector_tx, inspector_rx) = mpsc::channel();
+            crate::inspector::start(inspector_tx);
+            let mut inspector_ui: Option<InspectorUi> = None;
+            let mut inspector_active = false;
             let mut quit = false;
             loop {
                 let mut got = false;
                 let mut control_got = false;
+                while let Ok(snap) = inspector_rx.try_recv() {
+                    inspector_active = snap.active;
+                    if snap.active {
+                        idle = std::time::Instant::now();
+                        if inspector_ui.is_none() {
+                            inspector_ui = InspectorUi::new(hinstance, ui.hwnd);
+                        }
+                        if let Some(canvas) = inspector_ui.as_mut() {
+                            canvas.paint(&snap);
+                        }
+                    } else if let Some(canvas) = inspector_ui.as_mut() {
+                        canvas.hide();
+                    }
+                }
                 while let Ok(v) = rx.try_recv() {
                     idle = std::time::Instant::now();
                     if v.get("phase").and_then(|p| p.as_str()) == Some("shutdown") {
@@ -2100,6 +2432,11 @@ mod host {
                     if c.screen() != wanted_screen {
                         control_ui = None;
                         control_failed = false;
+                    }
+                }
+                if let Some(c) = inspector_ui.as_ref() {
+                    if c.screen != wanted_screen {
+                        inspector_ui = None;
                     }
                 }
                 if control_state.active()
@@ -2190,11 +2527,12 @@ mod host {
                 if quit {
                     break;
                 }
-                if idle.elapsed() > Duration::from_secs(IDLE_EXIT_SECS) {
+                if idle.elapsed() > Duration::from_secs(IDLE_EXIT_SECS) && !inspector_active {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(FPS_MS));
             }
+            drop(inspector_ui);
             drop(control_ui);
             let _ = DestroyWindow(ui.hwnd);
             GdipDeleteFont(ui.font_main);
