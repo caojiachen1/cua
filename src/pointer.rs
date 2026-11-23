@@ -380,24 +380,29 @@ fn anchored_centre(rx: i32, ry: i32, rw: i32, rh: i32) -> (i32, i32) {
     (cx, cy)
 }
 
-/// Centre of the element with `index` in the cached observation for `hwnd`.
-///
-/// This is what makes a UIA preview honest: `cua click --index 12` never moves
-/// the pointer, so a dot on the window centre would be a lie. The cache is the
-/// same `elements-<hwnd>.json` the action path resolves indices against.
-///
-/// Returns None when there is no index, no cache, no matching element, or the
-/// element reports a degenerate rect (some virtualized list items do) — the
-/// caller then falls back to the window centre.
+/// Centre of the element with `index` in the observation bound to this
+/// invocation. The UIA action resolves against the same immutable observation
+/// (and, when possible, its live runtime-id element), so the preview follows
+/// the control even after the window moved. A stale legacy `elements-<hwnd>`
+/// cache is deliberately not used here: it is only the final fallback for
+/// index resolution, and it made every preview stick to the first observation.
 fn element_centre(hwnd: isize, index: Option<usize>) -> Option<(i32, i32)> {
-    let index = index? as i64;
-    let cache = crate::util::load_elements(hwnd)?;
-    centre_from_cache(&cache, index)
+    let index = index?;
+    let rect = crate::uia::rect_for_index(hwnd, index)?;
+    centre_from_rect(rect)
 }
 
-/// Pure part of `element_centre`: find `index` in a cached element array and
-/// return its rect centre. Split out so it can be tested without touching the
-/// on-disk cache.
+fn centre_from_rect(rect: [i32; 4]) -> Option<(i32, i32)> {
+    let [x, y, w, h] = rect;
+    // a zero/negative extent means UIA could not measure the element
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    Some(anchored_centre(x, y, w, h))
+}
+
+/// Pure part of `element_centre`, retained for the regression tests.
+#[cfg(test)]
 fn centre_from_cache(cache: &Value, index: i64) -> Option<(i32, i32)> {
     let arr = cache.as_array()?;
     let node = arr
@@ -407,13 +412,13 @@ fn centre_from_cache(cache: &Value, index: i64) -> Option<(i32, i32)> {
     if r.len() < 4 {
         return None;
     }
-    let (x, y) = (r[0].as_i64()? as i32, r[1].as_i64()? as i32);
-    let (w, h) = (r[2].as_i64()? as i32, r[3].as_i64()? as i32);
-    // a zero/negative extent means UIA could not measure the element
-    if w <= 0 || h <= 0 {
-        return None;
-    }
-    Some(anchored_centre(x, y, w, h))
+    let rect = [
+        r[0].as_i64()? as i32,
+        r[1].as_i64()? as i32,
+        r[2].as_i64()? as i32,
+        r[3].as_i64()? as i32,
+    ];
+    centre_from_rect(rect)
 }
 
 #[cfg(test)]
@@ -563,23 +568,23 @@ pub fn pre_spec(cmd: &crate::Cmd) -> Option<Spec> {
                 post_xy: None,
             })
         }
-        Cmd::Type { text, window, sandbox, background, .. } if !*sandbox => {
+        Cmd::Type { text, window, index, sandbox, background, .. } if !*sandbox => {
             let (x, y) = if window.is_none() { fg().map(|(a, b)| (Some(a), Some(b))).unwrap_or((None, None)) } else { (None, None) };
             Some(Spec {
                 phase: "pre",
                 verb: "输入",
-                tag: if *background { "消息" } else { "键鼠" },
+                tag: if *background { "消息" } else if index.is_some() { "UIA" } else { "键鼠" },
                 detail: format!("{} ({})", window.clone().unwrap_or_default(), text.chars().count()).chars().take(44).collect(),
                 x,
                 y,
                 click: false,
                 ok: None,
                 window_sel: window.clone(),
-                index: None,
+                index: *index,
                 post_xy: None,
             })
         }
-        Cmd::SetValue { window, clear, sandbox, .. } if !*sandbox => Some(Spec {
+        Cmd::SetValue { window, index, clear, sandbox, .. } if !*sandbox => Some(Spec {
             phase: "pre",
             verb: if *clear { "清空" } else { "输入" },
             tag: "UIA",
@@ -589,7 +594,7 @@ pub fn pre_spec(cmd: &crate::Cmd) -> Option<Spec> {
             click: false,
             ok: None,
             window_sel: Some(window.clone()),
-                index: None,
+            index: Some(*index),
             post_xy: None,
         }),
         Cmd::Toggle { window, index, sandbox, .. } if !*sandbox => Some(Spec { phase: "pre", verb: "切换", tag: "UIA", detail: d(&Some(window.clone()), None, None), x: None, y: None, click: false, ok: None, window_sel: Some(window.clone()), index: Some(*index), post_xy: None }),
@@ -601,8 +606,19 @@ pub fn pre_spec(cmd: &crate::Cmd) -> Option<Spec> {
         Cmd::SetRange { window, index, sandbox, .. } if !*sandbox => Some(Spec { phase: "pre", verb: "设值", tag: "UIA", detail: d(&Some(window.clone()), None, None), x: None, y: None, click: false, ok: None, window_sel: Some(window.clone()), index: Some(*index), post_xy: None }),
         Cmd::ScrollItem { window, index, sandbox, .. } if !*sandbox => Some(Spec { phase: "pre", verb: "滚动到", tag: "UIA", detail: d(&Some(window.clone()), None, None), x: None, y: None, click: false, ok: None, window_sel: Some(window.clone()), index: Some(*index), post_xy: None }),
         Cmd::Realize { window, index, .. } => Some(Spec { phase: "pre", verb: "展开", tag: "UIA", detail: d(&Some(window.clone()), None, None), x: None, y: None, click: false, ok: None, window_sel: Some(window.clone()), index: Some(*index), post_xy: None }),
-        Cmd::Grid { window, row, col, invoke, .. } if *invoke && row.is_some() && col.is_some() => Some(Spec { phase: "pre", verb: "选中", tag: "UIA", detail: d(&Some(window.clone()), None, None), x: None, y: None, click: false, ok: None, window_sel: Some(window.clone()), index: None, post_xy: None }),
-        Cmd::Transform { window, move_to, size, zoom, .. } if move_to.is_some() || size.is_some() || zoom.is_some() => Some(Spec { phase: "pre", verb: "变换", tag: "UIA", detail: d(&Some(window.clone()), None, None), x: None, y: None, click: false, ok: None, window_sel: Some(window.clone()), index: None, post_xy: None }),
+        Cmd::Grid { window, index, row, col, invoke, .. } if *invoke && row.is_some() && col.is_some() => {
+            // A grid cell is not addressable by index: resolve (row, col)
+            // through the same UIA GridPattern the action uses so the preview
+            // lands on the cell's live rect, not the grid/window centre.
+            let (x, y) = crate::win::resolve_window(window)
+                .ok()
+                .and_then(|hwnd| crate::uia::grid_cell_rect(hwnd.0 as isize, *index, row.unwrap(), col.unwrap()))
+                .and_then(centre_from_rect)
+                .map(|(cx, cy)| (Some(cx), Some(cy)))
+                .unwrap_or((None, None));
+            Some(Spec { phase: "pre", verb: "选中", tag: "UIA", detail: d(&Some(window.clone()), None, None), x, y, click: false, ok: None, window_sel: Some(window.clone()), index: Some(*index), post_xy: None })
+        }
+        Cmd::Transform { window, index, move_to, size, zoom, .. } if move_to.is_some() || size.is_some() || zoom.is_some() => Some(Spec { phase: "pre", verb: "变换", tag: "UIA", detail: d(&Some(window.clone()), None, None), x: None, y: None, click: false, ok: None, window_sel: Some(window.clone()), index: Some(*index), post_xy: None }),
         // window management: real desktop changes, but never the pointer
         Cmd::Close { window, .. } => Some(Spec { phase: "pre", verb: "关闭", tag: "窗口", detail: d(&Some(window.clone()), None, None), x: None, y: None, click: false, ok: None, window_sel: Some(window.clone()), index: None, post_xy: None }),
         Cmd::Activate { window, .. } => Some(Spec { phase: "pre", verb: "激活", tag: "窗口", detail: d(&Some(window.clone()), None, None), x: None, y: None, click: false, ok: None, window_sel: Some(window.clone()), index: None, post_xy: None }),
@@ -654,7 +670,7 @@ pub fn post_from(pre: &Spec, ok: bool) -> Spec {
         click: pre.click,
         ok: Some(ok),
         window_sel: pre.window_sel.clone(),
-                index: None,
+        index: pre.index,
         post_xy: None,
     }
 }
@@ -714,6 +730,8 @@ mod host {
         GpSolidFill, Status, FontStyleRegular, GdiplusStartupOutput, GpImage, GpBitmap,
         GpFont, GpFontFamily, GpGraphics, GpPen, RectF, SmoothingModeAntiAlias, UnitPixel,
         GdipCreatePath, GdipAddPathArc, GdipClosePathFigure, GdipDrawPath, GdipDeletePath,
+        GdipAddPathPolygon, GdipCreateLineBrushFromRect,
+        LinearGradientModeVertical, WrapModeTile, GpLineGradient, PointF,
         GdipCreateStringFormat, GdipDeleteStringFormat, GdipSetStringFormatAlign,
         GdipSetStringFormatLineAlign, FillModeAlternate, GpPath, GpStringFormat,
         StringAlignment, StringAlignmentCenter, StringAlignmentNear,
@@ -992,6 +1010,9 @@ mod host {
         bubble_brush: *mut GpBrush,
         text_brush: *mut GpBrush,
         dim_brush: *mut GpBrush,
+        /// New default: agent-style gradient arrow. `classic` is kept as the
+        /// archived dot-and-bubble fallback (`CUA_CURSOR_STYLE=classic`).
+        agent_cursor: bool,
     }
 
     unsafe impl Send for Ui {}
@@ -1474,6 +1495,17 @@ mod host {
         );
     }
 
+    fn use_agent_cursor() -> bool {
+        if let Ok(v) = std::env::var("CUA_CURSOR_STYLE") {
+            return !v.eq_ignore_ascii_case("classic");
+        }
+        let cfg = crate::util::load_config_json();
+        !cfg.get("pointer_cursor_style")
+            .and_then(|v| v.as_str())
+            .map(|v| v.eq_ignore_ascii_case("classic"))
+            .unwrap_or(false)
+    }
+
     unsafe fn create_ui(hinstance: HINSTANCE, gdi_token: &mut usize) -> Option<Ui> {
         // GDI+ must be initialised before any Gdip* call — missing this is
         // why the first build failed with "window/GDI+ init failed"
@@ -1593,6 +1625,7 @@ mod host {
             bubble_brush,
             text_brush,
             dim_brush,
+            agent_cursor: use_agent_cursor(),
         })
     }
 
@@ -1615,8 +1648,8 @@ mod host {
         // bubble: right of the dot when it fits, otherwise flipped to the left;
         // above the dot unless that would leave the window
         let bx = {
-            let right = dot.0 as f32 + 16.0;
-            let left = dot.0 as f32 - 16.0 - BUBBLE_W;
+            let right = dot.0 as f32 + if ui.agent_cursor { 26.0 } else { 16.0 };
+            let left = dot.0 as f32 - if ui.agent_cursor { 26.0 } else { 16.0 } - BUBBLE_W;
             if right + BUBBLE_W <= (WINDOW_W - 4) as f32 {
                 right
             } else {
@@ -1657,16 +1690,13 @@ mod host {
         let _ = GdipDrawString(ui.graphics, PCWSTR::from_raw(w1.as_ptr()), (w1.len() - 1) as i32, ui.font_main, &r1, std::ptr::null(), ui.text_brush);
         let r2 = RectF { X: bx + 14.0, Y: by + 31.0, Width: BUBBLE_W - 24.0, Height: 20.0 };
         let _ = GdipDrawString(ui.graphics, PCWSTR::from_raw(w2.as_ptr()), (w2.len() - 1) as i32, ui.font_dim, &r2, std::ptr::null(), ui.dim_brush);
-        // dot + white border
-        let mut fill: *mut GpSolidFill = std::ptr::null_mut();
-        if GdipCreateSolidFill(dot_c, &mut fill) == Status(0) {
-            let _ = GdipFillEllipse(ui.graphics, fill as *mut GpBrush, (dot.0 as f32) - DOT_R, (dot.1 as f32) - DOT_R, DOT_R * 2.0, DOT_R * 2.0);
-            GdipDeleteBrush(fill as *mut GpBrush);
-        }
-        let mut bpen: *mut GpPen = std::ptr::null_mut();
-        if GdipCreatePen1(argb(255, 255, 255, 255), 2.0, UnitPixel, &mut bpen) == Status(0) {
-            let _ = GdipDrawEllipse(ui.graphics, bpen, (dot.0 as f32) - DOT_R, (dot.1 as f32) - DOT_R, DOT_R * 2.0, DOT_R * 2.0);
-            GdipDeletePen(bpen);
+        // The new cursor is a agent-style blue-to-white arrow. The old dot is
+        // retained verbatim as the archived fallback; it is used when the
+        // classic style is selected or when a GDI+ path allocation fails.
+        if ui.agent_cursor && draw_agent_arrow(ui, dot) {
+            // arrow drawn; bubble + ripple below are shared by both styles
+        } else {
+            draw_classic_dot(ui, dot, dot_c);
         }
         // success ripple
         if state.phase == "post" && state.ok != Some(false) && state.click {
@@ -1682,6 +1712,81 @@ mod host {
         // GDI+ renders lazily — without the flush, ULW reads the freshly-cleared
         // (all-zero) pixels and the overlay stays invisible forever
         GdipFlush(ui.graphics, FlushIntentionFlush);
+    }
+
+    /// Archived cursor: the original colored dot. Keep this path intact so the
+    /// new visual can fall back without losing the preview feature.
+    unsafe fn draw_classic_dot(ui: &Ui, dot: (i32, i32), dot_c: u32) {
+        let mut fill: *mut GpSolidFill = std::ptr::null_mut();
+        if GdipCreateSolidFill(dot_c, &mut fill) == Status(0) {
+            let _ = GdipFillEllipse(ui.graphics, fill as *mut GpBrush, (dot.0 as f32) - DOT_R, (dot.1 as f32) - DOT_R, DOT_R * 2.0, DOT_R * 2.0);
+            GdipDeleteBrush(fill as *mut GpBrush);
+        }
+        let mut bpen: *mut GpPen = std::ptr::null_mut();
+        if GdipCreatePen1(argb(255, 255, 255, 255), 2.0, UnitPixel, &mut bpen) == Status(0) {
+            let _ = GdipDrawEllipse(ui.graphics, bpen, (dot.0 as f32) - DOT_R, (dot.1 as f32) - DOT_R, DOT_R * 2.0, DOT_R * 2.0);
+            GdipDeletePen(bpen);
+        }
+    }
+
+    /// agent-style gradient arrow. The tip is exactly at `dot`; the path is
+    /// the same silhouette as the viewer's archived arrow, with a blue-to-white
+    /// fill and a soft blue halo.
+    unsafe fn draw_agent_arrow(ui: &Ui, dot: (i32, i32)) -> bool {
+        let s = 1.1f32;
+        let ox = dot.0 as f32 - 2.2 * s;
+        let oy = dot.1 as f32 - 2.0 * s;
+        let pts = [
+            PointF { X: ox + 2.2 * s,  Y: oy + 2.0 * s },
+            PointF { X: ox + 2.2 * s,  Y: oy + 22.0 * s },
+            PointF { X: ox + 7.0 * s,  Y: oy + 17.6 * s },
+            PointF { X: ox + 11.2 * s, Y: oy + 27.0 * s },
+            PointF { X: ox + 15.0 * s, Y: oy + 25.4 * s },
+            PointF { X: ox + 10.9 * s, Y: oy + 16.2 * s },
+            PointF { X: ox + 18.4 * s, Y: oy + 15.4 * s },
+        ];
+        let mut path: *mut GpPath = std::ptr::null_mut();
+        if GdipCreatePath(FillModeAlternate, &mut path) != Status(0) {
+            return false;
+        }
+        let _ = GdipAddPathPolygon(path, pts.as_ptr(), pts.len() as i32);
+        let _ = GdipClosePathFigure(path);
+
+        // soft blue halo around the silhouette
+        let mut glow: *mut GpPen = std::ptr::null_mut();
+        if GdipCreatePen1(argb(72, 96, 185, 255), 6.0 * s, UnitPixel, &mut glow) == Status(0) {
+            let _ = GdipDrawPath(ui.graphics, glow, path);
+            GdipDeletePen(glow);
+        }
+
+        let rect = RectF {
+            X: ox + 2.2 * s,
+            Y: oy + 2.0 * s,
+            Width: 16.2 * s,
+            Height: 25.0 * s,
+        };
+        let mut grad: *mut GpLineGradient = std::ptr::null_mut();
+        if GdipCreateLineBrushFromRect(
+            &rect,
+            argb(255, 38, 126, 255),
+            argb(255, 245, 250, 255),
+            LinearGradientModeVertical,
+            WrapModeTile,
+            &mut grad,
+        ) != Status(0) {
+            GdipDeletePath(path);
+            return false;
+        }
+        let _ = GdipFillPath(ui.graphics, grad as *mut GpBrush, path);
+        GdipDeleteBrush(grad as *mut GpBrush);
+
+        let mut edge: *mut GpPen = std::ptr::null_mut();
+        if GdipCreatePen1(argb(190, 10, 28, 52), 1.2 * s, UnitPixel, &mut edge) == Status(0) {
+            let _ = GdipDrawPath(ui.graphics, edge, path);
+            GdipDeletePen(edge);
+        }
+        GdipDeletePath(path);
+        true
     }
 
     unsafe fn paint(hwnd: HWND, ui: &Ui, state: &mut HostState, alpha: u8) {

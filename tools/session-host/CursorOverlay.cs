@@ -32,6 +32,11 @@ namespace CuaSessionHost
         private const int GlideMs = 180;
         private const int RippleMs = 360;
         private const int IdleHideMs = 8000;
+        // CUA_CURSOR_STYLE=classic keeps the archived white arrow as a fallback.
+        // The default is the agent-style blue-to-white arrow.
+        private static readonly bool UseClassicCursor = string.Equals(
+            Environment.GetEnvironmentVariable("CUA_CURSOR_STYLE"),
+            "classic", StringComparison.OrdinalIgnoreCase);
         // the art is drawn with a glow margin; a real Windows arrow is about
         // 12x19 at 100%, so shrink the sprite to sit naturally on the RDP
         // picture instead of covering two icons at 150%
@@ -273,6 +278,66 @@ namespace CuaSessionHost
         // ---------------------------------------------------------------- art
 
         private static Bitmap DrawCursor(Size size, float scale)
+        {
+            if (!UseClassicCursor)
+            {
+                try { return DrawagentArrow(size, scale); }
+                catch { /* archived fallback below */ }
+            }
+            return DrawClassicCursor(size, scale);
+        }
+
+        // agent-style blue-to-white arrow. The silhouette is shared with the
+        // archived sprite; only the fill and edge treatment changed.
+        private static Bitmap DrawagentArrow(Size size, float scale)
+        {
+            var bmp = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppArgb);
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.Clear(Color.Transparent);
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                float s = scale;
+                var pts = new[]
+                {
+                    new PointF(2.2f * s, 2.0f * s),
+                    new PointF(2.2f * s, 22.0f * s),
+                    new PointF(7.0f * s, 17.6f * s),
+                    new PointF(11.2f * s, 27.0f * s),
+                    new PointF(15.0f * s, 25.4f * s),
+                    new PointF(10.9f * s, 16.2f * s),
+                    new PointF(18.4f * s, 15.4f * s),
+                };
+                using (var path = new GraphicsPath())
+                {
+                    path.AddPolygon(pts);
+                    using (var halo = new Pen(Color.FromArgb(72, 96, 185, 255), 6.0f * s))
+                    {
+                        halo.LineJoin = LineJoin.Round;
+                        g.DrawPath(halo, path);
+                    }
+                    var rect = new RectangleF(2.2f * s, 2.0f * s, 16.2f * s, 25.0f * s);
+                    using (var fill = new LinearGradientBrush(
+                        rect,
+                        Color.FromArgb(255, 38, 126, 255),
+                        Color.FromArgb(255, 245, 250, 255),
+                        LinearGradientMode.Vertical))
+                    {
+                        g.FillPath(fill, path);
+                    }
+                    using (var edge = new Pen(Color.FromArgb(190, 10, 28, 52), 1.2f * s))
+                    {
+                        edge.LineJoin = LineJoin.Round;
+                        g.DrawPath(edge, path);
+                    }
+                }
+            }
+            return bmp;
+        }
+
+        // Archived classic cursor: kept as the fallback.
+        // reference for the silhouette. Do not delete.
+        private static Bitmap DrawClassicCursor(Size size, float scale)
         {
             var bmp = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppArgb);
             using (var g = Graphics.FromImage(bmp))

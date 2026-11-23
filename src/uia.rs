@@ -745,6 +745,70 @@ pub fn element_center(hwnd: HWND, rid: &[i32]) -> Result<([i32; 4], (i32, i32), 
     Ok((rect, (rect[0] + rect[2] / 2, rect[1] + rect[3] / 2), name))
 }
 
+/// Resolve the live on-screen rect for an index in the observation bound to
+/// this invocation. Pointer previews are emitted before the action, so a stale
+/// cached rect would park the AI cursor on an older position (or the window
+/// centre) while the UIA action itself targets the current control.
+pub fn rect_for_index(hwnd: isize, index: usize) -> Option<[i32; 4]> {
+    let nodes = crate::util::load_observation_nodes(hwnd)?;
+    let node = nodes.as_array()?.iter().find(|n| {
+        n.get("i").and_then(|v| v.as_u64()) == Some(index as u64)
+    })?;
+    let cached = node.get("rect").and_then(rect_from_value);
+    let rid: Vec<i32> = node
+        .get("rid")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_i64().map(|n| n as i32)).collect())
+        .unwrap_or_default();
+    if !rid.is_empty() {
+        if let Ok(el) = find_by_rid(HWND(hwnd as _), &rid) {
+            if let Ok(r) = el.get_bounding_rectangle() {
+                let live = rect_of(&r);
+                if live[2] > 0 && live[3] > 0 {
+                    return Some(live);
+                }
+            }
+        }
+    }
+    cached
+}
+
+/// Live rect of one cell in the grid addressed by `index`. The action path
+/// resolves cells through GridPattern rather than by node index, so the
+/// preview must do the same or it would anchor to the grid/window centre.
+pub fn grid_cell_rect(hwnd: isize, index: usize, row: i32, col: i32) -> Option<[i32; 4]> {
+    let nodes = crate::util::load_observation_nodes(hwnd)?;
+    let node = nodes.as_array()?.iter().find(|n| {
+        n.get("i").and_then(|v| v.as_u64()) == Some(index as u64)
+    })?;
+    let rid: Vec<i32> = node
+        .get("rid")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_i64().map(|n| n as i32)).collect())
+        .unwrap_or_default();
+    if rid.is_empty() {
+        return None;
+    }
+    let el = find_by_rid(HWND(hwnd as _), &rid).ok()?;
+    let grid = el.get_pattern::<UIGridPattern>().ok()?;
+    let cell = grid.get_item(row, col).ok()?;
+    let rect = rect_of(&cell.get_bounding_rectangle().ok()?);
+    (rect[2] > 0 && rect[3] > 0).then_some(rect)
+}
+
+fn rect_from_value(v: &serde_json::Value) -> Option<[i32; 4]> {
+    let a = v.as_array()?;
+    if a.len() < 4 {
+        return None;
+    }
+    Some([
+        a[0].as_i64()? as i32,
+        a[1].as_i64()? as i32,
+        a[2].as_i64()? as i32,
+        a[3].as_i64()? as i32,
+    ])
+}
+
 pub fn find_by_rid(hwnd: HWND, rid: &[i32]) -> Result<UIElement> {
     if let Ok(el) = locate_rid(hwnd, rid) {
         return Ok(el);
