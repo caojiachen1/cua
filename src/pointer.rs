@@ -732,6 +732,8 @@ pub fn serve() -> i32 {
 
 #[cfg(windows)]
 pub(crate) use host::INTERRUPT_PENDING;
+#[cfg(windows)]
+pub(crate) use host::control_area;
 
 #[cfg(windows)]
 mod host {
@@ -739,9 +741,10 @@ mod host {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
     use windows::Win32::Graphics::Gdi::{
-        CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
-        SelectObject, HDC, HBITMAP, HGDIOBJ, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-        DIB_RGB_COLORS, BLENDFUNCTION, GdiFlush, GetDeviceCaps, LOGPIXELSX,
+        CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW,
+        MonitorFromPoint, ReleaseDC, SelectObject, HDC, HBITMAP, HGDIOBJ, BITMAPINFO,
+        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, BLENDFUNCTION, GdiFlush, GetDeviceCaps,
+        LOGPIXELSX, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
     };
     use windows::Win32::Graphics::GdiPlus::{
         GdipCreateBitmapFromScan0, GdipCreateFont, GdipCreateFontFamilyFromName,
@@ -843,6 +846,27 @@ mod host {
         }
     }
 
+    /// Primary monitor work area: the screen minus the taskbar / appbars.
+    /// The control frame must stay inside this rectangle, otherwise its bottom
+    /// edge is drawn under the taskbar even though every layer is topmost.
+    pub(crate) fn control_area() -> (i32, i32, i32, i32) {
+        unsafe {
+            let pt = POINT { x: 0, y: 0 };
+            let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(mon, &mut info).as_bool() {
+                let r = info.rcWork;
+                let w = (r.right - r.left).max(1);
+                let h = (r.bottom - r.top).max(1);
+                return (r.left, r.top, w, h);
+            }
+            control_screen()
+        }
+    }
+
     fn control_dpi() -> f32 {
         unsafe {
             let dc = GetDC(HWND::default());
@@ -868,6 +892,12 @@ mod host {
                 state.interrupted = false;
             }
         } else {
+            // Already idle: a read-only command still calls end(), and
+            // restarting the tail here made every state/screenshot/wait
+            // command light a stale frame for another 700 ms.
+            if !was_active {
+                return;
+            }
             // release: a short tail prevents a strobe between back-to-back
             // actions, but a user interrupt keeps its status readable longer
             let tail = if state.interrupted {
@@ -2427,9 +2457,10 @@ mod host {
 
                 // (re)build the full-screen surface lazily and after a display
                 // mode / resolution change; the DIB dimensions are physical px.
+                let wanted_control = control_area();
                 let wanted_screen = control_screen();
                 if let Some(c) = control_ui.as_ref() {
-                    if c.screen() != wanted_screen {
+                    if c.screen() != wanted_control {
                         control_ui = None;
                         control_failed = false;
                     }

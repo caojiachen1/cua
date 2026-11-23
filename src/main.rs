@@ -1381,11 +1381,6 @@ fn dispatch(cmd: Cmd) -> i32 {
     if !in_child {
         if let Some(spec) = &pv {
             control::begin(spec.verb, &spec.detail);
-        } else if matches!(&cmd, Cmd::State { .. } | Cmd::Shot { .. } | Cmd::Wait { .. }) {
-            // Observation and waiting are part of the same control burst even
-            // though they have no pointer packet. Renew the lease so the centre
-            // tip does not disappear while the agent is thinking.
-            control::begin("观察", "");
         }
     }
     let pre_emit = pv.as_ref().map(|spec| pointer::emit(spec.clone()));
@@ -1611,12 +1606,13 @@ fn dispatch(cmd: Cmd) -> i32 {
             1
         }
     };
-    // Do not release the control overlay here: the CLI is one command per
-    // process, and the agent usually thinks for a moment between actions.
-    // The host uses a 12 s lease renewed by every command, so the border and
-    // the centre tip stay readable across the whole control burst and fade
-    // out on their own after the agent stops. A click-interrupt release is
-    // handled above before the next command.
+    // Release the control overlay when this command is done. The host keeps
+    // a 700 ms tail so a fast sequence does not strobe, but a frame left on
+    // screen after the command no longer means "the agent is controlling".
+    // Read-only commands never armed it in the first place.
+    if !in_child {
+        control::end();
+    }
     if let Some(spec) = &pv {
         // settle the pre packet first (fast actions would otherwise exit
         // before the pre thread's send ran), then the post synchronously —

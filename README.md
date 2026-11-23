@@ -465,7 +465,11 @@ automation never interrupts itself. The capsule body is click-through (`WS_EX_TR
 instead of falling through, and the low-level hook records button presses on mouse-down so a
 mouse-up after the paused pill moves under the cursor cannot turn a stop into a resume. The border
 depth and highlight width scale with monitor DPI and screen width, and the hook runs on its own
-message thread so pointer input is never serialized behind the overlay renderer.
+message thread so pointer input is never serialized behind the overlay renderer. The frame is
+action-scoped and truthful: `state`/`shot`/`wait` do not arm it, every CLI control command and
+every Python host mutation releases it with a 700 ms anti-strobe tail, and it is laid out against
+the primary monitor's work area (then re-stacked above the taskbar) so an auto-hidden taskbar or
+bottom app bar cannot cover the bottom rim.
 
 ## Known limits
 

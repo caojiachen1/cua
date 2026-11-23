@@ -40,7 +40,8 @@ use windows::Win32::Graphics::GdiPlus::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassExW, SetLayeredWindowAttributes,
     SetWindowPos, ShowWindow, UpdateLayeredWindow, HWND_TOPMOST, LWA_ALPHA, SWP_NOACTIVATE,
-    SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_ERASEBKGND,
+    WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEACTIVATE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -324,6 +325,14 @@ impl TipWindow {
         } else {
             self.place_hit(None, false);
             let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+    }
+
+    pub(crate) unsafe fn raise(&self) {
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+        if !self.hit_hwnd.0.is_null() {
+            let _ = SetWindowPos(self.hit_hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
         }
     }
 

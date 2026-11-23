@@ -33,12 +33,12 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetMessageW, GetSystemMetrics, PeekMessageW, PostThreadMessageW, RegisterClassExW,
+    GetMessageW, HWND_TOPMOST, PeekMessageW, PostThreadMessageW, RegisterClassExW,
     SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx,
     UpdateLayeredWindow, HHOOK, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, SW_HIDE,
     SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, ULW_ALPHA, WH_MOUSE_LL,
     WM_APP, WM_LBUTTONDOWN, WM_QUIT, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, SM_CXSCREEN, SM_CYSCREEN,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const CLASS_NAME: &str = "cua-control-overlay-v2\0";
@@ -75,7 +75,10 @@ pub(crate) struct ControlOverlay {
 
 impl ControlOverlay {
     pub(crate) fn new(hinstance: HINSTANCE, below: HWND) -> Option<Self> {
-        let (sx, sy, w, h) = control_screen();
+        // Work area, not the raw screen: a taskbar sits on top of every
+        // WS_EX_TOPMOST overlay here, so drawing the bottom rim at
+        // SM_CYSCREEN hid it completely behind the taskbar.
+        let (sx, sy, w, h) = crate::pointer::control_area();
         if w <= 0 || h <= 0 {
             return None;
         }
@@ -99,6 +102,30 @@ impl ControlOverlay {
                 return None;
             }
         };
+
+        // The taskbar is topmost too, and when it is auto-hidden it rises
+        // over any topmost band that was inserted below an older topmost
+        // window. Re-stack explicitly: frame above taskbar, pointer canvas
+        // above frame, tip above both.
+        if let Some(b) = border.as_ref() {
+            unsafe { b.raise_above_taskbar(); }
+        }
+        if !below.is_invalid() {
+            unsafe {
+                let _ = SetWindowPos(
+                    below,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
+        if let Some(t) = tip.as_ref() {
+            unsafe { t.raise(); }
+        }
 
         Some(ControlOverlay {
             border,
@@ -168,10 +195,6 @@ impl Drop for ControlOverlay {
     fn drop(&mut self) {
         self.hook = None;
     }
-}
-
-fn control_screen() -> (i32, i32, i32, i32) {
-    unsafe { (0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) }
 }
 
 fn control_scale() -> f32 {
@@ -408,7 +431,6 @@ impl Mask {
         }
         Mask { tint, haze, rim, w: w as usize, h: h as usize }
     }
-
     unsafe fn composite(
         &self,
         bits: *mut u8,
@@ -519,6 +541,20 @@ impl BorderLayers {
     unsafe fn set_visible(&mut self, visible: bool) {
         for layer in &mut self.layers {
             layer.set_visible(visible);
+        }
+    }
+
+    unsafe fn raise_above_taskbar(&self) {
+        for layer in &self.layers {
+            let _ = SetWindowPos(
+                layer.hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
         }
     }
 

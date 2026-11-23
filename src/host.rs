@@ -342,6 +342,35 @@ struct Host {
     state: HostState,
 }
 
+/// Ops that change focus, text, selection, window state or inject input.
+/// Reads, screenshots, observation and `ping` must not light the frame: the
+/// frame means "this process is actively controlling the machine".
+fn is_control_op(op: &str) -> bool {
+    matches!(
+        op,
+        "click"
+            | "type"
+            | "key"
+            | "activate"
+            | "scroll"
+            | "drag"
+            | "set_value"
+            | "toggle"
+            | "select"
+            | "select_add"
+            | "select_remove"
+            | "expand"
+            | "collapse"
+            | "set_range"
+            | "hover"
+            | "minimize"
+            | "maximize"
+            | "restore"
+            | "resize"
+            | "close"
+    )
+}
+
 fn serve(pipe: Option<String>, token: Option<String>) -> Result<i32> {
     crate::win::dpi_aware();
     let pipe = pipe.filter(|s| !s.trim().is_empty()).unwrap_or_else(new_pipe_name);
@@ -401,36 +430,50 @@ fn serve(pipe: Option<String>, token: Option<String>) -> Result<i32> {
 impl Host {
     fn handle(&mut self, request: &Value) -> Result<Value> {
         let op = request.get("op").and_then(Value::as_str).unwrap_or("ping");
-        match op {
-            "ping" => Ok(json!({"ok": true, "pid": std::process::id()})),
-            "observe" => self.observe(request),
-            "screenshot" => self.screenshot(request),
-            "windows" => Ok(json!({"ok": true, "windows": self.windows()})),
-            "foreground" => self.foreground(),
-            "click" => self.click(request),
-            "type" => self.type_text(request),
-            "key" => self.key(request),
-            "activate" => self.activate(request),
-            "scroll" => self.scroll(request),
-            "drag" => self.drag(request),
-            "set_value" => self.set_value(request),
-            "get_value" => self.get_value(request),
-            "toggle" => self.toggle(request),
-            "select" => self.select(request),
-            "select_add" => self.select_many(request, true),
-            "select_remove" => self.select_many(request, false),
-            "expand" => self.expand(request),
-            "collapse" => self.collapse(request),
-            "set_range" => self.set_range(request),
-            "get_range" => self.get_range(request),
-            "hover" => self.hover(request),
-            "minimize" | "maximize" | "restore" => self.window_state(request, op),
-            "resize" => self.resize(request),
-            "close" => self.close(request),
-            "browser" => self.browser(request),
-            "stop" => Ok(json!({"ok": true, "stopping": true})),
-            other => bail!("unknown op: {other}"),
+        // The resident host is the Python SDK's actuator. It bypasses
+        // `cua`'s CLI dispatch, so without this every SDK click ran with no
+        // control frame at all. Hold the frame for the mutation, then release
+        // it with the same short tail the CLI uses; reads never light it.
+        let control = is_control_op(op);
+        if control {
+            crate::control::begin("控制", op);
         }
+        let result = (|| -> Result<Value> {
+            match op {
+                "ping" => Ok(json!({"ok": true, "pid": std::process::id()})),
+                "observe" => self.observe(request),
+                "screenshot" => self.screenshot(request),
+                "windows" => Ok(json!({"ok": true, "windows": self.windows()})),
+                "foreground" => self.foreground(),
+                "click" => self.click(request),
+                "type" => self.type_text(request),
+                "key" => self.key(request),
+                "activate" => self.activate(request),
+                "scroll" => self.scroll(request),
+                "drag" => self.drag(request),
+                "set_value" => self.set_value(request),
+                "get_value" => self.get_value(request),
+                "toggle" => self.toggle(request),
+                "select" => self.select(request),
+                "select_add" => self.select_many(request, true),
+                "select_remove" => self.select_many(request, false),
+                "expand" => self.expand(request),
+                "collapse" => self.collapse(request),
+                "set_range" => self.set_range(request),
+                "get_range" => self.get_range(request),
+                "hover" => self.hover(request),
+                "minimize" | "maximize" | "restore" => self.window_state(request, op),
+                "resize" => self.resize(request),
+                "close" => self.close(request),
+                "browser" => self.browser(request),
+                "stop" => Ok(json!({"ok": true, "stopping": true})),
+                other => bail!("unknown op: {other}"),
+            }
+        })();
+        if control {
+            crate::control::end();
+        }
+        result
     }
 
     fn observe(&mut self, request: &Value) -> Result<Value> {
