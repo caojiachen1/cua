@@ -103,7 +103,51 @@ opts out). Every command accepts `--observation-id <id>` to resolve `--index` ag
 immutable snapshot — a wrong id fails instead of silently re-observing. Screenshots report a
 graded `status` (`captured` / `suspected_black` / `no_pixels` / `capture_failed`).
 
+## Python cells
+
+`cua python` runs one Python cell against a persistent local control host. The cell gets a
+fresh Python process and namespace on every call; variables do not leak between cells. The
+host stays alive, so many actions inside one cell are local named-pipe calls instead of one
+`cua.exe` process per action.
+
+```powershell
+cua python -c "import cua; o=cua.observe(window='Notepad'); print(o['nodes'][:3])"
+cua python .\script.py --timeout-ms 60000
+cua python --repl                                     # interactive session, same SDK
+cua host status                                       # inspect the resident host
+cua host stop
+```
+
+The SDK is preinstalled on `PYTHONPATH`; a cell does not need to install packages. A Python 3
+runtime ships next to the binary (`python\python.exe`); `CUA_PYTHON` can override it.
+Python is only the orchestration layer: screenshots, UIA, coordinates, input and the browser
+bridge still run in the Rust host.
+
+```python
+import cua
+
+o = cua.observe(window="Notepad", depth=8)
+cua.activate(window="Notepad")                 # real typing needs the target foreground
+cua.click(index=6, observation_id=o["observation_id"])
+cua.type("hello")
+cua.key("ctrl+s")
+cua.scroll(dy=-3, window="Notepad", background=True)
+print(cua.browser("status"))
+```
+
+Coordinates use `x_pct`/`y_pct` in `0..1000` window space or absolute screen `x`/`y`; both
+require the latest `shot_id`. Index actions resolve against the immutable observation id.
+Screenshots are written to `%LOCALAPPDATA%\cua\cache` and returned as paths, downscaled to
+1280 px wide by default; only one encode happens per capture. `observe` walks UIA first and
+`observe(..., screenshot=False)` skips pixels when structure is enough.
+
+A cell runs with the current user's permissions. Treat `cua python` as an opt-in power tool:
+review the script before running it, keep the timeout (default 120 s) and the output envelope
+(`stdout`/`stderr`/`events`/`images`/`error`). A timeout kills the whole Python process tree;
+the host is unaffected.
+
 ## Child-session Edge (independent profile)
+
 
 The user's Edge profile can only be open in one Windows session at a time. For browser work
 inside the child session, use `cua child edge`: it launches a real Edge window in the child

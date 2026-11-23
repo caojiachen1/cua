@@ -81,6 +81,12 @@ $hostCfg = Join-Path $root "target\session-host\cua-session-host.exe.config"
 if (Test-Path $hostCfg) { Copy-Item $hostCfg (Join-Path $stage "cua-session-host.exe.config") -Force }
 $viewerExe = Join-Path $root "target\release\cua-rdp-viewer.exe"
 if (Test-Path $viewerExe) { Copy-Item $viewerExe (Join-Path $stage "cua-rdp-viewer.exe") -Force }
+# Python SDK used by `cua python`; the interpreter itself comes from the host
+# machine (CUA_PYTHON, a bundled python\python.exe, or PATH).
+$pythonSdk = Join-Path $root "python"
+if (Test-Path $pythonSdk) {
+    Copy-Item $pythonSdk (Join-Path $stage "python") -Recurse -Force
+}
 foreach ($dll in @("DirectML.dll", "onnxruntime.dll")) {
     $src = Join-Path "$root\target\release" $dll
     if (Test-Path $src) { Copy-Item $src (Join-Path $stage $dll) -Force }

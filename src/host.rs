@@ -1,0 +1,825 @@
+// host.rs — persistent control host for the Python cell runtime.
+//
+// The Python SDK talks to one long-lived process over a named pipe, so a cell
+// can issue many observe/action calls without paying cua.exe startup costs per
+// action. The host owns the last UIA observation per window, writes images to
+// disk, and reuses cua's existing shot_id/observation safety rules.
+use anyhow::{anyhow, bail, Context, Result};
+use clap::Subcommand;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::Write;
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_PIPE_CONNECTED, HANDLE, HWND};
+use windows::Win32::Storage::FileSystem::{
+    FlushFileBuffers, ReadFile, WriteFile, PIPE_ACCESS_DUPLEX,
+};
+use windows::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_MESSAGE,
+    PIPE_TYPE_MESSAGE, PIPE_WAIT,
+};
+
+const MAX_MESSAGE: usize = 32 * 1024 * 1024;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Subcommand)]
+pub enum HostOp {
+    /// Start the persistent Python control host (usually auto-started by `cua python`).
+    Serve {
+        #[arg(long)]
+        pipe: Option<String>,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Ping the current host.
+    Status,
+    /// Stop the current host.
+    Stop,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HostInfo {
+    pub pipe: String,
+    pub token: String,
+    pub pid: u32,
+    pub started: String,
+}
+
+pub fn metadata_path() -> PathBuf {
+    crate::util::ensure_data_dir().join("python-host.json")
+}
+
+pub fn read_info() -> Option<HostInfo> {
+    let raw = std::fs::read(metadata_path()).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
+fn write_info(info: &HostInfo) -> Result<()> {
+    let path = metadata_path();
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(info)?)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn new_token() -> String {
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{:x}-{:x}", std::process::id(), t)
+}
+
+fn new_pipe_name() -> String {
+    format!("cua-python-host-{}", std::process::id())
+}
+
+/// Read one message from a message-mode pipe. Returns 0 on client disconnect.
+fn read_message(handle: HANDLE, buffer: &mut [u8]) -> Result<usize> {
+    let mut read = 0u32;
+    unsafe {
+        ReadFile(handle, Some(buffer), Some(&mut read), None)
+            .map_err(|e| anyhow!("ReadFile: {e}"))?;
+    }
+    Ok(read as usize)
+}
+
+fn write_message(handle: HANDLE, bytes: &[u8]) -> Result<()> {
+    let mut written = 0u32;
+    unsafe {
+        WriteFile(handle, Some(bytes), Some(&mut written), None)
+            .map_err(|e| anyhow!("WriteFile: {e}"))?;
+        let _ = FlushFileBuffers(handle);
+    }
+    Ok(())
+}
+
+fn create_pipe(name: &str) -> Result<HANDLE> {
+    let path = wide(&format!("\\\\.\\pipe\\{name}"));
+    let handle = unsafe {
+        CreateNamedPipeW(
+            PCWSTR(path.as_ptr()),
+            PIPE_ACCESS_DUPLEX,
+            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+            1,
+            MAX_MESSAGE as u32,
+            MAX_MESSAGE as u32,
+            0,
+            None,
+        )
+    };
+    if handle.is_invalid() {
+        bail!(
+            "CreateNamedPipeW failed for {name} (0x{:08x})",
+            unsafe { GetLastError() }.0
+        );
+    }
+    Ok(handle)
+}
+
+fn connect_pipe(name: &str) -> Result<HANDLE> {
+    let path = wide(&format!("\\\\.\\pipe\\{name}"));
+    let handle = unsafe {
+        windows::Win32::Storage::FileSystem::CreateFileW(
+            PCWSTR(path.as_ptr()),
+            windows::Win32::Storage::FileSystem::FILE_GENERIC_READ.0
+                | windows::Win32::Storage::FileSystem::FILE_GENERIC_WRITE.0,
+            windows::Win32::Storage::FileSystem::FILE_SHARE_READ
+                | windows::Win32::Storage::FileSystem::FILE_SHARE_WRITE,
+            None,
+            windows::Win32::Storage::FileSystem::OPEN_EXISTING,
+            windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+    }
+    .map_err(|e| anyhow!("cannot connect to cua host pipe {name}: {e}"))?;
+    if handle.is_invalid() {
+        bail!("cannot connect to cua host pipe {name}");
+    }
+    Ok(handle)
+}
+
+fn close(handle: HANDLE) {
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+}
+
+/// One request/response on a fresh connection. Used for ping/stop, not for a
+/// cell's long-lived connection.
+fn call_once(name: &str, token: &str, request: &Value, _timeout: Duration) -> Result<Value> {
+    let handle = connect_pipe(name)?;
+    let result = (|| -> Result<Value> {
+        let mut req = request.clone();
+        if let Some(object) = req.as_object_mut() {
+            object.insert("token".into(), json!(token));
+        }
+        let bytes = serde_json::to_vec(&req)?;
+        write_message(handle, &bytes)?;
+        let mut buffer = vec![0u8; MAX_MESSAGE];
+        let n = read_message(handle, &mut buffer)?;
+        if n == 0 {
+            bail!("cua host closed the pipe");
+        }
+        Ok(serde_json::from_slice(&buffer[..n])?)
+    })();
+    close(handle);
+    result
+}
+
+pub fn ping(info: &HostInfo) -> bool {
+    call_once(
+        &info.pipe,
+        &info.token,
+        &json!({"op": "ping"}),
+        Duration::from_secs(2),
+    )
+    .map(|v| v.get("ok").and_then(Value::as_bool).unwrap_or(false))
+    .unwrap_or(false)
+}
+
+/// Return a live host, starting one detached if necessary.
+pub fn ensure_host() -> Result<HostInfo> {
+    if let Some(info) = read_info() {
+        if ping(&info) {
+            return Ok(info);
+        }
+    }
+    let exe = std::env::current_exe().context("current executable")?;
+    Command::new(exe)
+        .args(["host", "serve"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("start cua host")?;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(4) {
+        std::thread::sleep(Duration::from_millis(50));
+        if let Some(info) = read_info() {
+            if ping(&info) {
+                return Ok(info);
+            }
+        }
+    }
+    bail!("cua host did not become ready")
+}
+
+pub fn dispatch(op: HostOp) -> Result<i32> {
+    match op {
+        HostOp::Serve { pipe, token } => serve(pipe, token),
+        HostOp::Status => {
+            let Some(info) = read_info() else {
+                println!("{}", json!({"ok": false, "error": "no python host metadata"}));
+                return Ok(1);
+            };
+            let alive = ping(&info);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": alive,
+                    "pipe": info.pipe,
+                    "pid": info.pid,
+                    "started": info.started,
+                }))?
+            );
+            Ok(if alive { 0 } else { 1 })
+        }
+        HostOp::Stop => {
+            let Some(info) = read_info() else {
+                println!("{}", json!({"ok": true, "stopped": false, "reason": "no host"}));
+                return Ok(0);
+            };
+            let response = call_once(
+                &info.pipe,
+                &info.token,
+                &json!({"op": "stop"}),
+                Duration::from_secs(3),
+            );
+            let _ = std::fs::remove_file(metadata_path());
+            match response {
+                Ok(v) => {
+                    println!("{}", serde_json::to_string_pretty(&json!({"ok": true, "host": v}))?);
+                    Ok(0)
+                }
+                Err(e) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({"ok": false, "error": e.to_string()}))?
+                    );
+                    Ok(1)
+                }
+            }
+        }
+    }
+}
+
+struct Observation {
+    id: String,
+    hwnd: isize,
+    window: Value,
+    nodes: Vec<crate::uia::Node>,
+    shot: Option<Value>,
+}
+
+#[derive(Default)]
+struct HostState {
+    observations: HashMap<String, Observation>,
+    last_by_hwnd: HashMap<isize, String>,
+    last: Option<String>,
+}
+
+struct Host {
+    token: String,
+    state: HostState,
+}
+
+fn serve(pipe: Option<String>, token: Option<String>) -> Result<i32> {
+    crate::win::dpi_aware();
+    let pipe = pipe.filter(|s| !s.trim().is_empty()).unwrap_or_else(new_pipe_name);
+    let token = token.filter(|s| !s.trim().is_empty()).unwrap_or_else(new_token);
+    let info = HostInfo {
+        pipe: pipe.clone(),
+        token: token.clone(),
+        pid: std::process::id(),
+        started: crate::util::now_iso(),
+    };
+    write_info(&info)?;
+    let handle = create_pipe(&pipe)?;
+    let mut buffer = vec![0u8; MAX_MESSAGE];
+    let mut host = Host { token, state: HostState::default() };
+    loop {
+        let connected = unsafe { ConnectNamedPipe(handle, None) };
+        if connected.is_err() {
+            let err = unsafe { GetLastError() };
+            if err != ERROR_PIPE_CONNECTED {
+                break;
+            }
+        }
+        loop {
+            let n = match read_message(handle, &mut buffer) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(_) => break,
+            };
+            let request: Value = serde_json::from_slice(&buffer[..n]).unwrap_or_else(|e| {
+                json!({"op":"error","error":format!("bad JSON: {e}")})
+            });
+            let authorized = request.get("token").and_then(Value::as_str) == Some(host.token.as_str());
+            let stop = authorized && request.get("op").and_then(Value::as_str) == Some("stop");
+            let response = if !authorized {
+                json!({"ok": false, "code": 2, "error": "unauthorized"})
+            } else {
+                match host.handle(&request) {
+                    Ok(v) => v,
+                    Err(e) => json!({"ok": false, "code": 1, "error": e.to_string()}),
+                }
+            };
+            host.audit(&request, &response);
+            let _ = write_message(handle, &serde_json::to_vec(&response)?);
+            if stop {
+                let _ = unsafe { DisconnectNamedPipe(handle) };
+                close(handle);
+                let _ = std::fs::remove_file(metadata_path());
+                return Ok(0);
+            }
+        }
+        let _ = unsafe { DisconnectNamedPipe(handle) };
+    }
+    close(handle);
+    Ok(0)
+}
+
+impl Host {
+    fn handle(&mut self, request: &Value) -> Result<Value> {
+        let op = request.get("op").and_then(Value::as_str).unwrap_or("ping");
+        match op {
+            "ping" => Ok(json!({"ok": true, "pid": std::process::id()})),
+            "observe" => self.observe(request),
+            "screenshot" => self.screenshot(request),
+            "windows" => Ok(json!({"ok": true, "windows": self.windows()})),
+            "foreground" => self.foreground(),
+            "click" => self.click(request),
+            "type" => self.type_text(request),
+            "key" => self.key(request),
+            "activate" => self.activate(request),
+            "scroll" => self.scroll(request),
+            "drag" => self.drag(request),
+            "set_value" => self.set_value(request),
+            "browser" => self.browser(request),
+            "stop" => Ok(json!({"ok": true, "stopping": true})),
+            other => bail!("unknown op: {other}"),
+        }
+    }
+
+    fn observe(&mut self, request: &Value) -> Result<Value> {
+        let scope = request.get("scope").and_then(Value::as_str).unwrap_or("window");
+        let shot = request.get("screenshot").and_then(Value::as_bool).unwrap_or(true);
+        let max_width = request.get("max_width").and_then(Value::as_u64).unwrap_or(1280) as u32;
+        let id = crate::util::new_state_id();
+        let mut warnings: Vec<String> = Vec::new();
+        if scope == "screen" {
+            let (screen, shot_json) = if shot {
+                match crate::capture::shot_screen(true).and_then(|capture| {
+                    let frame = [capture.width, capture.height];
+                    let value = self.save_shot(&capture, &id, max_width)?;
+                    Ok((frame, value))
+                }) {
+                    Ok((frame, value)) => {
+                        crate::util::save_last_state_ex(&id, 0, "", None, Some(frame));
+                        (Some(frame), Some(value))
+                    }
+                    Err(e) => {
+                        warnings.push(format!("screenshot unavailable: {e}"));
+                        crate::util::save_last_state_ex(&id, 0, "", None, None);
+                        (None, None)
+                    }
+                }
+            } else {
+                crate::util::save_last_state_ex(&id, 0, "", None, None);
+                (None, None)
+            };
+            crate::util::save_observation(
+                &id,
+                0,
+                "",
+                false,
+                &json!([]),
+                shot_json.as_ref(),
+            )?;
+            crate::util::save_last_observation(0, &id);
+            let window = json!({
+                "screen": true,
+                "width": screen.map(|f| f[0]),
+                "height": screen.map(|f| f[1]),
+            });
+            self.state.last = Some(id.clone());
+            self.state.observations.insert(id.clone(), Observation {
+                id: id.clone(),
+                hwnd: 0,
+                window: window.clone(),
+                nodes: Vec::new(),
+                shot: shot_json.clone(),
+            });
+            return Ok(json!({
+                "ok": true,
+                "observation_id": id,
+                "shot_id": shot_json.as_ref().map(|_| id),
+                "window": window,
+                "nodes": [],
+                "node_count": 0,
+                "truncated": false,
+                "screenshot": shot_json,
+                "warnings": warnings,
+            }));
+        }
+
+        let hwnd = self.target_hwnd(request)?;
+        let win = self.window_json(hwnd)?;
+        let depth = request.get("depth").and_then(Value::as_u64).unwrap_or(12) as usize;
+        let max_nodes = request.get("max_nodes").and_then(Value::as_u64).unwrap_or(2000) as usize;
+        let patterns = request.get("patterns").and_then(Value::as_bool).unwrap_or(false);
+        let tree = crate::uia::walk_window_opts(hwnd, crate::uia::WalkOptions {
+            max_depth: depth.min(40),
+            max_nodes: max_nodes.clamp(32, 2000),
+            redact: false,
+            with_patterns: patterns,
+            view: crate::uia::WalkView::Control,
+        })?;
+        let nodes = tree.nodes.clone();
+        let nodes_json = json!(crate::uia::nodes_json(&nodes));
+        crate::util::save_elements(hwnd.0 as isize, &nodes_json);
+        let shot_json = if shot {
+            match crate::capture::shot_window(hwnd, false).and_then(|capture| {
+                let frame = [capture.width, capture.height];
+                let value = self.save_shot(&capture, &id, max_width)?;
+                Ok((frame, value))
+            }) {
+                Ok((frame, value)) => {
+                    crate::util::save_last_state_ex(&id, hwnd.0 as isize, &tree.sig, Some(self.rect(hwnd)?), Some(frame));
+                    Some(value)
+                }
+                Err(e) => {
+                    warnings.push(format!("screenshot unavailable: {e}"));
+                    crate::util::save_last_state_ex(&id, hwnd.0 as isize, &tree.sig, Some(self.rect(hwnd)?), None);
+                    None
+                }
+            }
+        } else {
+            crate::util::save_last_state_ex(&id, hwnd.0 as isize, &tree.sig, Some(self.rect(hwnd)?), None);
+            None
+        };
+        crate::util::save_observation(
+            &id,
+            hwnd.0 as isize,
+            &tree.sig,
+            tree.truncated,
+            &nodes_json,
+            shot_json.as_ref(),
+        )?;
+        crate::util::save_last_observation(hwnd.0 as isize, &id);
+        self.state.last = Some(id.clone());
+        self.state.last_by_hwnd.insert(hwnd.0 as isize, id.clone());
+        self.state.observations.insert(id.clone(), Observation {
+            id: id.clone(),
+            hwnd: hwnd.0 as isize,
+            window: win.clone(),
+            nodes: nodes.clone(),
+            shot: shot_json.clone(),
+        });
+        self.trim_observations();
+        Ok(json!({
+            "ok": true,
+            "observation_id": id,
+            "shot_id": shot_json.as_ref().map(|_| id),
+            "window": win,
+            "nodes": crate::uia::nodes_json_lean(&nodes),
+            "node_count": nodes.len(),
+            "truncated": tree.truncated,
+            "screenshot": shot_json,
+            "warnings": warnings,
+        }))
+    }
+
+    fn save_shot(&self, shot: &crate::capture::Shot, id: &str, max_width: u32) -> Result<Value> {
+        let max_width = max_width.clamp(320, 4096);
+        let path = crate::util::ensure_data_dir()
+            .join("cache")
+            .join(format!("py-shot-{id}.png"));
+        let (width, height, scale) = if shot.width > max_width {
+            let scale = max_width as f32 / shot.width as f32;
+            let h = ((shot.height as f32) * scale).round().max(1.0) as u32;
+            let image = image::RgbaImage::from_raw(shot.width, shot.height, shot.rgba.clone())
+                .ok_or_else(|| anyhow!("bad RGBA frame"))?;
+            let resized = image::imageops::resize(
+                &image,
+                max_width,
+                h,
+                image::imageops::FilterType::CatmullRom,
+            );
+            resized.save(&path)?;
+            (max_width, h, scale)
+        } else {
+            let image = image::RgbaImage::from_raw(shot.width, shot.height, shot.rgba.clone())
+                .ok_or_else(|| anyhow!("bad RGBA frame"))?;
+            image.save(&path)?;
+            (shot.width, shot.height, 1.0)
+        };
+        Ok(json!({
+            "path": path.to_string_lossy(),
+            "width": width,
+            "height": height,
+            "original_width": shot.width,
+            "original_height": shot.height,
+            "scale": scale,
+            "rendered": shot.rendered,
+            "status": shot.status,
+            "source": shot.source,
+        }))
+    }
+
+    fn screenshot(&mut self, request: &Value) -> Result<Value> {
+        let scope = request.get("scope").and_then(Value::as_str).unwrap_or("window");
+        let max_width = request.get("max_width").and_then(Value::as_u64).unwrap_or(1280) as u32;
+        let id = crate::util::new_state_id();
+        if scope == "screen" {
+            let capture = crate::capture::shot_screen(true)?;
+            let frame = [capture.width, capture.height];
+            let value = self.save_shot(&capture, &id, max_width)?;
+            crate::util::save_last_state_ex(&id, 0, "", None, Some(frame));
+            return Ok(json!({"ok": true, "shot_id": id, "screenshot": value}));
+        }
+        let hwnd = self.target_hwnd(request)?;
+        let capture = crate::capture::shot_window(hwnd, false)?;
+        let frame = [capture.width, capture.height];
+        let value = self.save_shot(&capture, &id, max_width)?;
+        crate::util::save_last_state_ex(&id, hwnd.0 as isize, "", Some(self.rect(hwnd)?), Some(frame));
+        Ok(json!({"ok": true, "shot_id": id, "screenshot": value}))
+    }
+
+    fn windows(&self) -> Vec<Value> {
+        crate::win::list_windows(false)
+            .into_iter()
+            .map(|w| {
+                json!({
+                    "hwnd": w.hwnd,
+                    "title": w.title,
+                    "class": w.class,
+                    "pid": w.pid,
+                    "process": w.process,
+                    "visible": w.visible,
+                    "minimized": w.minimized,
+                    "maximized": w.maximized,
+                    "foreground": w.foreground,
+                    "rect": w.rect,
+                })
+            })
+            .collect()
+    }
+
+    fn foreground(&self) -> Result<Value> {
+        let hwnd = crate::win::foreground_hwnd();
+        if hwnd.0.is_null() {
+            bail!("no foreground window");
+        }
+        self.window_json(hwnd).map(|window| json!({"ok": true, "window": window}))
+    }
+
+    fn click(&mut self, request: &Value) -> Result<Value> {
+        let hwnd = self.target_hwnd(request)?;
+        let background = request.get("background").and_then(Value::as_bool).unwrap_or(false);
+        let right = request.get("right").and_then(Value::as_bool).unwrap_or(false);
+        let double = request.get("double").and_then(Value::as_bool).unwrap_or(false);
+        let detail;
+        if let Some(index) = request.get("index").and_then(Value::as_u64) {
+            let obs = self.resolve_observation(request, hwnd)?;
+            let node = obs.nodes.iter().find(|n| n.i as u64 == index)
+                .ok_or_else(|| anyhow!("element index {index} not in observation {}", obs.id))?;
+            detail = if background {
+                crate::uia::click_element_background(hwnd, &node.rid, double, right)?
+            } else {
+                crate::uia::click_element(hwnd, &node.rid, double, right)?
+            };
+        } else {
+            let (x, y) = self.click_point(request, hwnd)?;
+            let shot = request.get("shot_id").and_then(Value::as_str);
+            crate::check_shot_id(shot, hwnd).map_err(|e| anyhow!(e))?;
+            if background {
+                if let Some(d) = crate::uia::click_at_point_background(hwnd, x, y)? {
+                    detail = d;
+                } else {
+                    crate::input::post_click(hwnd, x, y, right, double)?;
+                    detail = format!("clicked ({x},{y}) via background message input");
+                }
+            } else {
+                crate::input::click(x, y, right, double)?;
+                detail = format!("clicked ({x},{y}) via real input");
+            }
+        }
+        if request.get("consume_shot").and_then(Value::as_bool).unwrap_or(false) {
+            crate::util::consume_last_state();
+        }
+        Ok(json!({"ok": true, "action": "click", "detail": detail}))
+    }
+
+    fn type_text(&mut self, request: &Value) -> Result<Value> {
+        let text = request.get("text").and_then(Value::as_str).unwrap_or("");
+        let background = request.get("background").and_then(Value::as_bool).unwrap_or(false);
+        let hwnd = self.target_hwnd(request)?;
+        let index = request.get("index").and_then(Value::as_u64);
+        if index.is_some() && !background {
+            bail!("index typing needs background=true or use set_value; foreground typing goes to the focused control");
+        }
+        let detail = if let Some(index) = index {
+            let obs = self.resolve_observation(request, hwnd)?;
+            let node = obs.nodes.iter().find(|n| n.i as u64 == index)
+                .ok_or_else(|| anyhow!("element index {index} not in observation {}", obs.id))?;
+            let root = crate::win::root_window(hwnd);
+            let (cx, cy) = crate::uia::element_center(hwnd, &node.rid)?.1;
+            let n = crate::input::post_type_at_point(root, cx, cy, text)?;
+            format!("typed {n} units into element {index} via background input")
+        } else if background {
+            let root = crate::win::root_window(hwnd);
+            let target = crate::input::find_input_target(root);
+            let n = crate::input::post_type(target, text)?;
+            format!("typed {n} units via background input")
+        } else {
+            if !crate::win::is_foreground(hwnd) {
+                bail!("target window is not foreground; activate it before real typing");
+            }
+            crate::input::type_text(text)?;
+            format!("typed {} chars via real input", text.chars().count())
+        };
+        Ok(json!({"ok": true, "action": "type", "detail": detail}))
+    }
+
+    fn activate(&mut self, request: &Value) -> Result<Value> {
+        let hwnd = self.target_hwnd(request)?;
+        let ok = crate::win::activate_window(hwnd)?;
+        Ok(json!({"ok": true, "action": "activate", "active": ok}))
+    }
+
+    fn key(&mut self, request: &Value) -> Result<Value> {
+        let keys = request.get("keys").and_then(Value::as_str).unwrap_or("");
+        let combo = crate::input::parse_combo(keys)?;
+        let background = request.get("background").and_then(Value::as_bool).unwrap_or(false);
+        if background {
+            let hwnd = self.target_hwnd(request)?;
+            crate::input::post_key(crate::win::root_window(hwnd), &combo)?;
+            Ok(json!({"ok": true, "action": "key", "detail": format!("sent {keys} via background")}))
+        } else {
+            let hwnd = self.target_hwnd(request)?;
+            if !crate::win::is_foreground(hwnd) {
+                bail!("target window is not foreground; activate it before real key input");
+            }
+            crate::input::press_combo(&combo)?;
+            Ok(json!({"ok": true, "action": "key", "detail": format!("pressed {keys}")}))
+        }
+    }
+
+    fn scroll(&mut self, request: &Value) -> Result<Value> {
+        let dx = request.get("dx").and_then(Value::as_i64).unwrap_or(0) as i32;
+        let dy = request.get("dy").and_then(Value::as_i64).unwrap_or(0) as i32;
+        let background = request.get("background").and_then(Value::as_bool).unwrap_or(false);
+        let (x, y) = match (request.get("x").and_then(Value::as_i64), request.get("y").and_then(Value::as_i64)) {
+            (Some(x), Some(y)) => (x as i32, y as i32),
+            _ => crate::input::cursor_pos(),
+        };
+        if background {
+            let hwnd = self.target_hwnd(request)?;
+            crate::input::post_scroll(hwnd, x, y, dx, dy)?;
+        } else {
+            crate::input::scroll(x, y, dx, dy)?;
+        }
+        Ok(json!({"ok": true, "action": "scroll", "detail": format!("scroll ({dx},{dy}) at ({x},{y})")}))
+    }
+
+    fn drag(&mut self, request: &Value) -> Result<Value> {
+        let x1 = request.get("x1").and_then(Value::as_i64).ok_or_else(|| anyhow!("x1 required"))? as i32;
+        let y1 = request.get("y1").and_then(Value::as_i64).ok_or_else(|| anyhow!("y1 required"))? as i32;
+        let x2 = request.get("x2").and_then(Value::as_i64).ok_or_else(|| anyhow!("x2 required"))? as i32;
+        let y2 = request.get("y2").and_then(Value::as_i64).ok_or_else(|| anyhow!("y2 required"))? as i32;
+        let background = request.get("background").and_then(Value::as_bool).unwrap_or(false);
+        if background {
+            let hwnd = self.target_hwnd(request)?;
+            crate::input::post_drag(hwnd, x1, y1, x2, y2)?;
+        } else {
+            crate::input::drag(x1, y1, x2, y2)?;
+        }
+        Ok(json!({"ok": true, "action": "drag", "detail": format!("drag ({x1},{y1}) -> ({x2},{y2})")}))
+    }
+
+    fn set_value(&mut self, request: &Value) -> Result<Value> {
+        let hwnd = self.target_hwnd(request)?;
+        let index = request.get("index").and_then(Value::as_u64).ok_or_else(|| anyhow!("index required"))?;
+        let value = request.get("value").and_then(Value::as_str).unwrap_or("");
+        let obs = self.resolve_observation(request, hwnd)?;
+        let node = obs.nodes.iter().find(|n| n.i as u64 == index)
+            .ok_or_else(|| anyhow!("element index {index} not in observation {}", obs.id))?;
+        let detail = crate::uia::set_value_element(hwnd, &node.rid, value)?;
+        Ok(json!({"ok": true, "action": "set_value", "detail": detail}))
+    }
+
+    fn browser(&mut self, request: &Value) -> Result<Value> {
+        let method = request.get("method").and_then(Value::as_str).ok_or_else(|| anyhow!("method required"))?;
+        let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
+        let result = crate::browser::call_json(method, &params)?;
+        Ok(json!({"ok": true, "action": "browser", "result": result}))
+    }
+
+    fn click_point(&self, request: &Value, hwnd: HWND) -> Result<(i32, i32)> {
+        let xp = request.get("x_pct").and_then(Value::as_i64);
+        let yp = request.get("y_pct").and_then(Value::as_i64);
+        if let (Some(xp), Some(yp)) = (xp, yp) {
+            if !(0..=1000).contains(&xp) || !(0..=1000).contains(&yp) {
+                bail!("x_pct/y_pct must be within 0..=1000");
+            }
+            let [rx, ry, rw, rh] = crate::win::window_rect(hwnd)?;
+            return Ok((
+                rx + (xp as i64 * rw as i64 / 1000) as i32,
+                ry + (yp as i64 * rh as i64 / 1000) as i32,
+            ));
+        }
+        let x = request.get("x").and_then(Value::as_i64).ok_or_else(|| anyhow!("x or x_pct required"))? as i32;
+        let y = request.get("y").and_then(Value::as_i64).ok_or_else(|| anyhow!("y or y_pct required"))? as i32;
+        Ok((x, y))
+    }
+
+    fn target_hwnd(&self, request: &Value) -> Result<HWND> {
+        if let Some(hwnd) = request.get("hwnd").and_then(Value::as_i64) {
+            if hwnd > 0 {
+                return Ok(HWND(hwnd as *mut _));
+            }
+        }
+        if let Some(sel) = request.get("window").and_then(Value::as_str) {
+            if !sel.trim().is_empty() {
+                return crate::win::resolve_window(sel);
+            }
+        }
+        if let Some(id) = request.get("observation_id").and_then(Value::as_str) {
+            if let Some(obs) = self.state.observations.get(id) {
+                if obs.hwnd > 0 {
+                    return Ok(HWND(obs.hwnd as *mut _));
+                }
+            }
+        }
+        let hwnd = crate::win::foreground_hwnd();
+        if hwnd.0.is_null() {
+            bail!("no target window");
+        }
+        Ok(hwnd)
+    }
+
+    fn resolve_observation(&self, request: &Value, hwnd: HWND) -> Result<&Observation> {
+        if let Some(id) = request.get("observation_id").and_then(Value::as_str) {
+            let obs = self.state.observations.get(id)
+                .ok_or_else(|| anyhow!("observation {id} not found"))?;
+            if obs.hwnd != 0 && obs.hwnd != hwnd.0 as isize {
+                bail!("observation {id} belongs to another window; re-observe the target");
+            }
+            return Ok(obs);
+        }
+        let key = hwnd.0 as isize;
+        let id = self.state.last_by_hwnd.get(&key)
+            .or(self.state.last.as_ref())
+            .ok_or_else(|| anyhow!("no observation for this window; call observe first"))?;
+        self.state.observations.get(id)
+            .ok_or_else(|| anyhow!("observation {id} not found"))
+    }
+
+    fn window_json(&self, hwnd: HWND) -> Result<Value> {
+        let info = crate::win::snapshot_window(hwnd)
+            .ok_or_else(|| anyhow!("window is no longer available"))?;
+        Ok(json!({
+            "hwnd": info.hwnd,
+            "title": info.title,
+            "class": info.class,
+            "pid": info.pid,
+            "process": info.process,
+            "rect": info.rect,
+        }))
+    }
+
+    fn rect(&self, hwnd: HWND) -> Result<[i32; 4]> {
+        crate::win::window_rect(hwnd)
+    }
+
+    fn trim_observations(&mut self) {
+        while self.state.observations.len() > 16 {
+            let Some(oldest) = self.state.observations.keys().next().cloned() else { break; };
+            self.state.observations.remove(&oldest);
+        }
+    }
+
+    fn audit(&self, request: &Value, response: &Value) {
+        let path = crate::util::ensure_data_dir()
+            .join("cache")
+            .join("python-host-audit.jsonl");
+        let entry = json!({
+            "ts": crate::util::now_iso(),
+            "pid": std::process::id(),
+            "op": request.get("op").and_then(Value::as_str).unwrap_or("?"),
+            "ok": response.get("ok").and_then(Value::as_bool).unwrap_or(false),
+            "window": request.get("window"),
+            "hwnd": request.get("hwnd"),
+            "index": request.get("index"),
+            "keys": request.get("keys"),
+            "chars": request.get("text").and_then(Value::as_str).map(|s| s.chars().count()),
+            "method": request.get("method"),
+            "error": response.get("error").and_then(Value::as_str),
+        });
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(f, "{}", serde_json::to_string(&entry).unwrap_or_default());
+        }
+    }
+}

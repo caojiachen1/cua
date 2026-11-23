@@ -98,6 +98,10 @@ if (-not $usePrebuilt) {
     Copy-Item "$root\target\release\cua-settings.exe" "$root\bin\cua-settings.exe" -Force
     Copy-Item "$root\target\release\testpad.exe" "$root\bin\testpad.exe" -Force
     Copy-Item "$root\target\release\cua-rdp-viewer.exe" "$root\bin\cua-rdp-viewer.exe" -Force
+    if (Test-Path "$root\python") {
+        if (Test-Path "$root\bin\python") { Remove-Item "$root\bin\python" -Recurse -Force }
+        Copy-Item "$root\python" "$root\bin\python" -Recurse -Force
+    }
     $sessionHost = Join-Path $root "target\session-host\cua-session-host.exe"
     if (Test-Path $sessionHost) {
         Copy-Item $sessionHost "$root\bin\cua-session-host.exe" -Force

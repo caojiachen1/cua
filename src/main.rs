@@ -15,10 +15,12 @@ mod control_tip;
 mod capture;
 mod capture_wgc;
 mod edge;
+mod host;
 mod input;
 mod ocr;
 mod perception;
 mod pointer;
+mod python_cell;
 mod rec;
 mod sandbox;
 mod session;
@@ -812,6 +814,31 @@ enum Cmd {
         #[arg(long)]
         continue_on_error: bool,
     },
+    /// Run one Python cell against the persistent cua control host
+    Python {
+        /// Script to execute (default: read --code from the command line)
+        file: Option<String>,
+        /// Inline Python source
+        #[arg(short = 'c', long)]
+        code: Option<String>,
+        /// Open a persistent interactive Python session instead of one cell
+        #[arg(long)]
+        repl: bool,
+        /// Cell timeout in milliseconds; the whole process tree is killed on expiry
+        #[arg(long, default_value_t = 120000)]
+        timeout_ms: u64,
+        /// Python executable (default: CUA_PYTHON, bundled python, then PATH)
+        #[arg(long)]
+        python: Option<String>,
+        /// Maximum screenshot width returned by observe/screenshot
+        #[arg(long, default_value_t = 1280)]
+        max_width: u32,
+    },
+    /// Persistent control host used by the Python cell runtime
+    Host {
+        #[command(subcommand)]
+        op: host::HostOp,
+    },
     /// Replay a recording; --verify compares per-step state fingerprints.
     Replay {
         name: String,
@@ -1510,6 +1537,17 @@ fn dispatch(cmd: Cmd) -> i32 {
             ),
             Cmd::Close { window, confirm, record } => cmd_window_op(&window, "close", record, confirm),
             Cmd::Batch { file, continue_on_error } => cmd_batch(&file, continue_on_error),
+            Cmd::Python { file, code, repl, timeout_ms, python, max_width } => {
+                python_cell::run(python_cell::Args {
+                    file,
+                    code,
+                    repl,
+                    timeout_ms,
+                    python,
+                    max_width,
+                })
+            }
+            Cmd::Host { op } => host::dispatch(op),
             Cmd::Replay { name, verify } => cmd_replay(&name, verify),
             Cmd::Sandbox { op } => sandbox::dispatch(op),
             Cmd::Preview { op } => match op {

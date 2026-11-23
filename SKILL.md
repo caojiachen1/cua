@@ -214,6 +214,20 @@ next arg: `{"argv":["state","--window","App","--no-shot"],"as":"st"}` followed b
 and array-index lookup is supported; unknown paths, objects and null are errors, and no
 expression is ever evaluated. Legacy argv arrays keep working.
 
+For multi-step desktop work, prefer one Python cell over a long batch: the control host stays
+resident, so observe/click/type calls inside the cell are local pipe calls.
+
+```powershell
+cua python -c "import cua; o=cua.observe(window='Notepad'); cua.click(index=6, observation_id=o['observation_id']); cua.type('hi')"
+cua python .\task.py --timeout-ms 60000
+```
+
+`cua` is preloaded; `observe` returns `observation_id`/`shot_id`, `nodes`, and a downscaled
+screenshot path. Index actions bind to the observation id; coordinate clicks need `shot_id`.
+Use `cua.activate(...)` before real typing/key input; `background=True` keeps focus untouched.
+A cell has a fresh namespace; the host persists across cells. A timeout kills the Python tree,
+not the host.
+
 `click --index --right/--double` always uses real coordinate events (UIA patterns have
 no right/double semantics). `key` sends real key events for shortcuts and navigation;
 bare printable keys are injected as unicode text so an active IME cannot swallow them.
