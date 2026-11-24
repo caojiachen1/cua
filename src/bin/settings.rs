@@ -6,7 +6,10 @@
 // (full_mode, require_shot_id_for_coords, deny_processes, deny_key_modifiers,
 // levels) and a few browser keys. This window edits that file directly so the
 // user can choose their own defaults instead of being asked mid-flight by the
-// agent. Unknown keys are preserved on save (the merge mirrors
+// agent. The same file holds `data_root`, the movable root for cache,
+// recordings, browser profiles and the default model directory; it stays in
+// the fixed bootstrap directory so the CLI can find that root before reading
+// anything else. Unknown keys are preserved on save (the merge mirrors
 // util::set_full_mode), and a malformed config is never overwritten.
 
 // GUI subsystem: launching the settings window must not flash a console.
@@ -18,6 +21,9 @@ use gpui::{
 };
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+
+#[path = "shared/data_root.rs"]
+mod data_root;
 
 #[path = "../python_runtime.rs"]
 mod python_runtime;
@@ -52,24 +58,21 @@ const DEFAULT_DENY_PROCESSES: &[&str] = KNOWN_DENY_PROCESSES;
 const DEFAULT_DENY_KEY_MODIFIERS: &[&str] = KNOWN_DENY_KEY_MODIFIERS;
 
 fn data_dir() -> std::path::PathBuf {
-    if let Ok(d) = std::env::var("CUA_DATA_DIR") {
-        if !d.trim().is_empty() {
-            return std::path::PathBuf::from(d);
-        }
-    }
-    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
-    std::path::Path::new(&base).join("cua")
+    data_root::dir()
 }
 
 fn config_path() -> std::path::PathBuf {
-    data_dir().join("config.json")
+    data_root::config_path()
 }
 
 fn load_config() -> Value {
     std::fs::read(config_path())
         .ok()
         .and_then(|b| {
-            let b = b.strip_prefix(b"\xEF\xBB\xBF".as_slice()).unwrap_or(&b).to_vec();
+            let b = b
+                .strip_prefix(b"\xEF\xBB\xBF".as_slice())
+                .unwrap_or(&b)
+                .to_vec();
             serde_json::from_slice(&b).ok()
         })
         .unwrap_or_else(|| json!({}))
@@ -82,7 +85,11 @@ fn bool_of(v: &Value, key: &str, default: bool) -> bool {
 fn strings_of(v: &Value, key: &str) -> Vec<String> {
     v.get(key)
         .and_then(|x| x.as_array())
-        .map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|s| s.as_str().map(String::from))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -121,8 +128,13 @@ struct Settings {
     /// Preferred inference device for the visual detector.
     /// Written to config as `det_backend`.
     det_backend: DetBackend,
-    /// Local model root (`model_dir`). Empty means the default
-    /// `%LOCALAPPDATA%\cua\models`; `CUA_MODEL_DIR` still wins when set.
+    /// Movable data root (`data_root`): cache, recordings, sandbox/session
+    /// state, browser profiles and the default model directory. Empty means
+    /// the bootstrap directory `%LOCALAPPDATA%\cua`; `CUA_DATA_DIR` still wins.
+    /// `config.json` itself stays in the bootstrap directory.
+    data_root: String,
+    /// Local model root (`model_dir`). Empty means `<data_root>\models`; `CUA_MODEL_DIR`
+    /// still wins when set.
     model_dir: String,
     /// Which Python `cua python` uses when neither --python nor CUA_PYTHON
     /// overrides it. `Bundled` is the shipped embeddable runtime.
@@ -168,8 +180,12 @@ impl DetBackend {
             DetBackend::Cpu => "CPU",
         }
     }
-    const ALL: [DetBackend; 4] =
-        [DetBackend::Auto, DetBackend::Cuda, DetBackend::Wgpu, DetBackend::Cpu];
+    const ALL: [DetBackend; 4] = [
+        DetBackend::Auto,
+        DetBackend::Cuda,
+        DetBackend::Wgpu,
+        DetBackend::Cpu,
+    ];
 }
 
 impl Settings {
@@ -182,7 +198,10 @@ impl Settings {
         let deny_processes = {
             let list = strings_of(&v, "deny_processes");
             if list.is_empty() && !exists {
-                DEFAULT_DENY_PROCESSES.iter().map(|s| s.to_string()).collect()
+                DEFAULT_DENY_PROCESSES
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect()
             } else {
                 list
             }
@@ -190,7 +209,10 @@ impl Settings {
         let deny_key_modifiers = {
             let list = strings_of(&v, "deny_key_modifiers");
             if list.is_empty() && !exists {
-                DEFAULT_DENY_KEY_MODIFIERS.iter().map(|s| s.to_string()).collect()
+                DEFAULT_DENY_KEY_MODIFIERS
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect()
             } else {
                 list
             }
@@ -232,6 +254,12 @@ impl Settings {
                 .and_then(|x| x.as_str())
                 .map(DetBackend::from_str)
                 .unwrap_or(DetBackend::Auto),
+            data_root: v
+                .get(data_root::KEY)
+                .and_then(|x| x.as_str())
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
             model_dir: v
                 .get("model_dir")
                 .and_then(|x| x.as_str())
@@ -264,7 +292,10 @@ fn save_settings(s: &Settings) -> Result<(), String> {
     let existing = std::fs::read(config_path())
         .ok()
         .and_then(|b| {
-            let b = b.strip_prefix(b"\xEF\xBB\xBF".as_slice()).unwrap_or(&b).to_vec();
+            let b = b
+                .strip_prefix(b"\xEF\xBB\xBF".as_slice())
+                .unwrap_or(&b)
+                .to_vec();
             serde_json::from_slice::<Value>(&b).ok()
         })
         .filter(|v| v.is_object());
@@ -274,38 +305,63 @@ fn save_settings(s: &Settings) -> Result<(), String> {
     let mut v = existing.unwrap_or_else(|| json!({}));
     let obj = v.as_object_mut().unwrap();
     obj.insert("pointer_preview".into(), json!(s.pointer_preview));
-    obj.insert("session_start_show_viewer".into(), json!(s.session_start_show_viewer));
+    obj.insert(
+        "session_start_show_viewer".into(),
+        json!(s.session_start_show_viewer),
+    );
     obj.insert("session_headless".into(), json!(s.session_headless));
     obj.insert("control_border".into(), json!(s.control_border));
     obj.insert("control_center_tip".into(), json!(s.control_center_tip));
-    obj.insert("control_click_interrupt".into(), json!(s.control_click_interrupt));
+    obj.insert(
+        "control_click_interrupt".into(),
+        json!(s.control_click_interrupt),
+    );
     obj.insert("full_mode".into(), json!(s.full_mode));
-    obj.insert("require_shot_id_for_coords".into(), json!(s.require_shot_id_for_coords));
+    obj.insert(
+        "require_shot_id_for_coords".into(),
+        json!(s.require_shot_id_for_coords),
+    );
     obj.insert("rec_quality".into(), json!(s.rec_quality));
     obj.insert("rec_fps".into(), json!(s.rec_fps));
-    obj.insert("browser_import_passwords".into(), json!(s.browser_import_passwords));
+    obj.insert(
+        "browser_import_passwords".into(),
+        json!(s.browser_import_passwords),
+    );
     obj.insert("browser_port".into(), json!(s.browser_port));
     obj.insert("browser_timeout_ms".into(), json!(s.browser_timeout_ms));
     obj.insert("perception_layout".into(), json!(s.perception_layout));
     obj.insert("live_inspector".into(), json!(s.live_inspector));
     obj.insert("det_backend".into(), json!(s.det_backend.as_str()));
+    obj.insert(data_root::KEY.into(), json!(s.data_root));
     obj.insert("model_dir".into(), json!(s.model_dir));
-    obj.insert(python_runtime::MODE_KEY.into(), json!(s.python_mode.as_str()));
+    obj.insert(
+        python_runtime::MODE_KEY.into(),
+        json!(s.python_mode.as_str()),
+    );
     obj.insert(python_runtime::PATH_KEY.into(), json!(s.python_path));
     obj.insert("deny_processes".into(), json!(s.deny_processes));
     obj.insert("deny_key_modifiers".into(), json!(s.deny_key_modifiers));
     let pretty = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?;
-    std::fs::write(config_path(), pretty).map_err(|e| e.to_string())
+    let path = config_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(path, pretty).map_err(|e| e.to_string())
 }
 
 struct SettingsView {
     cfg: Settings,
-    /// `model_dir` when this window opened. A change is the trigger for the
-    /// "move existing models too?" prompt; unrelated saves must stay quiet.
+    /// `data_root` / `model_dir` when this window opened. A change is the
+    /// trigger for the corresponding "move existing files too?" prompt;
+    /// unrelated saves must stay quiet.
+    data_root_at_open: String,
     model_dir_at_open: String,
-    /// Pending model move, rendered as an in-window confirmation. Nothing is
-    /// moved until the user picks "搬运模型".
-    model_move_prompt: Option<ModelMovePlan>,
+    /// Pending move, rendered as an in-window confirmation. Nothing is moved
+    /// until the user picks the primary action. Further moves wait in
+    /// `pending_moves` so a data-root change followed by a model change does
+    /// not silently drop the second prompt.
+    move_prompt: Option<MovePlan>,
+    pending_moves: Vec<MovePlan>,
     status: Option<&'static str>,
     error: Option<String>,
     /// Read-only environment probes, refreshed on open and on demand. They
@@ -386,10 +442,64 @@ fn session_host_path() -> std::path::PathBuf {
     exe_dir().join("cua-session-host.exe")
 }
 
-struct ModelMovePlan {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MoveKind {
+    Data,
+    Model,
+}
+
+impl MoveKind {
+    fn title(self) -> &'static str {
+        match self {
+            MoveKind::Data => "本地数据目录已修改",
+            MoveKind::Model => "模型目录已修改",
+        }
+    }
+    fn subtitle(self) -> &'static str {
+        match self {
+            MoveKind::Data => "确认是否迁移现有本地数据",
+            MoveKind::Model => "确认是否同时搬运本地模型",
+        }
+    }
+    fn question(self) -> &'static str {
+        match self {
+            MoveKind::Data => "是否把现有本地数据迁到新目录？",
+            MoveKind::Model => "是否把现有模型搬到新目录？",
+        }
+    }
+    fn accept(self) -> &'static str {
+        match self {
+            MoveKind::Data => "迁移数据",
+            MoveKind::Model => "搬运模型",
+        }
+    }
+    fn detail(self) -> &'static str {
+        match self {
+            MoveKind::Data => {
+                "包含缓存、录制、沙盒/会话状态、浏览器 Profile 和默认模型；config.json 留在默认目录用于定位。"
+            }
+            MoveKind::Model => "后台移动文件；完成后原目录会清空。",
+        }
+    }
+    fn keep(self) -> &'static str {
+        match self {
+            MoveKind::Data => "不迁：只保存新地址，旧数据留在原目录。",
+            MoveKind::Model => "不搬：只保存新地址，不移动文件。",
+        }
+    }
+}
+
+#[derive(Clone)]
+struct MovePlan {
+    kind: MoveKind,
     from: PathBuf,
     to: PathBuf,
     target_nonempty: bool,
+}
+
+/// Resolve the same data root the runtime will use. `CUA_DATA_DIR` pins it.
+fn effective_data_dir(raw: &str) -> PathBuf {
+    data_root::effective(raw)
 }
 
 /// Resolve the same directory the runtime will use. An explicit
@@ -406,11 +516,7 @@ fn effective_model_dir(raw: &str) -> PathBuf {
     if !raw.is_empty() {
         return PathBuf::from(raw);
     }
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("cua")
-        .join("models")
+    data_root::dir().join("models")
 }
 
 fn path_key(p: &Path) -> String {
@@ -427,51 +533,110 @@ fn dir_has_entries(p: &Path) -> bool {
     rd.filter_map(Result::ok).next().is_some()
 }
 
-fn model_move_plan(before: &str, after: &str) -> Option<ModelMovePlan> {
+/// `config.json` is deliberately not part of the movable tree, so a bootstrap
+/// directory holding only that file has nothing to migrate.
+fn data_dir_has_payload(p: &Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(p) else {
+        return false;
+    };
+    rd.filter_map(Result::ok).any(|e| {
+        let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+        name != "config.json"
+    })
+}
+
+fn model_move_plan(before: &str, after: &str) -> Option<MovePlan> {
     let from = effective_model_dir(before);
     let to = effective_model_dir(after);
     if path_key(&from) == path_key(&to) || !dir_has_entries(&from) {
         return None;
     }
-    Some(ModelMovePlan {
+    Some(MovePlan {
+        kind: MoveKind::Model,
         target_nonempty: dir_has_entries(&to),
         from,
         to,
     })
 }
 
-/// Start robocopy detached so the settings window stays responsive. Models can
-/// be several GB; the move must outlive the settings process.
-fn spawn_model_move(plan: &ModelMovePlan) -> Result<PathBuf, String> {
+fn data_move_plan(before: &str, after: &str) -> Option<MovePlan> {
+    let from = effective_data_dir(before);
+    let to = effective_data_dir(after);
+    if path_key(&from) == path_key(&to)
+        || data_root::nested(&from, &to)
+        || !data_dir_has_payload(&from)
+    {
+        return None;
+    }
+    Some(MovePlan {
+        kind: MoveKind::Data,
+        target_nonempty: dir_has_entries(&to),
+        from,
+        to,
+    })
+}
+
+/// Stop cua-owned background processes before moving their state files.
+/// Browser windows themselves are not killed; the prompt tells the user to
+/// close CuaEdge/CuaChrome because Chromium keeps profile databases locked.
+fn stop_cua_services_for_move() {
+    let exe = exe_dir().join("cua.exe");
+    if !exe.is_file() {
+        return;
+    }
+    for args in [
+        &["daemon", "stop"][..],
+        &["host", "stop"][..],
+        &["preview", "stop"][..],
+        &["browser", "stop"][..],
+        &["perception", "serve", "--stop"][..],
+    ] {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let _ = cmd.status();
+    }
+}
+
+/// Start robocopy detached so the settings window stays responsive. Models and
+/// browser profiles can be several GB; the move must outlive the settings
+/// process. A data-root move keeps `config.json` in the bootstrap directory:
+/// it is the pointer that lets every later CLI run find the new root.
+fn spawn_move(plan: &MovePlan) -> Result<PathBuf, String> {
     let robocopy = std::env::var_os("SystemRoot")
         .map(|root| PathBuf::from(root).join("System32").join("robocopy.exe"))
         .unwrap_or_else(|| PathBuf::from("robocopy.exe"));
     if robocopy.is_absolute() && !robocopy.is_file() {
-        return Err("找不到 robocopy.exe，无法搬运模型".into());
+        return Err("找不到 robocopy.exe，无法搬运".into());
     }
-    let log = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("cua")
-        .join("model-move.log");
+    let log = if plan.kind == MoveKind::Data {
+        stop_cua_services_for_move();
+        std::env::temp_dir().join("cua-data-move.log")
+    } else {
+        data_root::base_dir().join("model-move.log")
+    };
     if let Some(parent) = log.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     let mut cmd = std::process::Command::new(&robocopy);
-    cmd.arg(&plan.from)
-        .arg(&plan.to)
-        .args([
-            "/E",
-            "/MOVE",
-            "/R:2",
-            "/W:2",
-            "/MT:8",
-            "/NFL",
-            "/NDL",
-            "/NJH",
-            "/NP",
-        ])
-        .arg(format!("/LOG+:{}", log.display()))
+    cmd.arg(&plan.from).arg(&plan.to).args([
+        "/E", "/MOVE", "/R:2", "/W:2", "/MT:8", "/NFL", "/NDL", "/NJH", "/NP",
+    ]);
+    if plan.kind == MoveKind::Data {
+        // The bootstrap config must never be moved out of its fixed location.
+        // Pass the full path so a browser profile's own config.json is copied.
+        let bootstrap = plan.from.join("config.json");
+        cmd.arg("/XF").arg(bootstrap.as_os_str());
+    }
+    cmd.arg(format!("/LOG+:{}", log.display()))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -483,7 +648,7 @@ fn spawn_model_move(plan: &ModelMovePlan) -> Result<PathBuf, String> {
     }
     cmd.spawn()
         .map(|_| log)
-        .map_err(|e| format!("启动模型搬运失败：{e}"))
+        .map_err(|e| format!("启动搬运失败：{e}"))
 }
 
 /// Start the resident preview host so the live inspector appears immediately
@@ -506,7 +671,9 @@ fn ensure_preview_host() -> Result<(), String> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    cmd.spawn().map(|_| ()).map_err(|e| format!("启动控件查看宿主失败：{e}"))
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("启动控件查看宿主失败：{e}"))
 }
 
 /// Child Sessions (WTS) — the hard prerequisite for `cua session start`.
@@ -553,12 +720,18 @@ fn probe_session_running() -> (ProbeState, String) {
     };
     let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     let pid = v.get("host_pid").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-    let sid = v.get("child_session_id").and_then(|x| x.as_u64()).unwrap_or(0);
+    let sid = v
+        .get("child_session_id")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
     if pid == 0 {
         return (ProbeState::Warn, "无运行中的子会话".into());
     }
     if pid_alive(pid) {
-        (ProbeState::Ok, format!("运行中 · 宿主 pid {pid} · 会话 {sid}"))
+        (
+            ProbeState::Ok,
+            format!("运行中 · 宿主 pid {pid} · 会话 {sid}"),
+        )
     } else {
         (ProbeState::Warn, "状态文件残留，宿主已退出".into())
     }
@@ -595,7 +768,10 @@ fn probe_browser_bridge() -> (ProbeState, String) {
     let body = http_get_health(port);
     match body {
         Some(v) => {
-            let ext = v.get("extension").and_then(|x| x.as_bool()).unwrap_or(false);
+            let ext = v
+                .get("extension")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
             let build = v
                 .get("extension_build")
                 .and_then(|x| x.as_str())
@@ -631,7 +807,8 @@ fn http_get_health(port: u16) -> Option<Value> {
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(300)).ok()?;
     let _ = s.set_read_timeout(Some(Duration::from_millis(600)));
     let _ = s.set_write_timeout(Some(Duration::from_millis(600)));
-    let req = format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    let req =
+        format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
     s.write_all(req.as_bytes()).ok()?;
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -665,7 +842,9 @@ fn probe_preview_host() -> (ProbeState, String) {
         if !name.starts_with("preview-") || !name.ends_with(".json") {
             continue;
         }
-        let Ok(bytes) = std::fs::read(e.path()) else { continue };
+        let Ok(bytes) = std::fs::read(e.path()) else {
+            continue;
+        };
         let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         let pid = v.get("pid").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
         if pid != 0 && pid_alive(pid) {
@@ -692,7 +871,10 @@ fn probe_rec_encoder() -> (ProbeState, String) {
         Some(p) if std::path::Path::new(&p).is_file() => {
             (ProbeState::Ok, format!("内置 H.264 + ffmpeg 回退（{p}）"))
         }
-        Some(p) => (ProbeState::Warn, format!("内置 H.264 可用；ffmpeg_path 无效（{p}）")),
+        Some(p) => (
+            ProbeState::Warn,
+            format!("内置 H.264 可用；ffmpeg_path 无效（{p}）"),
+        ),
         None => (ProbeState::Ok, "内置 H.264（Media Foundation）".into()),
     }
 }
@@ -844,23 +1026,59 @@ fn python_mode_label(mode: PythonMode) -> &'static str {
 fn run_probes() -> Vec<Probe> {
     let mut out = Vec::new();
     let (s, d) = probe_config();
-    out.push(Probe { label: "配置文件", state: s, detail: d });
+    out.push(Probe {
+        label: "配置文件",
+        state: s,
+        detail: d,
+    });
     let (s, d) = probe_python();
-    out.push(Probe { label: "Python 运行时", state: s, detail: d });
+    out.push(Probe {
+        label: "Python 运行时",
+        state: s,
+        detail: d,
+    });
     let (s, d) = probe_child_sessions();
-    out.push(Probe { label: "子会话（WTS）", state: s, detail: d });
+    out.push(Probe {
+        label: "子会话（WTS）",
+        state: s,
+        detail: d,
+    });
     let (s, d) = probe_session_host();
-    out.push(Probe { label: "子会话宿主", state: s, detail: d });
+    out.push(Probe {
+        label: "子会话宿主",
+        state: s,
+        detail: d,
+    });
     let (s, d) = probe_session_running();
-    out.push(Probe { label: "子会话运行中", state: s, detail: d });
+    out.push(Probe {
+        label: "子会话运行中",
+        state: s,
+        detail: d,
+    });
     let (s, d) = probe_browser_bridge();
-    out.push(Probe { label: "浏览器桥接", state: s, detail: d });
+    out.push(Probe {
+        label: "浏览器桥接",
+        state: s,
+        detail: d,
+    });
     let (s, d) = probe_preview_host();
-    out.push(Probe { label: "指针预览宿主", state: s, detail: d });
+    out.push(Probe {
+        label: "指针预览宿主",
+        state: s,
+        detail: d,
+    });
     let (s, d) = probe_rec_encoder();
-    out.push(Probe { label: "录制编码器", state: s, detail: d });
+    out.push(Probe {
+        label: "录制编码器",
+        state: s,
+        detail: d,
+    });
     let (s, d) = probe_cuda();
-    out.push(Probe { label: "CUDA 环境", state: s, detail: d });
+    out.push(Probe {
+        label: "CUDA 环境",
+        state: s,
+        detail: d,
+    });
     out
 }
 
@@ -896,11 +1114,14 @@ enum Num {
 impl SettingsView {
     fn new() -> Self {
         let cfg = Settings::load();
+        let data_root_at_open = cfg.data_root.clone();
         let model_dir_at_open = cfg.model_dir.clone();
         SettingsView {
             cfg,
+            data_root_at_open,
             model_dir_at_open,
-            model_move_prompt: None,
+            move_prompt: None,
+            pending_moves: Vec::new(),
             status: None,
             error: None,
             health: run_probes(),
@@ -911,7 +1132,9 @@ impl SettingsView {
     fn toggle(&mut self, t: Toggle, cx: &mut Context<Self>) {
         match t {
             Toggle::Preview => self.cfg.pointer_preview = !self.cfg.pointer_preview,
-            Toggle::ShowViewer => self.cfg.session_start_show_viewer = !self.cfg.session_start_show_viewer,
+            Toggle::ShowViewer => {
+                self.cfg.session_start_show_viewer = !self.cfg.session_start_show_viewer
+            }
             Toggle::Headless => self.cfg.session_headless = !self.cfg.session_headless,
             Toggle::ControlBorder => self.cfg.control_border = !self.cfg.control_border,
             Toggle::ControlCenterTip => self.cfg.control_center_tip = !self.cfg.control_center_tip,
@@ -919,8 +1142,12 @@ impl SettingsView {
                 self.cfg.control_click_interrupt = !self.cfg.control_click_interrupt
             }
             Toggle::FullMode => self.cfg.full_mode = !self.cfg.full_mode,
-            Toggle::RequireShot => self.cfg.require_shot_id_for_coords = !self.cfg.require_shot_id_for_coords,
-            Toggle::ImportPasswords => self.cfg.browser_import_passwords = !self.cfg.browser_import_passwords,
+            Toggle::RequireShot => {
+                self.cfg.require_shot_id_for_coords = !self.cfg.require_shot_id_for_coords
+            }
+            Toggle::ImportPasswords => {
+                self.cfg.browser_import_passwords = !self.cfg.browser_import_passwords
+            }
             Toggle::PerceptionLayout => self.cfg.perception_layout = !self.cfg.perception_layout,
             Toggle::LiveInspector => self.cfg.live_inspector = !self.cfg.live_inspector,
         }
@@ -938,7 +1165,10 @@ impl SettingsView {
     fn toggle_chip(&mut self, c: Chip, cx: &mut Context<Self>) {
         let (list, item) = match c {
             Chip::DenyProcess(i) => (&mut self.cfg.deny_processes, KNOWN_DENY_PROCESSES[i]),
-            Chip::DenyModifier(i) => (&mut self.cfg.deny_key_modifiers, KNOWN_DENY_KEY_MODIFIERS[i]),
+            Chip::DenyModifier(i) => (
+                &mut self.cfg.deny_key_modifiers,
+                KNOWN_DENY_KEY_MODIFIERS[i],
+            ),
         };
         let item = item.to_string();
         match list.iter().position(|x| *x == item) {
@@ -969,7 +1199,7 @@ impl SettingsView {
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
-        if self.model_move_prompt.is_some() {
+        if self.move_prompt.is_some() {
             return;
         }
         if self.cfg.python_mode == PythonMode::Custom
@@ -980,18 +1210,59 @@ impl SettingsView {
             cx.notify();
             return;
         }
+        if self.cfg.data_root != self.data_root_at_open && data_root::env_override() {
+            self.error = Some("CUA_DATA_DIR 环境变量已覆盖数据目录，未保存".into());
+            self.status = None;
+            cx.notify();
+            return;
+        }
+        let data_after = self.cfg.data_root.trim();
+        if !data_after.is_empty() && !Path::new(data_after).is_dir() {
+            self.error = Some("新数据目录不存在或不是文件夹，未保存".into());
+            self.status = None;
+            cx.notify();
+            return;
+        }
+        let from = effective_data_dir(&self.data_root_at_open);
+        let to = effective_data_dir(data_after);
+        let data_changed = path_key(&from) != path_key(&to);
+        if data_root::nested(&from, &to) && path_key(&from) != path_key(&to) {
+            self.error = Some("新数据目录不能是旧目录本身、子目录或父目录，未保存".into());
+            self.status = None;
+            cx.notify();
+            return;
+        }
+        let data_before = self.data_root_at_open.clone();
         let model_before = self.model_dir_at_open.clone();
+        let mut plans = Vec::new();
+        if let Some(plan) = data_move_plan(&data_before, &self.cfg.data_root) {
+            plans.push(plan);
+        }
+        if let Some(plan) = model_move_plan(&model_before, &self.cfg.model_dir) {
+            plans.push(plan);
+        }
         match save_settings(&self.cfg) {
             Ok(()) => {
+                self.data_root_at_open = self.cfg.data_root.clone();
                 self.model_dir_at_open = self.cfg.model_dir.clone();
                 self.error = None;
+                if data_changed {
+                    // Daemons keep metadata in the old root; stop them before
+                    // the next command starts a second copy in the new one.
+                    stop_cua_services_for_move();
+                }
                 let mut status = "已保存 — 下一次 cua 命令即生效";
                 let mut error = None;
-                if let Some(plan) = model_move_plan(&model_before, &self.cfg.model_dir) {
-                    self.model_move_prompt = Some(plan);
-                    status = "已保存 — 是否搬运模型？";
+                let data_move = plans.iter().any(|p| p.kind == MoveKind::Data);
+                self.move_prompt = plans.first().cloned();
+                self.pending_moves = plans.into_iter().skip(1).collect();
+                if let Some(plan) = self.move_prompt.as_ref() {
+                    status = match plan.kind {
+                        MoveKind::Data => "已保存 — 是否迁移本地数据？",
+                        MoveKind::Model => "已保存 — 是否搬运模型？",
+                    };
                 }
-                if self.cfg.live_inspector {
+                if self.cfg.live_inspector && !data_move {
                     match ensure_preview_host() {
                         Ok(()) => {
                             status = "已保存 — 控件查看宿主已启动";
@@ -1002,8 +1273,12 @@ impl SettingsView {
                         }
                     }
                 }
-                if self.model_move_prompt.is_some() {
-                    status = "已保存 — 是否搬运模型？";
+                if self.move_prompt.is_some() {
+                    status = match self.move_prompt.as_ref().map(|p| p.kind) {
+                        Some(MoveKind::Data) => "已保存 — 是否迁移本地数据？",
+                        Some(MoveKind::Model) => "已保存 — 是否搬运模型？",
+                        None => status,
+                    };
                 }
                 self.status = Some(status);
                 self.error = error;
@@ -1016,26 +1291,68 @@ impl SettingsView {
         cx.notify();
     }
 
-    fn accept_model_move(&mut self, cx: &mut Context<Self>) {
-        let Some(plan) = self.model_move_prompt.take() else {
+    fn advance_move(&mut self) {
+        self.move_prompt = if self.pending_moves.is_empty() {
+            None
+        } else {
+            Some(self.pending_moves.remove(0))
+        };
+    }
+
+    fn accept_move(&mut self, cx: &mut Context<Self>) {
+        let Some(plan) = self.move_prompt.take() else {
             return;
         };
-        match spawn_model_move(&plan) {
+        let kind = plan.kind;
+        match spawn_move(&plan) {
             Ok(_) => {
-                self.status = Some("已保存 — 模型正在后台搬运");
+                self.status = Some(match kind {
+                    MoveKind::Data => "已保存 — 本地数据正在后台迁移",
+                    MoveKind::Model => "已保存 — 模型正在后台搬运",
+                });
                 self.error = None;
             }
             Err(e) => {
-                self.status = Some("已保存 — 模型搬运未启动");
+                self.status = Some(match kind {
+                    MoveKind::Data => "已保存 — 本地数据迁移未启动",
+                    MoveKind::Model => "已保存 — 模型搬运未启动",
+                });
                 self.error = Some(e);
             }
+        }
+        self.advance_move();
+        if self.move_prompt.is_some() {
+            self.status = Some("已保存 — 还有待确认的搬运");
         }
         cx.notify();
     }
 
-    fn decline_model_move(&mut self, cx: &mut Context<Self>) {
-        self.model_move_prompt = None;
-        self.status = Some("已保存 — 未搬运模型");
+    fn decline_move(&mut self, cx: &mut Context<Self>) {
+        let Some(plan) = self.move_prompt.take() else {
+            return;
+        };
+        self.status = Some(match plan.kind {
+            MoveKind::Data => "已保存 — 未迁移本地数据",
+            MoveKind::Model => "已保存 — 未搬运模型",
+        });
+        self.advance_move();
+        if self.move_prompt.is_some() {
+            self.status = Some("已保存 — 还有待确认的搬运");
+        }
+        cx.notify();
+    }
+
+    fn pick_data_dir(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = choose_data_dir() {
+            self.cfg.data_root = path;
+            self.status = None;
+            cx.notify();
+        }
+    }
+
+    fn clear_data_dir(&mut self, cx: &mut Context<Self>) {
+        self.cfg.data_root.clear();
+        self.status = None;
         cx.notify();
     }
 
@@ -1107,7 +1424,7 @@ fn path_panel(label: &'static str, path: &Path) -> impl IntoElement {
 /// In-window confirmation, deliberately built from the same primitives as the
 /// settings sections: #202020/#282828 surfaces, 11–13px labels, white primary
 /// actions. The overlay occludes the form beneath it until the user decides.
-fn model_move_dialog(plan: &ModelMovePlan, cx: &mut Context<SettingsView>) -> impl IntoElement {
+fn move_dialog(plan: &MovePlan, cx: &mut Context<SettingsView>) -> impl IntoElement {
     let mut body = div()
         .flex()
         .flex_col()
@@ -1120,7 +1437,7 @@ fn model_move_dialog(plan: &ModelMovePlan, cx: &mut Context<SettingsView>) -> im
                 .text_size(px(13.))
                 .text_color(rgb(0xffffff))
                 .font_weight(FontWeight::MEDIUM)
-                .child("是否把现有模型搬到新目录？"),
+                .child(plan.kind.question()),
         )
         .child(
             div()
@@ -1131,15 +1448,23 @@ fn model_move_dialog(plan: &ModelMovePlan, cx: &mut Context<SettingsView>) -> im
                     div()
                         .text_size(px(11.))
                         .text_color(rgb(0x8a8a8a))
-                        .child("搬运：后台移动文件；完成后原目录会清空。"),
+                        .child(plan.kind.detail()),
                 )
                 .child(
                     div()
                         .text_size(px(11.))
                         .text_color(rgb(0x8a8a8a))
-                        .child("不搬：只保存新地址，不移动文件。"),
+                        .child(plan.kind.keep()),
                 ),
         );
+    if plan.kind == MoveKind::Data {
+        body = body.child(
+            div()
+                .text_size(px(11.))
+                .text_color(rgb(0xc9a45a))
+                .child("迁移前会停止 cua 后台进程；请先关闭 CuaEdge/CuaChrome 窗口。"),
+        );
+    }
     if plan.target_nonempty {
         body = body.child(
             div()
@@ -1170,7 +1495,7 @@ fn model_move_dialog(plan: &ModelMovePlan, cx: &mut Context<SettingsView>) -> im
     }
 
     let decline = div()
-        .id("model-move-decline")
+        .id("move-decline")
         .flex()
         .items_center()
         .justify_center()
@@ -1183,11 +1508,15 @@ fn model_move_dialog(plan: &ModelMovePlan, cx: &mut Context<SettingsView>) -> im
         .text_color(rgb(0xc9c9c9))
         .cursor_pointer()
         .hover(|s| s.bg(rgb(0x2b2b2b)))
-        .on_click(cx.listener(|this, _ev, _window, cx| this.decline_model_move(cx)))
-        .child("不搬");
+        .on_click(cx.listener(|this, _ev, _window, cx| this.decline_move(cx)))
+        .child(if plan.kind == MoveKind::Data {
+            "不迁"
+        } else {
+            "不搬"
+        });
 
     let accept = div()
-        .id("model-move-accept")
+        .id("move-accept")
         .flex()
         .items_center()
         .justify_center()
@@ -1200,11 +1529,11 @@ fn model_move_dialog(plan: &ModelMovePlan, cx: &mut Context<SettingsView>) -> im
         .font_weight(FontWeight::SEMIBOLD)
         .cursor_pointer()
         .hover(|s| s.bg(rgb(0xd4d4d4)))
-        .on_click(cx.listener(|this, _ev, _window, cx| this.accept_model_move(cx)))
-        .child("搬运模型");
+        .on_click(cx.listener(|this, _ev, _window, cx| this.accept_move(cx)))
+        .child(plan.kind.accept());
 
     let card = div()
-        .id("model-move-dialog")
+        .id("move-dialog")
         .flex()
         .flex_col()
         .gap(px(14.))
@@ -1224,13 +1553,13 @@ fn model_move_dialog(plan: &ModelMovePlan, cx: &mut Context<SettingsView>) -> im
                     div()
                         .text_size(px(16.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child("模型目录已修改"),
+                        .child(plan.kind.title()),
                 )
                 .child(
                     div()
                         .text_size(px(11.))
                         .text_color(rgb(0x737373))
-                        .child("确认是否同时搬运本地模型"),
+                        .child(plan.kind.subtitle()),
                 ),
         )
         .child(body)
@@ -1246,7 +1575,7 @@ fn model_move_dialog(plan: &ModelMovePlan, cx: &mut Context<SettingsView>) -> im
         );
 
     div()
-        .id("model-move-backdrop")
+        .id("move-backdrop")
         .absolute()
         .top(px(0.))
         .left(px(0.))
@@ -1265,7 +1594,11 @@ impl Render for SettingsView {
         let deny_processes = self.cfg.deny_processes.clone();
         let deny_mods = self.cfg.deny_key_modifiers.clone();
 
-        let mut row = |label: &'static str, hint: &'static str, on: bool, t: Toggle, cx: &mut Context<Self>| {
+        let mut row = |label: &'static str,
+                       hint: &'static str,
+                       on: bool,
+                       t: Toggle,
+                       cx: &mut Context<Self>| {
             div()
                 .id(SharedString::from(format!("row-{}", label)))
                 .flex()
@@ -1305,30 +1638,33 @@ impl Render for SettingsView {
             let mut wrap = div().flex().flex_wrap().gap(px(6.)).w_full();
             for (i, item) in items.iter().enumerate() {
                 let on = active.iter().any(|x| x == item);
-                wrap = wrap.child(
-                    div()
-                        .id(SharedString::from(format!("chip-{}-{}", title, item)))
-                        .flex()
-                        .items_center()
-                        .px(px(9.))
-                        .py(px(5.))
-                        .rounded(px(999.))
-                        .text_size(px(12.))
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _ev, _window, cx| this.toggle_chip(chip(i), cx)))
-                        .when(on, |s| {
-                            s.bg(rgb(0xffffff))
-                                .text_color(rgb(0x000000))
-                                .font_weight(FontWeight::MEDIUM)
-                        })
-                        .when(!on, |s| {
-                            s.bg(rgb(0x2b2b2b))
-                                .text_color(rgb(0x8a8a8a))
-                                .border_1()
-                                .border_color(rgb(0x3d3d3d))
-                        })
-                        .child((*item).to_string()),
-                );
+                wrap =
+                    wrap.child(
+                        div()
+                            .id(SharedString::from(format!("chip-{}-{}", title, item)))
+                            .flex()
+                            .items_center()
+                            .px(px(9.))
+                            .py(px(5.))
+                            .rounded(px(999.))
+                            .text_size(px(12.))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                this.toggle_chip(chip(i), cx)
+                            }))
+                            .when(on, |s| {
+                                s.bg(rgb(0xffffff))
+                                    .text_color(rgb(0x000000))
+                                    .font_weight(FontWeight::MEDIUM)
+                            })
+                            .when(!on, |s| {
+                                s.bg(rgb(0x2b2b2b))
+                                    .text_color(rgb(0x8a8a8a))
+                                    .border_1()
+                                    .border_color(rgb(0x3d3d3d))
+                            })
+                            .child((*item).to_string()),
+                    );
             }
             section(
                 title,
@@ -1425,8 +1761,129 @@ impl Render for SettingsView {
             cx,
         ));
 
+        // 本地数据：所有可迁移的缓存/录制/浏览器 Profile/默认模型都挂在这个根目录。
+        // config.json 本身留在固定 bootstrap 目录，只负责指向新根目录。
+        let default_data_dir = data_root::base_dir();
+        let data_path = if data_root::env_override() {
+            format!("CUA_DATA_DIR：{}", default_data_dir.display())
+        } else if self.cfg.data_root.trim().is_empty() {
+            format!("默认：{}", default_data_dir.display())
+        } else {
+            self.cfg.data_root.clone()
+        };
+        let data_path_color = if data_root::env_override() {
+            0xc9a45a
+        } else if self.cfg.data_root.trim().is_empty() {
+            0x8a8a8a
+        } else {
+            0xd6d6d6
+        };
+        let mut data_rows = div().flex().flex_col().gap(px(2.)).w_full();
+        data_rows = data_rows.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .w_full()
+                .py(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w(px(0.))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(rgb(0xffffff))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("本地数据目录"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(0x8a8a8a))
+                                .child("缓存、录制、沙盒/会话状态、浏览器 Profile、默认模型；config.json 留在默认目录定位"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .id("pick-data-dir")
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .px(px(12.))
+                                .py(px(6.))
+                                .rounded(px(8.))
+                                .border_1()
+                                .border_color(rgb(0x3d3d3d))
+                                .text_size(px(12.))
+                                .text_color(rgb(0xc9c9c9))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(0x2b2b2b)))
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    this.pick_data_dir(cx)
+                                }))
+                                .child("选择文件夹…"),
+                        )
+                        .child(
+                            div()
+                                .id("clear-data-dir")
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .px(px(10.))
+                                .py(px(6.))
+                                .rounded(px(8.))
+                                .text_size(px(12.))
+                                .text_color(rgb(0x8a8a8a))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(0x2b2b2b)))
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    this.clear_data_dir(cx)
+                                }))
+                                .child("默认"),
+                        ),
+                ),
+        );
+        data_rows = data_rows.child(
+            div()
+                .flex()
+                .items_center()
+                .w_full()
+                .px(px(10.))
+                .py(px(7.))
+                .rounded(px(8.))
+                .bg(rgb(0x202020))
+                .border_1()
+                .border_color(rgb(0x353535))
+                .min_w(px(0.))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(px(11.))
+                        .text_color(rgb(data_path_color))
+                        .child(data_path),
+                ),
+        );
+        if data_root::env_override() {
+            data_rows = data_rows.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(0xc9a45a))
+                    .child("CUA_DATA_DIR 环境变量已覆盖此设置；取消该变量后才能改这里。"),
+            );
+        }
+
         // 模型：本地根目录。留空走默认路径，环境变量仍然最优先。
-        let default_model_dir = data_dir().join("models");
+        let default_model_dir = effective_data_dir(&self.cfg.data_root).join("models");
         let model_path = if self.cfg.model_dir.trim().is_empty() {
             format!("默认：{}", default_model_dir.display())
         } else {
@@ -1459,10 +1916,9 @@ impl Render for SettingsView {
                                 .child("模型本地地址"),
                         )
                         .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(rgb(0x8a8a8a))
-                                .child("本地模型根目录；CUA_MODEL_DIR 环境变量优先，留空用默认目录"),
+                            div().text_size(px(11.)).text_color(rgb(0x8a8a8a)).child(
+                                "本地模型根目录；CUA_MODEL_DIR 环境变量优先，留空用默认目录",
+                            ),
                         ),
                 )
                 .child(
@@ -1485,9 +1941,9 @@ impl Render for SettingsView {
                                 .text_color(rgb(0xc9c9c9))
                                 .cursor_pointer()
                                 .hover(|s| s.bg(rgb(0x2b2b2b)))
-                                .on_click(cx.listener(|this, _ev, _window, cx| {
-                                    this.pick_model_dir(cx)
-                                }))
+                                .on_click(
+                                    cx.listener(|this, _ev, _window, cx| this.pick_model_dir(cx)),
+                                )
                                 .child("选择文件夹…"),
                         )
                         .child(
@@ -1503,9 +1959,9 @@ impl Render for SettingsView {
                                 .text_color(rgb(0x8a8a8a))
                                 .cursor_pointer()
                                 .hover(|s| s.bg(rgb(0x2b2b2b)))
-                                .on_click(cx.listener(|this, _ev, _window, cx| {
-                                    this.clear_model_dir(cx)
-                                }))
+                                .on_click(
+                                    cx.listener(|this, _ev, _window, cx| this.clear_model_dir(cx)),
+                                )
                                 .child("默认"),
                         ),
                 ),
@@ -1700,7 +2156,12 @@ impl Render for SettingsView {
             .hover(|s| s.bg(rgb(0x2b2b2b)))
             .on_click(cx.listener(|this, _ev, _window, cx| this.pick_python_dir(cx)))
             .child("选择目录…");
-        let mut python_actions = div().flex().items_center().gap(px(6.)).w_full().child(pick_python);
+        let mut python_actions = div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .w_full()
+            .child(pick_python);
         if !self.cfg.python_path.trim().is_empty() || self.cfg.python_mode != PythonMode::Bundled {
             python_actions = python_actions.child(
                 div()
@@ -1752,6 +2213,7 @@ impl Render for SettingsView {
             .track_scroll(&self.scroll);
 
         body = body.child(section("常规", full_rows, cx));
+        body = body.child(section("本地数据", data_rows, cx));
         body = body.child(section("模型", model_rows, cx));
         body = body.child(section("Python", python_rows, cx));
         body = body.child(section("主会话控制", control_rows, cx));
@@ -1854,7 +2316,6 @@ impl Render for SettingsView {
         );
         body = body.child(section("感知（视觉检测）", perception_rows, cx));
 
-
         body = body.child(chips(
             "拒绝进程（这些进程上的输入会被拒绝）",
             KNOWN_DENY_PROCESSES,
@@ -1939,17 +2400,24 @@ impl Render for SettingsView {
         // 固定底栏：保存状态 + 按钮
         let mut bar = div().flex().items_center().justify_between().w_full();
         bar = bar.child(
-            div().flex().flex_col().gap(px(2.)).child(match (&self.status, &self.error) {
-                (Some(s), _) => div()
-                    .text_size(px(12.))
-                    .text_color(rgb(0xffffff))
-                    .child(s.to_string()),
-                (_, Some(e)) => div()
-                    .text_size(px(12.))
-                    .text_color(rgb(0x8a8a8a))
-                    .child(format!("保存失败：{e}")),
-                _ => div().text_size(px(12.)).text_color(rgb(0x525252)).child("修改后点击保存"),
-            }),
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(match (&self.status, &self.error) {
+                    (Some(s), _) => div()
+                        .text_size(px(12.))
+                        .text_color(rgb(0xffffff))
+                        .child(s.to_string()),
+                    (_, Some(e)) => div()
+                        .text_size(px(12.))
+                        .text_color(rgb(0x8a8a8a))
+                        .child(format!("保存失败：{e}")),
+                    _ => div()
+                        .text_size(px(12.))
+                        .text_color(rgb(0x525252))
+                        .child("修改后点击保存"),
+                }),
         );
         bar = bar.child(
             div()
@@ -1970,8 +2438,8 @@ impl Render for SettingsView {
         );
         // 三段式根布局：头部固定、主体滚动、底栏固定；确认弹窗是根布局上的
         // 绝对定位覆盖层，避免另起原生窗口。
-        let modal = if let Some(plan) = &self.model_move_prompt {
-            Some(model_move_dialog(plan, cx))
+        let modal = if let Some(plan) = &self.move_prompt {
+            Some(move_dialog(plan, cx))
         } else {
             None
         };
@@ -1994,7 +2462,11 @@ impl Render for SettingsView {
     }
 }
 
-fn section(title: &'static str, body: impl IntoElement, cx: &mut Context<SettingsView>) -> impl IntoElement {
+fn section(
+    title: &'static str,
+    body: impl IntoElement,
+    cx: &mut Context<SettingsView>,
+) -> impl IntoElement {
     let _ = cx;
     div()
         .flex()
@@ -2124,9 +2596,7 @@ fn screen_scale() -> f32 {
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
     };
-    use windows::Win32::UI::HiDpi::{
-        GetDpiForMonitor, MDT_EFFECTIVE_DPI,
-    };
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
     unsafe {
         let pt = POINT { x: 0, y: 0 };
         let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
@@ -2177,9 +2647,16 @@ fn main() {
             }),
             ..Default::default()
         };
-        cx.open_window(options, |_, cx| cx.new(|_| SettingsView::new())).unwrap();
+        cx.open_window(options, |_, cx| cx.new(|_| SettingsView::new()))
+            .unwrap();
         cx.activate(true);
     });
+}
+
+/// Pick the movable local data root. Same folder picker as the model setting;
+/// the prompt after saving handles copying the existing tree.
+fn choose_data_dir() -> Option<String> {
+    choose_folder("选择本地数据目录")
 }
 
 /// Pick a local model root with the classic shell folder dialog. The settings
@@ -2197,9 +2674,7 @@ fn choose_python_dir() -> Option<String> {
 
 fn choose_folder(title: &str) -> Option<String> {
     use windows::core::{PCWSTR, PWSTR};
-    use windows::Win32::System::Com::{
-        CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED,
-    };
+    use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
     use windows::Win32::UI::Shell::{
         SHBrowseForFolderW, SHGetPathFromIDListW, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS,
         BROWSEINFOW,
@@ -2250,12 +2725,16 @@ mod tests {
     fn settings_save_load_and_guards() {
         let dir = isolated_dir();
         std::env::set_var("CUA_DATA_DIR", &dir);
+        std::env::set_var("CUA_CONFIG_DIR", &dir);
 
         // 1. absent config previews the shipped deny lists
         let s = Settings::load();
         assert_eq!(
             s.deny_processes,
-            DEFAULT_DENY_PROCESSES.iter().map(|x| x.to_string()).collect::<Vec<_>>()
+            DEFAULT_DENY_PROCESSES
+                .iter()
+                .map(|x| x.to_string())
+                .collect::<Vec<_>>()
         );
         assert_eq!(s.python_mode, PythonMode::Bundled);
         assert!(s.python_path.is_empty());
@@ -2283,6 +2762,7 @@ mod tests {
             perception_layout: true,
             live_inspector: true,
             det_backend: DetBackend::Cuda,
+            data_root: "D:\\cua-data".into(),
             model_dir: "D:\\cua-models".into(),
             python_mode: PythonMode::Custom,
             python_path: "D:\\Python313".into(),
@@ -2293,29 +2773,69 @@ mod tests {
         let raw = load_config();
         // an unknown key the settings app never models must survive untouched
         assert_eq!(
-            raw.get("levels").and_then(|x| x.get("close")).and_then(|x| x.as_str()),
+            raw.get("levels")
+                .and_then(|x| x.get("close"))
+                .and_then(|x| x.as_str()),
             Some("confirm")
         );
-        assert_eq!(raw.get("pointer_preview").and_then(|x| x.as_bool()), Some(false));
-        assert_eq!(raw.get("session_headless").and_then(|x| x.as_bool()), Some(true));
-        assert_eq!(raw.get("control_border").and_then(|x| x.as_bool()), Some(true));
-        assert_eq!(raw.get("control_center_tip").and_then(|x| x.as_bool()), Some(true));
-        assert_eq!(raw.get("control_click_interrupt").and_then(|x| x.as_bool()), Some(true));
+        assert_eq!(
+            raw.get("pointer_preview").and_then(|x| x.as_bool()),
+            Some(false)
+        );
+        assert_eq!(
+            raw.get("session_headless").and_then(|x| x.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            raw.get("control_border").and_then(|x| x.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            raw.get("control_center_tip").and_then(|x| x.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            raw.get("control_click_interrupt").and_then(|x| x.as_bool()),
+            Some(true)
+        );
         assert_eq!(raw.get("rec_quality").and_then(|x| x.as_u64()), Some(65));
         assert_eq!(raw.get("rec_fps").and_then(|x| x.as_u64()), Some(5));
         // browser_port must survive as the user set it, not be overwritten by
         // the round-trip (the fixture starts with 8765).
         assert_eq!(raw.get("browser_port").and_then(|x| x.as_u64()), Some(9001));
         assert_eq!(
-            raw.get("browser_import_passwords").and_then(|x| x.as_bool()),
+            raw.get("browser_import_passwords")
+                .and_then(|x| x.as_bool()),
             Some(false)
         );
-        assert_eq!(raw.get("perception_layout").and_then(|x| x.as_bool()), Some(true));
-        assert_eq!(raw.get("live_inspector").and_then(|x| x.as_bool()), Some(true));
-        assert_eq!(raw.get("det_backend").and_then(|x| x.as_str()), Some("cuda"));
-        assert_eq!(raw.get("model_dir").and_then(|x| x.as_str()), Some("D:\\cua-models"));
-        assert_eq!(raw.get("python_mode").and_then(|x| x.as_str()), Some("custom"));
-        assert_eq!(raw.get("python_path").and_then(|x| x.as_str()), Some("D:\\Python313"));
+        assert_eq!(
+            raw.get("perception_layout").and_then(|x| x.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            raw.get("live_inspector").and_then(|x| x.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            raw.get("det_backend").and_then(|x| x.as_str()),
+            Some("cuda")
+        );
+        assert_eq!(
+            raw.get("data_root").and_then(|x| x.as_str()),
+            Some("D:\\cua-data")
+        );
+        assert_eq!(
+            raw.get("model_dir").and_then(|x| x.as_str()),
+            Some("D:\\cua-models")
+        );
+        assert_eq!(
+            raw.get("python_mode").and_then(|x| x.as_str()),
+            Some("custom")
+        );
+        assert_eq!(
+            raw.get("python_path").and_then(|x| x.as_str()),
+            Some("D:\\Python313")
+        );
         let reloaded = Settings::load();
         assert!(!reloaded.pointer_preview);
         assert!(reloaded.session_start_show_viewer);
@@ -2326,10 +2846,14 @@ mod tests {
         assert!(!reloaded.require_shot_id_for_coords);
         assert_eq!(reloaded.rec_quality, 65);
         assert_eq!(reloaded.rec_fps, 5);
+        assert_eq!(reloaded.data_root, "D:\\cua-data");
         assert_eq!(reloaded.model_dir, "D:\\cua-models");
         assert_eq!(reloaded.python_mode, PythonMode::Custom);
         assert_eq!(reloaded.python_path, "D:\\Python313");
-        assert_eq!(reloaded.deny_processes, vec!["cmd".to_string(), "extra-custom".to_string()]);
+        assert_eq!(
+            reloaded.deny_processes,
+            vec!["cmd".to_string(), "extra-custom".to_string()]
+        );
 
         // 3. a malformed config is never overwritten
         std::fs::write(config_path(), b"not json at all {").unwrap();
@@ -2338,7 +2862,7 @@ mod tests {
         assert_eq!(std::fs::read(config_path()).unwrap(), b"not json at all {");
 
         std::env::remove_var("CUA_DATA_DIR");
+        std::env::remove_var("CUA_CONFIG_DIR");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
-

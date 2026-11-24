@@ -1,9 +1,9 @@
 //! Persistent audit trail: periodically drains every connected slot's in-memory
-//! audit ring into `%LOCALAPPDATA%\cua\audit\<date>.jsonl` (one JSON object per
-//! line, `{ts, slot, seq, ...entry}`), so the history survives browser and
-//! service-worker restarts. The ring itself is 500 entries and dies with the
-//! extension; this file is the durable record the old Node `audit tail
-//! --follow` used to keep.
+//! audit ring into `<data_root>\audit\<date>.jsonl` (default root
+//! `%LOCALAPPDATA%\cua`; one JSON object per line, `{ts, slot, seq, ...entry}`),
+//! so the history survives browser and service-worker restarts. The ring itself
+//! is 500 entries and dies with the extension; this file is the durable record
+//! the old Node `audit tail --follow` used to keep.
 //!
 //! Cursor per slot: `audit.tail {since_seq}` is incremental, so a reconnect
 //! catches up instead of re-reading. A service-worker restart resets the ring's

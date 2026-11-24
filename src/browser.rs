@@ -128,7 +128,13 @@ pub fn extension_dir() -> Option<PathBuf> {
             }
         }
     }
-    None
+    // A bin-only deployment has no checkout; the installed copy lives under the
+    // movable data root, so it must follow a data-root change too.
+    let installed = bcfg::default_extension_dir();
+    installed
+        .join("manifest.json")
+        .is_file()
+        .then_some(installed)
 }
 
 /// Directories worth probing: next to the running cua.exe, then up to three

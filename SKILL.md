@@ -131,7 +131,10 @@ cua perception serve --idle-minutes 30 | --stop     # CUA_PERCEPTION_SERVE=0 dis
 ```
 
 Model root: `CUA_MODEL_DIR` or `cua settings` → 模型 → 模型本地地址, falling back to
-`%LOCALAPPDATA%\cua\models`. Repos: `cjc1887415157/yolov9e`,
+`<data_root>\models`. Data root: `CUA_DATA_DIR` or `cua settings` → 本地数据 → 本地数据目录
+(config key `data_root`), default `%LOCALAPPDATA%\cua`; it holds cache, recordings,
+sandbox/session state, browser profiles and the default model tree. `config.json` itself
+stays in `%LOCALAPPDATA%\cua` as the bootstrap pointer. Repos: `cjc1887415157/yolov9e`,
 `cjc1887415157/florence2-caption`, `cjc1887415157/ppocr-v4`,
 `cjc1887415157/easyocr-en-reference`. `CUA_FLORENCE_BATCH=0` uses the single-image
 Florence graph on CPU when both graph variants are installed.
@@ -496,6 +499,8 @@ same hidden desktop.
   no-runtime-id elements are refused. `--background --strategy a11y` keeps a11y-only semantics
   with message-safe patterns.
 - `CUA_DATA_DIR` isolates config, cache, sandbox state and recordings (suites use it).
+  A persistent data root can be set with `data_root` in config.json / settings →
+  本地数据; `config.json` stays in the bootstrap directory either way.
   `CUA_SESSION` separates last-state/element caches when two agents share one `CUA_DATA_DIR`;
   one agent's observation cannot redirect another's `--index`.
 - `state`/`grounding` publish immutable `obs-<id>.json`. `CUA_OBSERVATION_ID=<state_id>` pins

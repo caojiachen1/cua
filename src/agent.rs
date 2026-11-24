@@ -272,6 +272,14 @@ fn run_command(
     }
     if let Some(dir) = data_dir {
         cmd.env("CUA_DATA_DIR", dir);
+        // The child data root may be a movable tree with no config.json;
+        // keep the bootstrap settings available to every child CLI command.
+        let cfg_dir = std::env::var("CUA_CONFIG_DIR")
+            .ok()
+            .filter(|p| !p.trim().is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| crate::util::config_dir_for_data(std::path::Path::new(dir)));
+        cmd.env("CUA_CONFIG_DIR", cfg_dir);
     }
     cmd.env("CUA_SESSION", session_tag)
         .env("CUA_CHILD_SESSION", "1")

@@ -384,11 +384,11 @@ pub fn maybe_rfb(raw: &[String]) -> Option<i32> {
 }
 
 fn log_line(m: &str) {
-    let dir = std::env::var("CUA_DATA_DIR").unwrap_or_else(|_| ".".into());
+    let dir = crate::util::ensure_data_dir();
     let _ = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(std::path::Path::new(&dir).join("rfb-server.log"))
+        .open(dir.join("rfb-server.log"))
         .and_then(|mut f| {
             std::io::Write::write_all(
                 &mut f,

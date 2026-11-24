@@ -1,9 +1,11 @@
 //! Where the bridge keeps its token, its port and the installed extension copy.
 //!
-//! Everything lives under cua's data directory (`%LOCALAPPDATA%\cua`, or
-//! `$CUA_DATA_DIR` when a test or an isolated agent session overrides it), so a
-//! single folder holds the config, the daemon log and the extension the browser
-//! was pointed at.
+//! Everything lives under cua's movable data root (`%LOCALAPPDATA%\cua` by
+//! default, or the `data_root` key in `config.json`, or `$CUA_DATA_DIR` when a
+//! test or an isolated agent session overrides it), so a single folder holds
+//! the config, the daemon log and the extension the browser was pointed at.
+//! `config.json` itself stays in the bootstrap directory because it carries
+//! the data-root pointer.
 
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -11,16 +13,63 @@ use std::path::PathBuf;
 /// Port the daemon listens on when nothing overrides it.
 pub const DEFAULT_PORT: u16 = 8765;
 
+fn default_base_dir() -> PathBuf {
+    let base = std::env::var("LOCALAPPDATA")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| ".".into());
+    PathBuf::from(base).join("cua")
+}
+
+fn base_data_dir() -> PathBuf {
+    if let Ok(d) = std::env::var("CUA_DATA_DIR") {
+        if !d.trim().is_empty() {
+            return PathBuf::from(d);
+        }
+    }
+    default_base_dir()
+}
+
+/// A child session inherits `CUA_DATA_DIR` pointing at the movable tree and
+/// receives `CUA_CONFIG_DIR` for the bootstrap settings. Keep the config
+/// isolated when `CUA_DATA_DIR` itself carries one (tests, isolated runs).
+fn config_path() -> PathBuf {
+    if let Ok(d) = std::env::var("CUA_CONFIG_DIR") {
+        let d = d.trim();
+        if !d.is_empty() {
+            return PathBuf::from(d).join("config.json");
+        }
+    }
+    if let Ok(d) = std::env::var("CUA_DATA_DIR") {
+        let d = d.trim();
+        if !d.is_empty() {
+            return PathBuf::from(d).join("config.json");
+        }
+    }
+    default_base_dir().join("config.json")
+}
+
 pub fn data_dir() -> PathBuf {
     if let Ok(d) = std::env::var("CUA_DATA_DIR") {
         if !d.trim().is_empty() {
             return PathBuf::from(d);
         }
     }
-    let base = std::env::var("LOCALAPPDATA")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .unwrap_or_else(|_| ".".into());
-    PathBuf::from(base).join("cua")
+    if let Ok(bytes) = std::fs::read(config_path()) {
+        let bytes = bytes
+            .strip_prefix(b"\xEF\xBB\xBF".as_slice())
+            .unwrap_or(&bytes);
+        if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+            if let Some(root) = v
+                .get("data_root")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+            {
+                return PathBuf::from(root);
+            }
+        }
+    }
+    base_data_dir()
 }
 
 /// `browser.json` — kept apart from cua's own `config.json` so neither writer

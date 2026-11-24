@@ -44,18 +44,19 @@ cua browser serve --port <n> --token <t>  # detached mode spawned by CLI; rarely
 ```
 
 Flags: `--browser <slot>`, `--out <file>` (screenshot/PDF), `--timeout <ms>`. Token/port resolve
-`CUA_BROWSER_TOKEN` / `CUA_BROWSER_PORT` > `%LOCALAPPDATA%\cua\browser.json` (configured by
-`cua browser install`). The file also holds `extension_dir`; overrides are
-`CUA_BROWSER_EXTENSION_DIR` and `CUA_DATA_DIR`. Calls have a hard deadline
-(`CUA_BROWSER_TIMEOUT_MS`, config `browser_timeout_ms`, default 120 s, clamped 1 s–30 min);
-a timeout returns a `failed` receipt with `timed_out: true` and never kills the user's browser.
+`CUA_BROWSER_TOKEN` / `CUA_BROWSER_PORT` > `browser.json` under the data root (default
+`%LOCALAPPDATA%\cua`, configured by `cua browser install`). The file also holds
+`extension_dir`; overrides are `CUA_BROWSER_EXTENSION_DIR` and `CUA_DATA_DIR`. Calls have a hard
+deadline (`CUA_BROWSER_TIMEOUT_MS`, config `browser_timeout_ms`, default 120 s, clamped 1 s–30
+min); a timeout returns a `failed` receipt with `timed_out: true` and never kills the user's browser.
 
 ## Preflight
 
 Run `cua browser status` first.
 
 - `extension: false` → tell the user: run `cua browser install` in a terminal (copies the
-  extension to `%LOCALAPPDATA%\cua\browser-ext` and registers native-messaging auto-pairing),
+  extension to `<data_root>\browser-ext`, default `%LOCALAPPDATA%\cua\browser-ext`, and
+  registers native-messaging auto-pairing),
   then open `edge://extensions` → Developer mode → Load unpacked from that folder. Pairing
   needs no token copying; the popup shows the same token only for manual entry. Do not call
   further tools until `extension: true`.
@@ -258,7 +259,8 @@ cua child set-value --window "Microsoft Edge" --index M --value "text"
 ```
 
 `--browser auto` (default) reuses whoever created the profile, falling back Edge → Chrome.
-Profiles: `%LOCALAPPDATA%\cua\browser\CuaEdge` / `CuaChrome`; never one directory for both.
+Profiles: `<data_root>\browser\CuaEdge` / `CuaChrome` (default root `%LOCALAPPDATA%\cua`; move
+it with settings → 本地数据 or `data_root` in config.json); never one directory for both.
 Discovery: `$CUA_EDGE_EXE`/`$CUA_CHROME_EXE` → config `edge_exe`/`chrome_exe` → App Paths →
 Program Files → `%LOCALAPPDATA%`. `cua edge --status` reports `browser`, `browser_exe`,
 `profile`, `profile_kind`, `browser_processes`.

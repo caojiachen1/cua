@@ -15,6 +15,9 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::Command;
 
+#[path = "shared/data_root.rs"]
+mod data_root;
+
 const SCHEMA: &str = "cua-cli-host-v1";
 const ACTIVE_ENV: &str = "CUA_CLI_HOST_ACTIVE";
 
@@ -136,15 +139,7 @@ fn should_proxy(argv: &[String]) -> bool {
 }
 
 fn data_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("CUA_DATA_DIR") {
-        if !dir.trim().is_empty() {
-            return PathBuf::from(dir);
-        }
-    }
-    let base = std::env::var("LOCALAPPDATA")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .unwrap_or_else(|_| ".".into());
-    PathBuf::from(base).join("cua")
+    data_root::dir()
 }
 
 fn core_exe() -> Option<PathBuf> {

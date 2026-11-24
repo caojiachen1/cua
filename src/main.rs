@@ -2049,7 +2049,7 @@ fn cmd_check() -> Result<i32> {
         },
         "receipt_schema": util::RECEIPT_SCHEMA,
         "data_dir": util::data_dir().to_string_lossy(),
-        "config_path": util::data_dir().join("config.json").to_string_lossy(),
+        "config_path": util::config_path().to_string_lossy(),
         "session": util::session(),
         "recordings": recordings,
     });

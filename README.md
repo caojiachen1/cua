@@ -109,7 +109,8 @@ Selectors: title substring, `title:Exact`, `process:name.exe`, `class:X`, `pid:N
 Coordinate actions need a fresh `--shot-id` from the observed window (screen captures cover
 any point); this includes sandbox scroll/drag at explicit coordinates. Every action prints
 `cua-action-receipt-v1`; exit 0 ok, 1 failed, 2 refused. Set `CUA_DATA_DIR` to keep a
-session's config, cache, sandbox state and recordings out of `%LOCALAPPDATA%\cua`.
+session's cache, sandbox state and recordings out of `%LOCALAPPDATA%\cua`; a persistent
+`data_root` (settings → 本地数据) does the same without an environment variable.
 `launch` strips `ELECTRON_*`/`NODE_*`/crashpad variables so Electron apps do not start as bare
 Node and exit silently; `--no-clean-env` inherits them. Electron/Chromium UIs need
 `--args "--force-renderer-accessibility"` before their DOM shows up in the UIA tree.
@@ -227,7 +228,8 @@ the host is unaffected.
 The user's Edge profile can only be open in one Windows session at a time. For browser work
 inside the child session, use `cua child edge`: it launches a real Edge window in the child
 desktop with a separate, persistent **CuaEdge** profile
-(`%LOCALAPPDATA%\cua\browser\CuaEdge`), so the user's own Edge, tabs and focus stay untouched.
+(`<data_root>\browser\CuaEdge`, default root `%LOCALAPPDATA%\cua`), so the user's own Edge,
+tabs and focus stay untouched.
 
 Edge is preferred when both browsers are installed. `--browser chrome` forces Chrome and keeps
 its state in `CuaChrome`; `--browser auto` (the default) reuses whichever browser created the
@@ -443,7 +445,7 @@ claims can be re-run instead of eyeballed. `tools/gen-ui-dataset.ps1` renders a 
 light/dark, English/Chinese, small/large dataset with known labels and a manifest; no real
 screen content is captured. `tools\install-models.ps1`
 can instead copy a locally prepared model directory. The model root defaults to
-`%LOCALAPPDATA%\cua\models`; **cua settings → 模型 → 模型本地地址** can point it at another
+`<data_root>\models`; **cua settings → 模型 → 模型本地地址** can point it at another
 local folder, while `CUA_MODEL_DIR` still wins when set. After a model-path change is
 saved, cua asks whether to move the existing models; **是** starts a background move
 (source is cleared after copying, destination merges and overwrites) and **否** only
@@ -452,6 +454,19 @@ keeps the new path. The move log is `%LOCALAPPDATA%\cua\model-move.log`. The off
 ONNX/Burn assets from the official TorchScript/Florence weights. Florence uses a fixed B=8 graph for dense icon sets; set
 `CUA_FLORENCE_BATCH=0` to prefer the single-image graph on CPU. Florence prefers
 the DirectML GPU session; ONNX Runtime CPU and tract are fallbacks.
+
+**Local data root.** `cua settings → 本地数据 → 本地数据目录` moves the whole writable tree —
+cache/observations, recordings, sandbox and session state, `browser.json`/audit logs,
+`browser\CuaEdge` and `browser\CuaChrome` profiles, and the default model directory — off
+`%LOCALAPPDATA%\cua`. The config key is `data_root`; leave it blank for the bootstrap
+directory. `CUA_DATA_DIR` still overrides both the root and the config location for tests
+and isolated sessions. Saving a new root shows the same confirmation dialog as the model
+setting; accepting starts a background robocopy move (it stops cua daemons first, then
+clears the old tree), while declining keeps the new path without moving files. Close
+CuaEdge/CuaChrome before accepting: Chromium keeps profile databases locked. The data move
+log is `%TEMP%\cua-data-move.log`. `config.json` deliberately stays at
+`%LOCALAPPDATA%\cua\config.json` as the small bootstrap pointer, so the CLI can read
+`data_root` before it knows where the data lives.
 
 **cua settings → 感知 → 实时控件查看** is an optional click-through overlay for the
 foreground window: UIA controls are outlined in green, and when 视觉布局检测 is on,

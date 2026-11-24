@@ -18,7 +18,12 @@ pub fn set_brief(enabled: bool) {
 fn env_truthy(name: &str) -> bool {
     std::env::var(name)
         .ok()
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
         .unwrap_or(false)
 }
 
@@ -129,18 +134,83 @@ pub fn print_json(v: &serde_json::Value) {
     let _ = out.flush();
 }
 
-pub fn data_dir() -> std::path::PathBuf {
-    // Tests and isolated agent sessions set this so they never touch the
-    // user's config, recordings, sandbox state or cache.
+/// The fixed bootstrap directory. `config.json` stays here so the CLI can
+/// read `data_root` before it knows where the movable data lives. Tests and
+/// isolated agent sessions set `CUA_DATA_DIR`, which pins the data root; a
+/// config written inside that root is used by them as before.
+pub fn base_data_dir() -> std::path::PathBuf {
     if let Ok(d) = std::env::var("CUA_DATA_DIR") {
         if !d.trim().is_empty() {
             return std::path::PathBuf::from(d);
         }
     }
-    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| {
-        std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into())
-    });
+    default_base_dir()
+}
+
+fn default_base_dir() -> std::path::PathBuf {
+    let base = std::env::var("LOCALAPPDATA")
+        .unwrap_or_else(|_| std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into()));
     std::path::Path::new(&base).join("cua")
+}
+
+/// Where config.json lives. `CUA_CONFIG_DIR` is used by child sessions to
+/// keep the bootstrap settings while `CUA_DATA_DIR` points at the movable tree.
+fn config_root() -> std::path::PathBuf {
+    if let Ok(d) = std::env::var("CUA_CONFIG_DIR") {
+        let d = d.trim();
+        if !d.is_empty() {
+            return std::path::PathBuf::from(d);
+        }
+    }
+    if let Ok(d) = std::env::var("CUA_DATA_DIR") {
+        let d = d.trim();
+        if !d.is_empty() {
+            return std::path::PathBuf::from(d);
+        }
+    }
+    default_base_dir()
+}
+
+/// The bootstrap config directory, independent of `CUA_DATA_DIR`. Child
+/// sessions use this when their inherited data root has no bootstrap config.
+pub fn default_config_dir() -> std::path::PathBuf {
+    default_base_dir()
+}
+
+/// Pick the config a child command should read: the isolated config when the
+/// data dir carries one, else the real bootstrap config.
+pub fn config_dir_for_data(data: &std::path::Path) -> std::path::PathBuf {
+    if data.join("config.json").is_file() {
+        data.to_path_buf()
+    } else {
+        default_config_dir()
+    }
+}
+
+/// The movable data root: cache, recordings, sandbox/session state, browser
+/// profiles and the default model directory. `CUA_DATA_DIR` still wins for
+/// isolated runs; otherwise `data_root` in config.json is honoured, with the
+/// bootstrap directory as the default.
+pub fn data_dir() -> std::path::PathBuf {
+    if let Ok(d) = std::env::var("CUA_DATA_DIR") {
+        if !d.trim().is_empty() {
+            return std::path::PathBuf::from(d);
+        }
+    }
+    if let Some(root) = configured_data_root() {
+        return root;
+    }
+    base_data_dir()
+}
+
+fn configured_data_root() -> Option<std::path::PathBuf> {
+    let raw = load_config_json()
+        .get("data_root")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(std::path::PathBuf::from)?;
+    Some(raw)
 }
 
 pub fn ensure_data_dir() -> std::path::PathBuf {
@@ -151,7 +221,9 @@ pub fn ensure_data_dir() -> std::path::PathBuf {
 }
 
 pub fn now_iso() -> String {
-    let d = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let d = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
     let secs = d.as_secs();
     let ms = d.subsec_millis();
     // civil-from-days (Howard Hinnant algorithm)
@@ -234,7 +306,11 @@ pub struct ActionMeta {
 
 impl ActionMeta {
     pub fn new(cmd: &str, argv: Vec<String>, record: &Option<String>) -> Self {
-        ActionMeta { cmd: cmd.to_string(), argv, record: record.clone() }
+        ActionMeta {
+            cmd: cmd.to_string(),
+            argv,
+            record: record.clone(),
+        }
     }
 }
 
@@ -242,7 +318,13 @@ impl ActionMeta {
 /// failure visible as incomplete evidence instead of pretending it was recorded.
 pub fn finish_action(meta: &ActionMeta, mut r: Receipt, sig_after: Option<&str>) -> Receipt {
     if let Some(name) = &meta.record {
-        match record_append(name, &meta.cmd, &serde_json::json!(meta.argv), &r, sig_after) {
+        match record_append(
+            name,
+            &meta.cmd,
+            &serde_json::json!(meta.argv),
+            &r,
+            sig_after,
+        ) {
             Ok(()) => {
                 if r.status == "ok" {
                     r.detail = Some(format!(
@@ -287,7 +369,11 @@ impl Receipt {
             effect: None,
             code: None,
             suggestion: None,
-            safety_mode: Some(if load_config().full_mode { "full".into() } else { "standard".into() }),
+            safety_mode: Some(if load_config().full_mode {
+                "full".into()
+            } else {
+                "standard".into()
+            }),
         }
     }
     pub fn ok(mut self, target: serde_json::Value, detail: &str) -> Self {
@@ -330,7 +416,9 @@ impl Receipt {
 // ---------------- state-id / cache ----------------
 
 pub fn new_state_id() -> String {
-    let d = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let d = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
     let mut h: u64 = 0xcbf29ce484222325;
     for b in format!("{}-{:?}", d.as_nanos(), std::process::id()).bytes() {
         h ^= b as u64;
@@ -374,7 +462,9 @@ pub fn save_last_state_ex(
     geom: Option<[i32; 4]>,
     frame: Option<[u32; 2]>,
 ) {
-    let p = ensure_data_dir().join("cache").join(scoped("last-state", "json"));
+    let p = ensure_data_dir()
+        .join("cache")
+        .join(scoped("last-state", "json"));
     let mut v = serde_json::json!({"state_id": state_id, "hwnd": hwnd, "sig": tree_sig, "session": session(), "ts": now_iso()});
     if let Some(g) = geom {
         v["geom"] = serde_json::json!(g);
@@ -386,8 +476,12 @@ pub fn save_last_state_ex(
 }
 
 pub fn load_last_state() -> Option<serde_json::Value> {
-    let p = ensure_data_dir().join("cache").join(scoped("last-state", "json"));
-    std::fs::read(p).ok().and_then(|b| serde_json::from_slice(&b).ok())
+    let p = ensure_data_dir()
+        .join("cache")
+        .join(scoped("last-state", "json"));
+    std::fs::read(p)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
 }
 
 /// Invalidate the freshness token after a successful coordinate action. The
@@ -412,7 +506,9 @@ pub fn load_elements(hwnd: isize) -> Option<serde_json::Value> {
     let p = ensure_data_dir()
         .join("cache")
         .join(scoped(&format!("elements-{hwnd}"), "json"));
-    std::fs::read(p).ok().and_then(|b| serde_json::from_slice(&b).ok())
+    std::fs::read(p)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
 }
 
 /// Runtime-id overrides recorded by successful attribute relocations.
@@ -470,7 +566,9 @@ pub fn save_observation(
     nodes: &serde_json::Value,
     screenshot: Option<&serde_json::Value>,
 ) -> Result<std::path::PathBuf> {
-    let p = ensure_data_dir().join("cache").join(format!("obs-{id}.json"));
+    let p = ensure_data_dir()
+        .join("cache")
+        .join(format!("obs-{id}.json"));
     let v = serde_json::json!({
         "schema": "cua-observation-v1",
         "id": id,
@@ -490,14 +588,21 @@ pub fn save_observation(
 /// Persist a complete v2 snapshot. The immutable cache keeps the full UIA
 /// nodes under `nodes` (index actions resolve against that exact tree) and the
 /// v2 `elements` alongside it.
-pub fn save_observation_value(id: &str, hwnd: isize, value: &serde_json::Value) -> Result<std::path::PathBuf> {
-    let p = ensure_data_dir().join("cache").join(format!("obs-{id}.json"));
+pub fn save_observation_value(
+    id: &str,
+    hwnd: isize,
+    value: &serde_json::Value,
+) -> Result<std::path::PathBuf> {
+    let p = ensure_data_dir()
+        .join("cache")
+        .join(format!("obs-{id}.json"));
     let mut v = value.clone();
     if let Some(obj) = v.as_object_mut() {
         obj.insert("schema".into(), serde_json::json!("cua-observation-v2"));
         obj.insert("id".into(), serde_json::json!(id));
         obj.insert("hwnd".into(), serde_json::json!(hwnd));
-        obj.entry("created").or_insert_with(|| serde_json::json!(now_iso()));
+        obj.entry("created")
+            .or_insert_with(|| serde_json::json!(now_iso()));
     }
     write_atomic(&p, &serde_json::to_vec(&v)?)?;
     prune_observations_in(&ensure_data_dir().join("cache"), OBS_RETAIN);
@@ -524,7 +629,9 @@ pub fn last_observation_id(hwnd: isize) -> Option<String> {
 
 pub fn load_observation(hwnd: isize) -> Option<serde_json::Value> {
     let id = last_observation_id(hwnd)?;
-    let p = ensure_data_dir().join("cache").join(format!("obs-{id}.json"));
+    let p = ensure_data_dir()
+        .join("cache")
+        .join(format!("obs-{id}.json"));
     std::fs::read(p)
         .ok()
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
@@ -563,7 +670,9 @@ pub fn observation_override() -> Option<String> {
 }
 
 fn load_observation_by_id(id: &str, hwnd: isize) -> Option<serde_json::Value> {
-    let p = ensure_data_dir().join("cache").join(format!("obs-{id}.json"));
+    let p = ensure_data_dir()
+        .join("cache")
+        .join(format!("obs-{id}.json"));
     std::fs::read(p)
         .ok()
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
@@ -589,14 +698,20 @@ pub fn load_observation_nodes(hwnd: isize) -> Option<serde_json::Value> {
 const OBS_RETAIN: usize = 500;
 
 fn prune_observations_in(dir: &std::path::Path, keep: usize) {
-    let Ok(read) = std::fs::read_dir(dir) else { return };
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return;
+    };
     let pinned = pinned_observation_id().or_else(observation_override);
     let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = read
         .filter_map(|e| e.ok())
         .filter(|e| {
             let name = e.file_name().to_string_lossy().to_string();
-            name.starts_with("obs-") && name.ends_with(".json")
-                && pinned.as_ref().map(|id| name != format!("obs-{id}.json")).unwrap_or(true)
+            name.starts_with("obs-")
+                && name.ends_with(".json")
+                && pinned
+                    .as_ref()
+                    .map(|id| name != format!("obs-{id}.json"))
+                    .unwrap_or(true)
         })
         .filter_map(|e| {
             let p = e.path();
@@ -632,15 +747,32 @@ impl Default for SafetyConfig {
         // desktop-style no-negotiables (Windows) + editor coordinate guard
         SafetyConfig {
             deny_processes: [
-                "cmd", "powershell", "pwsh", "windowsterminal", "conhost", "wt",
-                "taskmgr", "regedit", "mmc", "control",
-                "1password", "keepassxc", "keepass", "bitwarden", "dashlane", "lastpass",
-                "ms-settings", "systemsettings",
+                "cmd",
+                "powershell",
+                "pwsh",
+                "windowsterminal",
+                "conhost",
+                "wt",
+                "taskmgr",
+                "regedit",
+                "mmc",
+                "control",
+                "1password",
+                "keepassxc",
+                "keepass",
+                "bitwarden",
+                "dashlane",
+                "lastpass",
+                "ms-settings",
+                "systemsettings",
             ]
             .iter()
             .map(|s| s.to_string())
             .collect(),
-            deny_key_modifiers: ["win", "meta", "logo"].iter().map(|s| s.to_string()).collect(),
+            deny_key_modifiers: ["win", "meta", "logo"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
             require_shot_id_for_coords: true,
             levels: [
                 ("close".to_string(), "confirm".to_string()),
@@ -659,7 +791,7 @@ impl Default for SafetyConfig {
 }
 
 pub fn load_config() -> SafetyConfig {
-    let p = ensure_data_dir().join("config.json");
+    let p = config_path();
     if let Ok(b) = std::fs::read(&p) {
         let b = b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&b);
         if let Ok(c) = serde_json::from_slice(b) {
@@ -671,18 +803,23 @@ pub fn load_config() -> SafetyConfig {
 
 /// Raw config JSON, for keys SafetyConfig does not model (e.g. `browser_port`).
 pub fn load_config_json() -> serde_json::Value {
-    let p = ensure_data_dir().join("config.json");
+    let p = config_path();
     std::fs::read(p)
         .ok()
         .and_then(|b| {
-            let b = b.strip_prefix(b"\xEF\xBB\xBF".as_slice()).unwrap_or(&b).to_vec();
+            let b = b
+                .strip_prefix(b"\xEF\xBB\xBF".as_slice())
+                .unwrap_or(&b)
+                .to_vec();
             serde_json::from_slice(&b).ok()
         })
         .unwrap_or_else(|| serde_json::json!({}))
 }
 
+/// Config lives in the bootstrap directory, not in the movable data root:
+/// `data_root` is read from this file to find everything else.
 pub fn config_path() -> std::path::PathBuf {
-    ensure_data_dir().join("config.json")
+    config_root().join("config.json")
 }
 
 /// Toggle full mode while preserving every other key in config.json.
@@ -693,7 +830,10 @@ pub fn set_full_mode(enabled: bool) -> Result<std::path::PathBuf> {
         Ok(b) => {
             let b = b.strip_prefix(b"\xEF\xBB\xBF".as_slice()).unwrap_or(&b);
             serde_json::from_slice(b).with_context(|| {
-                format!("{} is not valid JSON; refusing to overwrite it", p.display())
+                format!(
+                    "{} is not valid JSON; refusing to overwrite it",
+                    p.display()
+                )
             })?
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
@@ -726,7 +866,8 @@ const TOXIC_EXACT: &[&str] = &[
 const TOXIC_PREFIX: &[&str] = &["ELECTRON_"];
 
 fn toxic(key_upper: &str) -> bool {
-    TOXIC_EXACT.iter().any(|k| *k == key_upper) || TOXIC_PREFIX.iter().any(|p| key_upper.starts_with(p))
+    TOXIC_EXACT.iter().any(|k| *k == key_upper)
+        || TOXIC_PREFIX.iter().any(|p| key_upper.starts_with(p))
 }
 
 /// Wide environment block (CreateProcessW format) with the toxic vars stripped.
@@ -807,7 +948,13 @@ pub fn check_target_allowed(cfg: &SafetyConfig, pid: u32, hwnd: isize) -> Result
 
 // ---------------- recording ----------------
 
-pub fn record_append(name: &str, cmd: &str, args: &serde_json::Value, receipt: &Receipt, sig_after: Option<&str>) -> Result<()> {
+pub fn record_append(
+    name: &str,
+    cmd: &str,
+    args: &serde_json::Value,
+    receipt: &Receipt,
+    sig_after: Option<&str>,
+) -> Result<()> {
     let dir = ensure_data_dir().join("recordings");
     let p = dir.join(format!("{}.jsonl", sanitize(name)));
     let rec = serde_json::json!({
@@ -818,7 +965,10 @@ pub fn record_append(name: &str, cmd: &str, args: &serde_json::Value, receipt: &
         "input_mode": receipt.input_mode,
         "state_sig_after": sig_after,
     });
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(p)?;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(p)?;
     f.write_all(serde_json::to_vec(&rec)?.as_slice())?;
     f.write_all(b"\n")?;
     Ok(())
@@ -826,7 +976,13 @@ pub fn record_append(name: &str, cmd: &str, args: &serde_json::Value, receipt: &
 
 pub fn sanitize(name: &str) -> String {
     name.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect()
 }
 
@@ -894,13 +1050,26 @@ mod tests {
         assert_eq!(c["node_count"], 2);
         assert_eq!(c["window"]["title"], "App");
         assert!(c["nodes"][1].get("class").is_none());
-        assert_eq!(c["nodes"][0], serde_json::json!({
-            "i": 0, "type": "Window"
-        }));
-        assert_eq!(c["nodes"][1], serde_json::json!({
-            "i": 1, "type": "Button", "name": "OK", "aid": "ok", "ctl": false
-        }));
-        for gone in ["schema", "sig", "observation", "truncated", "errors", "diff"] {
+        assert_eq!(
+            c["nodes"][0],
+            serde_json::json!({
+                "i": 0, "type": "Window"
+            })
+        );
+        assert_eq!(
+            c["nodes"][1],
+            serde_json::json!({
+                "i": 1, "type": "Button", "name": "OK", "aid": "ok", "ctl": false
+            })
+        );
+        for gone in [
+            "schema",
+            "sig",
+            "observation",
+            "truncated",
+            "errors",
+            "diff",
+        ] {
             assert!(c.get(gone).is_none(), "{gone} should be omitted");
         }
 
@@ -913,7 +1082,10 @@ mod tests {
         let n = compact_json(&nested);
         assert_eq!(n["detail"]["tabs"][0]["id"], 1);
         assert!(n["detail"].get("schema").is_none());
-        assert_eq!(compact_json(&serde_json::json!({"detail": "plain text"}))["detail"], "plain text");
+        assert_eq!(
+            compact_json(&serde_json::json!({"detail": "plain text"}))["detail"],
+            "plain text"
+        );
     }
 
     #[test]
@@ -932,7 +1104,13 @@ mod tests {
         assert_eq!(c["cmd"], "click");
         assert_eq!(c["status"], "ok");
         assert_eq!(c["detail"], "clicked");
-        for gone in ["schema", "verification", "evidence", "safety_mode", "elapsed_ms"] {
+        for gone in [
+            "schema",
+            "verification",
+            "evidence",
+            "safety_mode",
+            "elapsed_ms",
+        ] {
             assert!(c.get(gone).is_none(), "{gone} should be omitted");
         }
 
@@ -957,11 +1135,20 @@ mod safety_tests {
     #[test]
     fn full_mode_bypasses_the_application_deny_list() {
         let standard = SafetyConfig::default();
-        assert_eq!(denied_token(&standard, "control.exe").as_deref(), Some("control"));
-        assert_eq!(denied_token(&standard, "ms-settings:display").as_deref(), Some("ms-settings"));
+        assert_eq!(
+            denied_token(&standard, "control.exe").as_deref(),
+            Some("control")
+        );
+        assert_eq!(
+            denied_token(&standard, "ms-settings:display").as_deref(),
+            Some("ms-settings")
+        );
         assert_eq!(denied_token(&standard, "rundll32.exe").as_deref(), None);
 
-        let full = SafetyConfig { full_mode: true, ..SafetyConfig::default() };
+        let full = SafetyConfig {
+            full_mode: true,
+            ..SafetyConfig::default()
+        };
         assert!(denied_token(&full, "control.exe").is_none());
         assert!(denied_token(&full, "ms-settings:display").is_none());
         assert!(denied_token(&full, "C:\\Windows\\System32\\cmd.exe").is_none());
@@ -993,7 +1180,10 @@ mod obs_tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         prune_observations_in(&dir, 2);
-        let left = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).count();
+        let left = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .count();
         assert_eq!(left, 2);
         let _ = std::fs::remove_dir_all(&dir);
     }

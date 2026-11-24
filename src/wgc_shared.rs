@@ -95,25 +95,14 @@ fn registry() -> &'static Mutex<Option<StreamHandle>> {
 }
 
 pub fn stream_path(hwnd: isize) -> PathBuf {
-    let root = std::env::var("CUA_DATA_DIR")
-        .ok()
-        .filter(|p| !p.trim().is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var("LOCALAPPDATA").ok().map(|p| PathBuf::from(p).join("cua")))
-        .unwrap_or_else(|| std::env::temp_dir());
+    let root = crate::util::ensure_data_dir();
     let pid = std::process::id();
     root.join(format!("wgc-{pid}-{hwnd}.bgra"))
 }
 
 fn wgc_debug(message: &str) {
     use std::io::Write;
-    let path = std::env::var("CUA_DATA_DIR")
-        .ok()
-        .filter(|p| !p.trim().is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var("LOCALAPPDATA").ok().map(|p| PathBuf::from(p).join("cua")))
-        .unwrap_or_else(std::env::temp_dir)
-        .join("wgc-publisher.log");
+    let path = crate::util::ensure_data_dir().join("wgc-publisher.log");
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
