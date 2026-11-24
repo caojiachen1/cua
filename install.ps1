@@ -139,12 +139,11 @@ if (Test-Path $installedCua) {
     Write-Host "   warning: bin\cua.exe missing; run 'cua browser install' once the install completes" -ForegroundColor Yellow
 }
 
-Write-Host "== [5/6] install skill to ~\.agents\skills\cua" -ForegroundColor Cyan
+Write-Host "== [5/6] install skills to ~\.agents\skills" -ForegroundColor Cyan
 $skillDir = Join-Path $env:USERPROFILE ".agents\skills\cua"
 New-Item -ItemType Directory -Force -Path $skillDir | Out-Null
 Copy-Item "$root\SKILL.md" "$skillDir\SKILL.md" -Force
-# the browser subsystem ships its own agent skill (tool catalog, challenge
-# recipes, pitfalls) — INSTALL.md tells agents to copy it once
+# the browser subsystem ships its own agent skill (safety, challenges, pitfalls)
 $browserSkillDir = Join-Path $env:USERPROFILE ".agents\skills\cua-browser"
 New-Item -ItemType Directory -Force -Path $browserSkillDir | Out-Null
 Copy-Item "$root\browser\SKILL.md" "$browserSkillDir\SKILL.md" -Force
@@ -164,7 +163,8 @@ Write-Host ""
 Write-Host "Installed:" -ForegroundColor Green
 Write-Host "  CLI      : $root\bin\cua.exe  (small launcher)"
 Write-Host "  Core     : $root\bin\cua-core.exe  (real CLI; launched on demand)"
-Write-Host "  Skill    : $skillDir\SKILL.md"
+Write-Host "  Skill    : $skillDir\SKILL.md  (desktop/OS)"
+Write-Host "  Skill    : $browserSkillDir\SKILL.md  (browser)"
 Write-Host "  Session  : $root\bin\cua-session-host.exe"
 Write-Host "  Viewer   : $root\bin\cua-rdp-viewer.exe"
 Write-Host "  Browser  : cua browser install -> load the extension once, then 'cua browser status'"

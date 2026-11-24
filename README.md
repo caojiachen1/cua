@@ -18,7 +18,7 @@ the small `cua.exe` launcher starts on demand.
 ```powershell
 git clone https://github.com/caojiachen1/cua.git
 cd cua
-powershell -ExecutionPolicy Bypass -File install.ps1    # unpack prebuilt -> bin\ -> skill -> smoke test
+powershell -ExecutionPolicy Bypass -File install.ps1    # unpack prebuilt -> bin\ -> skills -> smoke test
 ```
 
 `install.ps1` unpacks the committed `dist\cua-<version>-win64.zip` — **no Rust
@@ -38,6 +38,10 @@ The installed CLI is deliberately split into two files:
   resident executor and starts the core for long-lived/interactive commands.
 - `bin\cua-core.exe` — the actual CLI/bridge implementation (~108 MB); never type this
   path unless debugging the binary.
+
+The installer also installs two agent skills: `cua` for desktop/OS control and
+`cua-browser` for browser control. Load only the matching skill; load both for a mixed
+desktop + browser task.
 
 Start the resident executor once per login to avoid paying the heavy-process startup on
 every command:

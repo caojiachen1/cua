@@ -152,9 +152,10 @@ cua browser status        # extension:true → already installed, skip to use
 ### Agent skill (`browser/SKILL.md`)
 
 The companion skill lives in this repo — `browser/SKILL.md` — and is what an AI agent
-loads to drive CUA Browser idiomatically (tool catalog, challenge recipes, CAS login loop,
-paper.download channels, pitfalls). **Installing the extension does not auto-create it**;
-copy it into the agent's skill directory once:
+loads to drive the browser idiomatically (live tool map, challenge recipes, CAS login loop,
+paper.download channels, pitfalls). It is separate from the desktop/OS `cua` skill; load
+both for a mixed desktop + browser task. **Installing the extension does not auto-create
+it**; copy it into the agent's skill directory once:
 
 ```bash
 mkdir -p ~/.agents/skills/cua-browser
