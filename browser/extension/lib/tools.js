@@ -466,7 +466,9 @@ function hiddenInputMessage(state, frameId, ref) {
     `所以这里没有等那 ${VISIBLE_WAIT_BUDGET_MS}ms 预算，也一条 Input.* 都没有发出（0 事件上线 ⇒ 不存在"重试就双发"的风险）。下一步（三选一，别原样重试）：` +
     `① 由用户把承载这个标签的 Edge/Chrome 窗口真正置于前台（或最小化挡住它的窗口）——本扩展没有"把窗口提到最前"的能力，window.restore 只做聚焦/还原，窗口仍被遮挡时 visibilityState 照旧是 hidden；` +
     `② tab.create {"url":"…","active":true} 把目标开成一个前台活动标签（新建的 active 标签通常落在可见窗口里），或对本地标签 tab.select —— 说清楚：tab.select 只激活标签、只聚焦它的窗口，窗口被别的窗口挡住时它仍然是 hidden，别把 select 当成"已经可见"；` +
-    `③ 若这个页面有桥通路可用（同进程文档），先 snapshot/find 拿 @d 选择器，再 click/fill 走桥内的合成事件（clickDom/fillDom）——它不进这条投递队列，隐藏标签也能落地，但那是 isTrusted:false 的合成事件，语义与真实输入不等价（页面能分辨，CSS :hover、文件选择、真实焦点序列、反作弊判定都不等效），要真的受信输入只有 ①/②；拿不准就 request_help 交回用户。`
+    `③ 若这个页面有桥通路可用（同进程文档），先 snapshot/find 拿 @d 选择器，再 click/fill 走桥内的合成事件（clickDom/fillDom）——它不进这条投递队列，隐藏标签也能落地，但那是 isTrusted:false 的合成事件，语义与真实输入不等价（页面能分辨，CSS :hover、文件选择、真实焦点序列、反作弊判定都不等效），要真的受信输入只有 ①/②；` +
+    `④ 如果你明确就是要“完全后台”（隐藏窗口/后台标签）且接受“可能落空”：带 {"background":true,"confirm":true} 重试。它会跳过这条派发前判据、照常走 shield 让路与页面侧投递取证——落地才算成功；落空仍然报 INPUT_NOT_DELIVERED，但那是派发之后的失败，事件确实上过线。` +
+    `拿不准就 request_help 交回用户。`
   );
 }
 
@@ -481,7 +483,45 @@ function hiddenInputMessage(state, frameId, ref) {
 export async function guardInputVisibility(tabId, opts = {}) {
   const frameId = Number.isInteger(opts.frameId) && opts.frameId > 0 ? opts.frameId : 0;
   const { state } = await tabVisibility(tabId, frameId);
-  if (state === 'visible' || state === UNKNOWN_VISIBILITY) return { state };
+  if (state === 'visible' || state === UNKNOWN_VISIBILITY) return { state, background: false };
+
+  // Opt-in background tier (`background:true` + `confirm:true`). It does NOT
+  // promise delivery: the dispatch proceeds and the existing page-side delivery
+  // proof still decides. A document that genuinely never drains its input queue
+  // fails exactly as before — only after the proof budget instead of before the
+  // dispatch. What the tier buys is the class we measured on real Chromium
+  // builds whose renderer keeps running while the OS window is not visible:
+  // those pages record trusted events, and the old pre-dispatch veto refused
+  // work that lands.
+  if (opts.background === true) {
+    if (opts.confirm !== true) {
+      throw err(
+        'BACKGROUND_INPUT_DENIED',
+        `background:true 需要同一调用里的 confirm:true —— 这一步会向 document.visibilityState = ${JSON.stringify(state)} 的文档派发受信指针/键盘输入（隐藏窗口或后台标签）：可能落地，也可能落空（落空时仍会以 INPUT_NOT_DELIVERED 失败）。先向用户确认，再带 confirm:true 重试。`,
+        {
+          tab_id: tabId,
+          frame_id: frameId,
+          stage: 'pre-dispatch',
+          visibility_state: state,
+          dispatched: false,
+          events_on_wire: 0,
+          requires: 'confirm:true',
+          reason: 'background input is an explicit, user-confirmed tier',
+        },
+      );
+    }
+    audit.log({
+      action: 'visibility.background',
+      tab_id: tabId,
+      frame_id: frameId,
+      tool: opts.action || 'input',
+      target: opts.ref || null,
+      visibility_state: state,
+      dispatched: true,
+    });
+    return { state, background: true, waived: true };
+  }
+
   audit.log({
     action: 'visibility.refuse',
     tab_id: tabId,
@@ -503,6 +543,7 @@ export async function guardInputVisibility(tabId, opts = {}) {
     visible_wait_budget_ms: VISIBLE_WAIT_BUDGET_MS,
     cache_ttl_ms: VISIBILITY_CACHE_TTL_MS,
     reason: 'document is not visible: the trusted-input queue of a hidden document does not drain into the page',
+    background_exit: 'retry with {"background":true,"confirm":true} to dispatch anyway and let the page-side delivery proof decide',
   });
 }
 
@@ -839,7 +880,7 @@ export function registerTools(dispatcher) {
   });
 
   // ---- interaction ------------------------------------------------------------
-  R('click', { category: 'interaction', description: `Click an element by @eN ref (or coordinates). Dangerous labels need confirm:true. Returns delivered:true + delivery_ms once the page document itself has recorded the press+release landing on a page element; if the document never admits receiving them the tool fails with INPUT_NOT_DELIVERED instead of pretending success. Visibility rule (fix19): a target document whose visibilityState is NOT "visible" (window minimized or covered by another window — tab.select cannot fix that) is refused BEFORE dispatch with INPUT_NOT_DELIVERED and zero events sent, naming the three real exits (user raises the window / tab.create active:true / @d bridge synthetic click, isTrusted:false). A visible tab pays the delivery-proof wait only (up to ${VISIBLE_WAIT_BUDGET_MS}ms, normally milliseconds).` }, async (p) => {
+  R('click', { category: 'interaction', description: `Click an element by @eN ref (or coordinates). Dangerous labels need confirm:true. Returns delivered:true + delivery_ms once the page document itself has recorded the press+release landing on a page element; if the document never admits receiving them the tool fails with INPUT_NOT_DELIVERED instead of pretending success. Visibility rule (fix19): a target document whose visibilityState is NOT "visible" (window minimized or covered by another window — tab.select cannot fix that) is refused BEFORE dispatch with INPUT_NOT_DELIVERED and zero events sent, naming the three real exits (user raises the window / tab.create active:true / @d bridge synthetic click, isTrusted:false). A visible tab pays the delivery-proof wait only (up to ${VISIBLE_WAIT_BUDGET_MS}ms, normally milliseconds). Background tier: pass background:true together with confirm:true to dispatch trusted input into a NON-visible document (hidden window / background tab) instead of being refused before dispatch; the page-side delivery proof still decides, so a document whose queue really never drains fails with INPUT_NOT_DELIVERED after the dispatch, with events_on_wire and the same exits.` }, async (p) => {
     const tabId = targetTab(p);
     if (p.selector) {
       const d = await bridge(tabId, 'describeRef', { selector: p.selector }).catch(() => null);
@@ -856,7 +897,7 @@ export function registerTools(dispatcher) {
       emitCursor(tabId, { cx: p.x, cy: p.y }, p.double ? '双击' : 'click', null, { phase: 'pre' });
       // fix19: which document receives a bare [x,y] event is unknowable, so the
       // top document's visibility decides (an occluded window hides them all).
-      await guardInputVisibility(tabId, { action: 'click', ref: `click@(${p.x},${p.y})` });
+      const vis = await guardInputVisibility(tabId, { action: 'click', ref: `click@(${p.x},${p.y})`, background: p.background === true, confirm: p.confirm === true });
       await withPass(tabId, async () => {
         if (await human.isEnabled()) {
           // human.js proves each dispatch it sends itself, and withPass's own
@@ -884,6 +925,8 @@ export function registerTools(dispatcher) {
         via: 'coords',
         delivered: deliveredField(dl),
         delivery_ms: typeof dl.ms === 'number' ? dl.ms : null,
+        input_mode: vis.background ? 'background' : 'trusted',
+        ...(vis.background ? { visibility_state: vis.state } : {}),
         ...(settle ? { settle } : {}),
       };
     }
@@ -906,7 +949,7 @@ export function registerTools(dispatcher) {
     emitCursor(tabId, box, p.double ? '双击' : 'click', meta?.name, { phase: 'pre' });
     // fix19: the document that would receive this click is the ref's own frame
     // document (0 = top) — ask IT, and refuse before anything goes out.
-    await guardInputVisibility(tabId, { action: 'click', ref: p.ref, frameId: meta?.frameId ?? 0 });
+    const vis = await guardInputVisibility(tabId, { action: 'click', ref: p.ref, frameId: meta?.frameId ?? 0, background: p.background === true, confirm: p.confirm === true });
     const clicks = p.double ? 2 : 1;
     const humanOn = await human.isEnabled();
     const dl = {};
@@ -947,6 +990,8 @@ export function registerTools(dispatcher) {
         clicked: p.ref,
         target: meta?.name,
         dialog_opened: openDialogs,
+        input_mode: vis.background ? 'background' : 'trusted',
+        ...(vis.background ? { visibility_state: vis.state } : {}),
         note: 'a JS dialog is blocking the page — answer it with dialog.handle',
       };
     }
@@ -960,6 +1005,8 @@ export function registerTools(dispatcher) {
       target: meta?.name,
       delivered: deliveredField(dl),
       delivery_ms: typeof dl.ms === 'number' ? dl.ms : null,
+      input_mode: vis.background ? 'background' : 'trusted',
+      ...(vis.background ? { visibility_state: vis.state } : {}),
       ...(settle ? { settle } : {}),
     };
   });
@@ -970,7 +1017,7 @@ export function registerTools(dispatcher) {
     await guardFrameInputReachable(tabId, p.ref, meta);
     // fix19: a CSS :hover reveal needs a painting document anyway — on a hidden
     // one the mouseMoved never arrives, so say it before the dispatch, not after.
-    await guardInputVisibility(tabId, { action: 'hover', ref: p.ref, frameId: meta?.frameId ?? 0 });
+    await guardInputVisibility(tabId, { action: 'hover', ref: p.ref, frameId: meta?.frameId ?? 0, background: p.background === true, confirm: p.confirm === true });
     await withPass(tabId, async () => {
       // mouse() re-proves [box.cx, box.cy] before the send (assertInputGate)
       return mouse(tabId, 'mouseMoved', box.cx, box.cy);
@@ -1009,7 +1056,7 @@ export function registerTools(dispatcher) {
         await guardFrameField(tabId, p.ref, meta, frame?.desc, p.__cua_secret_fill === true, vaultNames, vaultGate);
         // fix19: the coordinate path starts with a REAL click in that frame's
         // document — same rule as click, asked of the same document.
-        await guardInputVisibility(tabId, { action: 'fill', ref: p.ref, frameId: meta.frameId });
+        const vis = await guardInputVisibility(tabId, { action: 'fill', ref: p.ref, frameId: meta.frameId, background: p.background === true, confirm: p.confirm === true });
         const dl = await frameFillInput(tabId, box, p.value, p.press_enter, meta.frameId);
         audit.log({ action: 'fill', tabId, target: meta?.name, frame: meta.frameId, delivered: dl.delivered === true });
         emitCursor(tabId, box, 'fill', meta?.name);
@@ -1023,6 +1070,8 @@ export function registerTools(dispatcher) {
           // that click pair is what has to be seen by the receiving document
           delivered: deliveredField(dl),
           delivery_ms: typeof dl.ms === 'number' ? dl.ms : null,
+          input_mode: vis.background ? 'background' : 'trusted',
+          ...(vis.background ? { visibility_state: vis.state } : {}),
           ...(settle ? { settle } : {}),
         };
       }
@@ -1067,7 +1116,7 @@ export function registerTools(dispatcher) {
         await guardFrameInputReachable(tabId, ref, meta);
         await guardFrameField(tabId, ref, meta, frame?.desc, p.__cua_secret_fill === true, vaultNames, vaultGate);
         // fix19: same coordinate path as fill → same pre-dispatch rule.
-        await guardInputVisibility(tabId, { action: 'fill_form', ref, frameId: meta.frameId });
+        await guardInputVisibility(tabId, { action: 'fill_form', ref, frameId: meta.frameId, background: p.background === true, confirm: p.confirm === true });
         await frameFillInput(tabId, box, value, false, meta.frameId);
         done.push(ref);
         lastBox = box;
@@ -1112,7 +1161,7 @@ export function registerTools(dispatcher) {
     // only that one — see passFramesFor)
     // fix19: focus lives in ONE document and a hidden document does not drain its
     // keyboard queue — the tab's top document decides (frameId 0).
-    await guardInputVisibility(tabId, { action: 'type', ref: p.ref || null });
+    await guardInputVisibility(tabId, { action: 'type', ref: p.ref || null, background: p.background === true, confirm: p.confirm === true });
     await withPass(tabId, async (gate) => {
       if (await human.isEnabled()) {
         await human.humanType(tabId, p.text);
@@ -1138,7 +1187,7 @@ export function registerTools(dispatcher) {
     const mods = modifierBits(p.modifiers);
     // fix19: same rule as type — a real key event for a hidden document is never
     // delivered, and waiting the proof budget out does not create a delivery.
-    await guardInputVisibility(tabId, { action: 'press_key', ref: p.ref || null });
+    await guardInputVisibility(tabId, { action: 'press_key', ref: p.ref || null, background: p.background === true, confirm: p.confirm === true });
     await withPass(tabId, async () => {
       // key() re-proves the transaction's point before both sends (assertInputGate)
       await key(tabId, 'keyDown', p.key, { modifiers: mods });
@@ -1168,7 +1217,7 @@ export function registerTools(dispatcher) {
       // fix19: the wheel is a real pointer event, so the pre-dispatch visibility
       // rule applies — and it OUTSIDE the try{} below, because a refusal here
       // must reach the agent instead of being swallowed into a silent {scrolled:0}.
-      await guardInputVisibility(tabId, { action: 'scroll', ref: 'scroll 的 wheel 兜底（页内 scrollBy 没有让页面移动）' });
+      await guardInputVisibility(tabId, { action: 'scroll', ref: 'scroll 的 wheel 兜底（页内 scrollBy 没有让页面移动）', background: p.background === true, confirm: p.confirm === true });
       try {
         if (await human.isEnabled()) {
           await withPass(tabId, async () => {
@@ -1222,7 +1271,7 @@ export function registerTools(dispatcher) {
     // endpoints live in different frames — every document it would touch has to
     // be able to receive, so each is asked (cached, so 5 actions ≠ 5 round trips).
     for (const fid of [...new Set([a.frameId, b.frameId])]) {
-      await guardInputVisibility(tabId, { action: 'drag', ref: `${JSON.stringify(p.from || {})} → ${JSON.stringify(p.to || {})}`, frameId: fid });
+      await guardInputVisibility(tabId, { action: 'drag', ref: `${JSON.stringify(p.from || {})} → ${JSON.stringify(p.to || {})}`, frameId: fid, background: p.background === true, confirm: p.confirm === true });
     }
     await withPass(tabId, async (gate) => {
       // A travelling action confirms the coordinate it is ABOUT to use: mouse()
@@ -2141,7 +2190,7 @@ export function registerTools(dispatcher) {
       // fix19: this branch is a physical click (select_option above is a DOM
       // setter and stays untouched) — refuse it before dispatch when the
       // document that would receive it is not visible.
-      await guardInputVisibility(tabId, { action: 'form.set', ref: `${p.ref} (${action})`, frameId: meta?.frameId ?? 0 });
+      await guardInputVisibility(tabId, { action: 'form.set', ref: `${p.ref} (${action})`, frameId: meta?.frameId ?? 0, background: p.background === true, confirm: p.confirm === true });
       await withPass(tabId, async () => {
         // one confirmation per dispatch: mouse() re-proves [box.cx, box.cy]
         // itself before each Input.dispatchMouseEvent

@@ -486,6 +486,13 @@ Hard limits, no bypass at any level:
   visibility. Levers: `session.start {"own_window":true}`, `tab.create {"active":true}`,
   `tab.select`; `request_help`/`record_start` bring the tab forward. `window.minimize` stops
   repainting, so screencast frames go still until restore.
+- Background input (opt-in): add `"background":true,"confirm":true` to a trusted
+  pointer/key action to skip the pre-dispatch veto and dispatch into a non-visible
+  document anyway. The shield pass and the page-side delivery record still decide:
+  success returns `input_mode:"background"`, a document that never drains its queue
+  still fails `INPUT_NOT_DELIVERED` (post-dispatch, `events_on_wire` set). Missing
+  `confirm` → `BACKGROUND_INPUT_DENIED`, nothing sent; waived dispatches audit as
+  `visibility.background`.
 - `batch '{"steps":[…]}'` (≤12) re-enters the dispatcher, so per-tool timeouts, `confirm`,
   audit and redaction still apply; `batch`, `session.stop`, `tab.close` and `human.set` are
   refused inside.

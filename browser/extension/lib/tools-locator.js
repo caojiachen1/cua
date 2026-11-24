@@ -32,14 +32,16 @@ async function describeTarget(tabId, target, { scroll = true } = {}) {
 /** The real-input click used by locator.click / locator.press on non-OOPIF
  *  targets — the same proof chain as the coordinate click: visibility gate,
  *  shield pass, delivery record. */
-async function realClick(tabId, target, { double = false, button = 'left', label = '' } = {}) {
+async function realClick(tabId, target, { double = false, button = 'left', label = '', background = false, confirm = false } = {}) {
   await describeTarget(tabId, target); // scrollIntoView first, then re-sample
   const { box } = await describeTarget(tabId, target);
   if (!box || !Number.isFinite(box.cx)) throw err('ELEMENT_NOT_VISIBLE', 'the matched element has no visible box');
   // fix19 parity with the coordinate click: the document that would receive
   // this input is asked BEFORE dispatch — a hidden one is refused in well
   // under a second instead of burning the proof budget on a dead queue.
-  await guardInputVisibility(tabId, { action: 'locator.click', ref: label || target.ref, frameId: target.frameId });
+  // background:true + confirm:true is the explicit opt-in that skips this veto
+  // and lets the page-side delivery proof decide.
+  const vis = await guardInputVisibility(tabId, { action: 'locator.click', ref: label || target.ref, frameId: target.frameId, background, confirm });
   const dl = {};
   await withPass(
     tabId,
@@ -51,14 +53,20 @@ async function realClick(tabId, target, { double = false, button = 'left', label
     },
     { frameId: target.frameId, at: [box.cx, box.cy], delivery: dl, expect: pointerProof([Math.round(box.cx), Math.round(box.cy)]) },
   );
-  return { box, delivered: deliveredField(dl), delivery_ms: typeof dl.ms === 'number' ? dl.ms : null };
+  return {
+    box,
+    delivered: deliveredField(dl),
+    delivery_ms: typeof dl.ms === 'number' ? dl.ms : null,
+    input_mode: vis.background ? 'background' : 'trusted',
+    ...(vis.background ? { visibility_state: vis.state } : {}),
+  };
 }
 
 /** Last-resort click through the pierced DOM (closed shadow roots included)
  *  when the bridge locatorQuery itself fails. Honest: this is coordinate
  *  input at the matched node's box; it does not make the node addressable by
  *  later ref tools. Match by role/tag + text only. */
-async function piercedClick(tabId, spec) {
+async function piercedClick(tabId, spec, { background = false, confirm = false } = {}) {
   const text = spec.text || spec.text_exact || spec.label || spec.placeholder || '';
   const role = spec.role || '';
   if (!text && !role) return null;
@@ -84,7 +92,7 @@ async function piercedClick(tabId, spec) {
     const w = Math.max(...xs) - x, h = Math.max(...ys) - y;
     if (w < 2 || h < 2) continue;
     const cx = x + w / 2, cy = y + h / 2;
-    await guardInputVisibility(tabId, { action: 'locator.click', ref: 'pierced', frameId: 0 });
+    await guardInputVisibility(tabId, { action: 'locator.click', ref: 'pierced', frameId: 0, background, confirm });
     await withPass(tabId, async () => {
       await mouse(tabId, 'mouseMoved', cx, cy);
       await mouse(tabId, 'mousePressed', cx, cy, { clickCount: 1, button: 'left' });
@@ -231,13 +239,13 @@ export function register(dispatcher) {
     }
   });
 
-  R('locator.click', { category: 'interaction', description: 'Click ONE element chosen by a declarative locator. More than one match is a refusal (LOCATOR_AMBIGUOUS with candidates), never a guess. Non-OOPIF targets get REAL coordinate input through the shield gate with the page-side delivery proof (delivered:true / INPUT_NOT_DELIVERED); an out-of-process iframe target falls back to the frame bridge\'s synthetic DOM click (isTrusted:false, reported via synthetic:true). Dangerous labels still need confirm:true. If the bridge locatorQuery itself fails (closed shadow UI), it falls back to a CDP pierced-DOM match by role/text and clicks that box (via:"pierced").' }, async (p = {}) => {
+  R('locator.click', { category: 'interaction', description: 'Click ONE element chosen by a declarative locator. More than one match is a refusal (LOCATOR_AMBIGUOUS with candidates), never a guess. Non-OOPIF targets get REAL coordinate input through the shield gate with the page-side delivery proof (delivered:true / INPUT_NOT_DELIVERED); an out-of-process iframe target falls back to the frame bridge\'s synthetic DOM click (isTrusted:false, reported via synthetic:true). Dangerous labels still need confirm:true. If the bridge locatorQuery itself fails (closed shadow UI), it falls back to a CDP pierced-DOM match by role/text and clicks that box (via:"pierced"). Background tier: background:true + confirm:true dispatches trusted input into a non-visible document and still requires the page-side delivery proof.' }, async (p = {}) => {
     const tabId = targetTab(p);
     let target = null;
     try {
       target = await resolveLocator(tabId, p.locator, { frame_id: p.frame_id ?? null });
     } catch (e) {
-      const fb = await piercedClick(tabId, p.locator || {}).catch(() => null);
+      const fb = await piercedClick(tabId, p.locator || {}, { background: p.background === true, confirm: p.confirm === true }).catch(() => null);
       if (!fb) throw e;
       if (DANGEROUS_LABEL.test(fb.text || '') && p.confirm !== true) {
         throw err('NEEDS_CONFIRM', `"${fb.text}" looks like a destructive/paid action — retry with confirm:true after asking the user`);
@@ -254,8 +262,8 @@ export function register(dispatcher) {
       audit.log({ action: 'locator.click', tabId, target: label, via: 'locator-bridge', frame: target.frameId, synthetic: true });
       return { clicked: label || target.ref, via: 'locator-bridge', frame_id: target.frameId, synthetic: true };
     }
-    const r = await realClick(tabId, target, { double: p.double === true, button: p.button === 'right' ? 'right' : 'left', label });
-    audit.log({ action: 'locator.click', tabId, target: label, via: 'locator', delivered: r.delivered === true });
+    const r = await realClick(tabId, target, { double: p.double === true, button: p.button === 'right' ? 'right' : 'left', label, background: p.background === true, confirm: p.confirm === true });
+    audit.log({ action: 'locator.click', tabId, target: label, via: 'locator', delivered: r.delivered === true, background: r.input_mode === 'background' });
     return {
       clicked: label || target.ref,
       via: 'locator',
@@ -263,6 +271,8 @@ export function register(dispatcher) {
       frame_id: target.frameId,
       delivered: r.delivered,
       delivery_ms: r.delivery_ms,
+      input_mode: r.input_mode,
+      ...(r.visibility_state ? { visibility_state: r.visibility_state } : {}),
     };
   });
 
