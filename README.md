@@ -12,7 +12,8 @@ Needs Windows 10/11 x64, Rust (MSVC), CMake/C++ build tools (for the PaddleOCR n
 dependency), PowerShell 5.1+, and the .NET SDK (builds the optional child-session host).
 The first perception build downloads the ONNX Runtime native runtime. Browser tasks need the
 CUA Browser extension loaded once (`cua browser install`, then `cua browser status` →
-`extension: true`); the bridge daemon is part of `cua.exe`.
+`extension: true`); the browser bridge is compiled into the CLI core (`cua-core.exe`), which
+the small `cua.exe` launcher starts on demand.
 
 ```powershell
 git clone https://github.com/caojiachen1/cua.git
@@ -30,6 +31,23 @@ powershell -ExecutionPolicy Bypass -File install.ps1 -ForceBuild -Cuda
 
 Maintainers rebuild the archive with `package.ps1` and commit it alongside the
 code change that produced it.
+
+The installed CLI is deliberately split into two files:
+
+- `bin\cua.exe` — ~430 KB launcher, first on PATH; forwards ordinary commands to the
+  resident executor and starts the core for long-lived/interactive commands.
+- `bin\cua-core.exe` — the actual CLI/bridge implementation (~108 MB); never type this
+  path unless debugging the binary.
+
+Start the resident executor once per login to avoid paying the heavy-process startup on
+every command:
+
+```powershell
+cua daemon status        # 0 = running, 1 = not running
+cua daemon start         # idempotent
+```
+
+Without it, every command still works through an automatic one-shot fallback.
 
 Uninstall: `powershell -ExecutionPolicy Bypass -File uninstall.ps1`.
 
@@ -103,12 +121,37 @@ opts out). Every command accepts `--observation-id <id>` to resolve `--index` ag
 immutable snapshot — a wrong id fails instead of silently re-observing. Screenshots report a
 graded `status` (`captured` / `suspected_black` / `no_pixels` / `capture_failed`).
 
+## Resident executor
+
+`cua.exe` is the small launcher; `cua-core.exe` is the full CLI. When the resident executor
+is running, ordinary commands are sent over a per-user named pipe to the already-warm core
+instead of starting a ~108 MB process each time. Command syntax, JSON output, exit codes and
+safety checks are unchanged.
+
+```powershell
+cua daemon status        # 0 = running, 1 = not running (it does not start anything)
+cua daemon start         # idempotent; returns when the host is ready
+cua daemon stop          # stop the CLI host; the Python host is separate: cua host stop
+```
+
+Warm `cua mode` is about 10 ms (cold fallback is about 80 ms); `state`/`shot` are still
+dominated by UIA walking and capture, so they improve but not by 10×. Long-lived and
+interactive commands — `browser`, `preview`, `host`, `session`, `viewer`,
+`perception serve`, `python --repl`, browser native-messaging hosts and child-session
+commands — are executed by the launcher locally, not forwarded. If the host is absent,
+busy or dies, the launcher falls back to a one-shot core process; do not add retries for
+that.
+
+The executor has no idle timeout and is not auto-started at login; run `cua daemon start`
+once per session or after `cua daemon stop`. `daemon start` reuses a live host; avoid
+starting it concurrently from several shells (the single-instance race is not hardened yet).
+
 ## Python cells
 
 `cua python` runs one Python cell against a persistent local control host. The cell gets a
 fresh Python process and namespace on every call; variables do not leak between cells. The
 host stays alive, so many actions inside one cell are local named-pipe calls instead of one
-`cua.exe` process per action.
+full CLI process per action.
 
 ```powershell
 cua python -c "import cua; o=cua.observe(window='Notepad'); print(o['nodes'][:3])"
@@ -255,8 +298,9 @@ treat it like the profile itself.
 
 `browser/extension/` is the unpacked CUA Browser extension — `manifest.json`, `background.js`,
 the CDP tool catalog (`lib/`), the content scripts (`content/`) and the popup. The daemon that
-routes calls to it lives in `crates/browser-bridge/` and is **linked into `cua.exe`**: there is
-no helper binary to install, resolve or spawn.
+routes calls to it lives in `crates/browser-bridge/` and is **linked into the CLI core
+`cua-core.exe`**: `cua.exe` is the small launcher, but there is no separate browser helper
+binary to install or spawn.
 
 `cua browser install` registers the native-messaging host (`com.cua.browser`) for Edge, Chrome,
 auto-pairs without a token ever leaving the machine. It does **not** copy the extension: the

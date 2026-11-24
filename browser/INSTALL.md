@@ -1,6 +1,6 @@
 # CUA Browser — Installation
 
-CUA Browser is part of cua, not a separate program: the bridge daemon is compiled into `cua.exe` (source in `crates/browser-bridge`), the extension is plain JS in `browser/extension`, and the only entry point is `cua browser`. There is no Node runtime to install and no second binary to keep in sync.
+CUA Browser is part of cua, not a separate program: the bridge daemon is compiled into the CLI core `cua-core.exe` (source in `crates/browser-bridge`), the extension is plain JS in `browser/extension`, and the only entry point is `cua browser`. `cua.exe` is the small launcher shipped beside the core, so there is no Node runtime and no separate browser helper binary to keep in sync.
 
 Prerequisites: cua on `PATH` (see the repository's `install.ps1`), and Chrome or Edge v116+.
 
@@ -31,7 +31,7 @@ Then prove the reload actually took, rather than assuming it: `cua browser statu
 
 ## 2. Pair — no token copying
 
-`cua browser install` already registered the native-messaging host, so pairing is automatic: at every extension startup the browser launches `cua.exe` in native-host mode, the host answers with the token from `%LOCALAPPDATA%\cua\browser.json` (generating one on a fresh machine) and ensures the daemon is running. The extension auto-pairs, and if the token ever rotates it self-heals on the next service-worker start.
+`cua browser install` already registered the native-messaging host, so pairing is automatic: at every extension startup the browser launches the registered CLI core (`cua-core.exe`) in native-host mode, the host answers with the token from `%LOCALAPPDATA%\cua\browser.json` (generating one on a fresh machine) and ensures the daemon is running. The extension auto-pairs, and if the token ever rotates it self-heals on the next service-worker start.
 
 ```bash
 cua browser status           # auto-starts the daemon; expect "extension": true
@@ -52,7 +52,7 @@ cua browser status
 curl -s http://127.0.0.1:8765/health   # → {"ok":true,"extension":true,"extension_build":"2026.11.18-cua-browser.2",...}
 ```
 
-To prove the extension really picked up the code you just edited (not *something* connected): `cua browser status` **or** `curl http://127.0.0.1:8765/health` (port from `CUA_BROWSER_PORT` / `%LOCALAPPDATA%\cua\browser.json`) must report `extension_build` **equal to the `BUILD` constant in `browser/extension/lib/config.js`**. `extension: true` on its own only proves *a socket is up*, never that it is *this* code. Only the **extension** needs the ↻ for an extension change; a daemon-side change (the Rust bridge) needs the daemon restarted — `cua browser stop`, then the next call starts the current `cua.exe`.
+To prove the extension really picked up the code you just edited (not *something* connected): `cua browser status` **or** `curl http://127.0.0.1:8765/health` (port from `CUA_BROWSER_PORT` / `%LOCALAPPDATA%\cua\browser.json`) must report `extension_build` **equal to the `BUILD` constant in `browser/extension/lib/config.js`**. `extension: true` on its own only proves *a socket is up*, never that it is *this* code. Only the **extension** needs the ↻ for an extension change; a daemon-side change (the Rust bridge) needs the daemon restarted — `cua browser stop`, then the next call starts the current `cua-core.exe` through the launcher.
 
 If `extension: false`, the popup token and the token in `browser.json` differ — re-run `cua browser install` (it re-copies the extension and rewrites the registration), or copy the token shown in the popup into `browser.json` yourself. If the daemon is not running, `cua browser status` starts it (`cua browser serve` is the detached mode it spawns).
 
@@ -129,10 +129,14 @@ There is deliberately **no `download.read` tool**: an MV3 service worker has no 
 
 ## Building from source
 
-The daemon is a Rust crate in this repository; `cua.exe` is the only artifact:
+The daemon is a Rust crate in this repository. A full CLI build produces two binaries: the
+core `target\release\cua.exe` and the lightweight launcher `target\release\cua-lite.exe`;
+`package.ps1` stages them as `cua-core.exe` and `cua.exe`. Ship/build both, not just the core.
 
-```bash
-cargo build --release          # → target/release/cua.exe
+```powershell
+cargo build --release --bin cua --bin cua-lite
+# target\release\cua.exe       = full CLI core
+# target\release\cua-lite.exe  = small launcher
 ```
 
 The extension needs no build step: `browser/extension` is loaded as-is, and `cua browser install` copies it (a rebuild is not needed for JS edits — press ↻ instead).

@@ -9,22 +9,58 @@ description: |
   the user's own logged-in Edge/Chrome (CUA Browser extension),
   clipboard, local grounding, and desktop/editor-style safety (receipts,
   no-negotiable deny list, stale-shot guard, confirm levels). Use for any task
-  needing a native desktop app's UI or the OS. Main agent only.
+  needing a native desktop app's UI or the OS. Main agent only. The CLI ships a
+  small launcher plus a resident core; run `cua daemon start` once for
+  multi-command work (commands are otherwise unchanged).
 ---
 
 # cua — Windows Computer Use CLI
 
 Rust CLI (source: this repository). `install.ps1` unpacks the committed
 prebuilt binaries in `dist\` into `bin\` and puts that directory on PATH as
-`cua` — no Rust toolchain is needed. It only falls back to
-`cargo build --release` when the archive is missing or you pass `-ForceBuild`.
-Every action prints a JSON receipt (`cua-action-receipt-v1`); exit code 0=ok,
-2=refused-by-safety, 1=failed. All observation commands print JSON.
+`cua` — no Rust toolchain is needed. The installed pair is a small
+`cua.exe` launcher plus the full `cua-core.exe`; `cua.exe` is the only path
+you should call. It only falls back to `cargo build --release` when the archive
+is missing or you pass `-ForceBuild`. Every action prints a JSON receipt
+(`cua-action-receipt-v1`); exit code 0=ok, 2=refused-by-safety, 1=failed. All
+observation commands print JSON.
 
 **Do not build from source just to install.** Run `install.ps1` as-is; the
 `dist\cua-<version>-win64.zip` it consumes is rebuilt and committed with every
 code change (see `package.ps1`). A source build takes many minutes and needs the
 Rust toolchain plus a Windows SDK for gpui's shader compiler.
+
+## Resident CLI executor (start this for multi-command work)
+
+`cua.exe` is a ~430 KB launcher; the real CLI is `cua-core.exe` beside it. Ordinary
+commands are automatically forwarded over a per-user named pipe to a warm resident
+core, so they do not pay the ~80–110 ms full-process startup each time. Command
+syntax, JSON, receipts, exit codes and safety guards are unchanged.
+
+```powershell
+cua daemon status        # 0 = running, 1 = not running; starts nothing
+cua daemon start         # idempotent; returns when the host is ready
+cua daemon stop          # stop the CLI host; Python host is separate (`cua host stop`)
+```
+
+Agents: before a batch of more than a couple of `cua` commands, run
+`cua daemon status`; if it exits 1, run `cua daemon start` once. Do not launch
+`cua-core.exe` directly and do not run `daemon serve` unless debugging the host.
+If your shell waits for every descendant process, `daemon start` may appear to
+hang after the host is actually up; start it from a separate terminal or skip it.
+Skipping is safe: an absent, busy or dead host automatically falls back to a
+one-shot core process, with correct output and exit codes. Never add retries for
+that fallback.
+
+`browser`, `preview`, `host`, `session`, `viewer`, `perception serve`,
+`python --repl`, browser native-messaging hosts and child-session commands are
+executed locally by the launcher; they are not forwarded. The browser bridge
+daemon (`cua browser status`) and the Python host (`cua host status`) are
+separate services from the CLI executor.
+
+Warm `cua mode` is about 10 ms; `state`/`shot` remain dominated by UIA/capture.
+The executor has no idle timeout and is not started at login. `daemon start`
+reuses a live host; do not start it concurrently from several shells yet.
 
 ## Installing with GPU acceleration (ask the user first)
 
@@ -530,11 +566,12 @@ purpose in the child session (use `cua child edge`).
 
 ## Browser (the user's own Edge/Chrome)
 
-cua has no browser of its own. `cua browser <tool> [json]` talks to a small daemon inside
-`cua.exe` (loopback WebSocket), which routes to the CUA Browser extension in the browser the
-user is actually logged into. First run: `cua browser install`, then load the extension once in `edge://extensions`
-(Developer mode → Load unpacked) — `%LOCALAPPDATA%\cua\browser-ext` or the checkout
-copy `browser/extension`; either works (both origins are registered).
+cua has no browser of its own. `cua browser <tool> [json]` talks to a small bridge daemon
+compiled into the CLI core `cua-core.exe` (loopback WebSocket), which routes to the CUA Browser
+extension in the browser the user is actually logged into. `cua.exe` remains the launcher and
+the only path you call. First run: `cua browser install`, then load the extension once in
+`edge://extensions` (Developer mode → Load unpacked) — `%LOCALAPPDATA%\cua\browser-ext` or the
+checkout copy `browser/extension`; either works (both origins are registered).
 
 ```bash
 cua browser status                        # daemon + extension health (auto-starts)
@@ -551,8 +588,8 @@ cua browser session.stop                  # always end the task with this
 cua browser list                          # full tool catalog
 ```
 
-There is no helper CLI to resolve: the daemon is the same binary, started detached on demand
-and probed with `/health`. Calls have a hard deadline (`CUA_BROWSER_TIMEOUT_MS`, config
+There is no helper CLI to resolve: the bridge daemon is part of the same `cua-core.exe`
+CLI binary, started detached on demand and probed with `/health`. Calls have a hard deadline (`CUA_BROWSER_TIMEOUT_MS`, config
 `browser_timeout_ms`, default 120 s, clamped 1 s–30 min); a timeout comes back as a `failed`
 receipt with `timed_out: true` and never kills the user's browser. Config lives in
 `%LOCALAPPDATA%\cua\browser.json` (`token`, `port`, `extension_dir`); overrides are

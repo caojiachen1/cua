@@ -1,6 +1,6 @@
 # CUA Browser
 
-CUA Browser is the browser-control subsystem of cua: an extension plus a bridge daemon that lets any AI agent (CLI tools, scripts, coding assistants) drive a browser through `cua browser`. The daemon is compiled into `cua.exe` — there is no separate binary and no Node runtime. **Nameless calls go to the user's real, logged-in browser by default.** If that browser is not running, the daemon starts its **normal profile** minimized (no `--user-data-dir`, no `--load-extension`) and waits for the extension to reconnect, so the existing cookies and logins are the ones the agent uses. Isolated-profile **agent workspaces** remain available explicitly through `browser.launch` (or by opting back in with `auto_workspace:true`).
+CUA Browser is the browser-control subsystem of cua: an extension plus a bridge daemon that lets any AI agent (CLI tools, scripts, coding assistants) drive a browser through `cua browser`. The daemon is compiled into the CLI core `cua-core.exe`; `cua.exe` is the small launcher, and users still have one `cua` entry point. There is no separate browser helper binary and no Node runtime. **Nameless calls go to the user's real, logged-in browser by default.** If that browser is not running, the daemon starts its **normal profile** minimized (no `--user-data-dir`, no `--load-extension`) and waits for the extension to reconnect, so the existing cookies and logins are the ones the agent uses. Isolated-profile **agent workspaces** remain available explicitly through `browser.launch` (or by opting back in with `auto_workspace:true`).
 
 ## Key features
 
@@ -23,16 +23,17 @@ CUA Browser is the browser-control subsystem of cua: an extension plus a bridge 
 - **For the human watching**: `cua browser audit.tail '{"since_seq":N}'` reads the audit ring incrementally, `cua browser audit.stats` summarizes per-tool call counts/errors, and `cua browser request_help` / the page banner put a decision in front of the user when the agent needs one.
 - **Experimental human mode** (default off): bezier mouse paths with jitter and dwell, per-key typing cadence with occasional typo+backspace, chunked scrolling.
 - **Efficient reading & settlement** (the read-after-act economics): every snapshot page is byte-capped (16KB default) with honest truncation cursors; `snapshot` now defaults to `diff:"auto"` — after the first capture of a document it returns only the changed lines since the previous capture (`diff:{added,removed,changed_count,from_nonce}`, refs re-registered either way, `diff:"full"` forces the whole tree, `diff:"off"` the old behaviour); click/fill/type/press_key/hover results carry a `settle` block (request drain → navigation readiness probe → DOM mutation-quiet, budget-bounded, never a sleep); `screenshot {"annotate":true}` overlays red `@eN` badges (set-of-mark); `net.mock.*` stubs/blocks requests per tab via the CDP Fetch domain; `page.init_script` registers MAIN-world document-start site bridges that survive navigations; `tab.events` + live `tab.closed` events steer a run when a tab dies; `browser.pref` sets per-site content settings.
-- **Zero dependencies, zero telemetry**: no npm install anywhere — the bridge daemon, the MCP adapter and the opt-in tunnel relay are all Rust compiled into `cua.exe`, the extension is plain JS shipped in `browser/extension`, and nothing is sent anywhere except to your own loopback daemon (until you explicitly start a tunnel).
+- **Zero dependencies, zero telemetry**: no npm install anywhere — the bridge daemon, the MCP adapter and the opt-in tunnel relay are all Rust compiled into `cua-core.exe`, the extension is plain JS shipped in `browser/extension`, and nothing is sent anywhere except to your own loopback daemon (until you explicitly start a tunnel).
 
 ## Architecture
 
 ```
 AI agent (any process)
   ⇅ `cua browser <tool> '<json>'`  — newline-delimited JSON-RPC over loopback
-cua.exe
-  └─ `cua browser serve` (bridge daemon, 127.0.0.1:<port>, token auth)
-       crates/browser-bridge — routing, slots, pairing, HTTP `/health`, `/__cua_pair`
+cua.exe (launcher)
+  └─ cua-core.exe
+       └─ `cua browser serve` (bridge daemon, 127.0.0.1:<port>, token auth)
+            crates/browser-bridge — routing, slots, pairing, HTTP `/health`, `/__cua_pair`
   ⇅ ws://127.0.0.1:<port>/  — extension connects out, never listens
 CUA Browser extension (browser/extension, MV3 service worker)
   ├─ chrome.debugger (CDP)  — page control, one session per tab

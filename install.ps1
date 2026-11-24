@@ -162,10 +162,12 @@ Write-Host ("   cua {0} ok — UIA ok, screen {1}x{2}" -f $ver.version, $ver.scr
 
 Write-Host ""
 Write-Host "Installed:" -ForegroundColor Green
-Write-Host "  CLI      : $root\bin\cua.exe"
+Write-Host "  CLI      : $root\bin\cua.exe  (small launcher)"
+Write-Host "  Core     : $root\bin\cua-core.exe  (real CLI; launched on demand)"
 Write-Host "  Skill    : $skillDir\SKILL.md"
 Write-Host "  Session  : $root\bin\cua-session-host.exe"
 Write-Host "  Viewer   : $root\bin\cua-rdp-viewer.exe"
 Write-Host "  Browser  : cua browser install -> load the extension once, then 'cua browser status'"
+Write-Host "  Fast path: cua daemon start  (once per login; cua daemon status | cua daemon stop)"
 Write-Host "  Try      : cua apps | cua state --window Notepad | cua sandbox start --exe notepad"
 Write-Host "  Child    : cua session setup (admin once) -> sign out/in -> cua session start"

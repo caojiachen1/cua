@@ -2,7 +2,8 @@
 name: cua-browser
 description: |
   Drive the user's real logged-in Edge/Chrome through `cua browser` — cua's
-  browser-control subsystem (extension + bridge daemon compiled into cua.exe):
+  browser-control subsystem (extension + bridge daemon compiled into the CLI core
+  `cua-core.exe`, launched by `cua.exe`):
   open pages, click, fill forms, scrape content, take screenshots, watch
   console/network, reach into iframes (including cross-site ones), solve slider
   CAPTCHAs, and collect user-typed credentials without the plaintext ever
@@ -24,10 +25,11 @@ shield that blocks user input while the agent acts — the user can always press
 
 ## CLI
 
-Everything goes through the one `cua` binary: the bridge daemon is compiled in
-(`crates/browser-bridge`), the extension is `browser/extension`, and there is no Node runtime
-and no second executable. The registry holds **181 tools** (`cua browser list` is the live
-authority); `cua browser list` prints the live catalogue (names, categories, descriptions, sensitive flags) — do not work
+Everything goes through the one `cua` command: the bridge daemon is compiled into
+`cua-core.exe` (`crates/browser-bridge`), the extension is `browser/extension`, and there is
+no Node runtime and no separate browser helper executable. `cua.exe` is the small
+launcher, so use it as the entry point; never call `cua-core.exe` directly.
+The registry holds **181 tools** (`cua browser list` is the live authority); `cua browser list` prints the live catalogue (names, categories, descriptions, sensitive flags) — do not work
 from memory.
 
 ```bash
