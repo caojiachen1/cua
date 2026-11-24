@@ -31,7 +31,7 @@ Setup:  cua browser install   (loads the extension into Edge/Chrome, pairs it)
 Admin:  cua browser serve | stop | mcp   (mcp = MCP stdio adapter for IDE clients)
 Remote: cua browser tunnel.start '{"base_url":"https://relay","token":"<relay token>","allow":"read"}'
         cua browser tunnel.status | tunnel.stop   (opt-in remote relay, default off)
-Also:   list (full tool catalog) · browsers · find · read_page · get_html · fill ·
+Also:   list (full catalog; `--brief` = names only) · browsers · find · read_page · get_html · fill ·
         press_key · scroll · tab.list/select/close · console.list · network.list ·
         extract · read_site
 Refs come only from the newest snapshot; navigation invalidates them.
@@ -195,6 +195,22 @@ fn file_size_note(bytes: &[u8]) -> String {
 }
 
 pub fn cmd_browser(rest: &[String]) -> Result<i32> {
+    // `Browser` uses trailing_var_arg, so a global `--brief` placed after the
+    // subcommand arrives here instead of being consumed by clap. Accept it at
+    // this boundary too; `cua --brief browser ...` is still the canonical form.
+    let mut cleaned = Vec::with_capacity(rest.len());
+    let mut saw_brief = false;
+    for arg in rest {
+        if arg == "--brief" {
+            saw_brief = true;
+        } else {
+            cleaned.push(arg.clone());
+        }
+    }
+    if saw_brief {
+        crate::util::set_brief(true);
+    }
+    let rest = cleaned.as_slice();
     let mut slot: Option<String> = None;
     let mut out_file: Option<String> = None;
     let mut extra_timeout: Option<u64> = None;
@@ -278,7 +294,6 @@ pub fn cmd_browser(rest: &[String]) -> Result<i32> {
     }
 
     if cmd == "status" {
-        let cfg_token = token.clone();
         let h = client::health(port, 800).or_else(|| {
             client::ensure(port, &launch()).ok()?;
             client::health(port, 800)
@@ -320,9 +335,12 @@ pub fn cmd_browser(rest: &[String]) -> Result<i32> {
         v["result"] = out.clone();
         if !connected {
             eprintln!("# daemon is up, extension is not — run `cua browser install`, then load the extension once:");
-            eprintln!("#   token {cfg_token}");
+            eprintln!(
+                "#   token id {} (the extension popup shows the pairing value; never paste it into chat)",
+                cua_browser_bridge::token_id(&token)
+            );
         }
-        println!("{}", serde_json::to_string_pretty(&v)?);
+        crate::util::print_json(&v);
         return Ok(0);
     }
 
@@ -346,7 +364,7 @@ pub fn cmd_browser(rest: &[String]) -> Result<i32> {
                         serde_json::json!({ "call": "reload", "slot": slot_arg }),
                         "extension reloaded and reconnected",
                     );
-                    println!("{}", serde_json::to_string_pretty(&r)?);
+                    r.print();
                     return Ok(0);
                 }
             }
@@ -355,7 +373,7 @@ pub fn cmd_browser(rest: &[String]) -> Result<i32> {
             serde_json::json!({ "call": "reload", "slot": slot_arg }),
             if back { "reload sent" } else { "extension did not reconnect within 20s" },
         );
-        println!("{}", serde_json::to_string_pretty(&r)?);
+        r.print();
         return Ok(1);
     }
 
@@ -408,8 +426,11 @@ pub fn cmd_browser(rest: &[String]) -> Result<i32> {
             if let Some(o) = result.as_object_mut() {
                 o.remove("data_base64");
             }
+            if crate::util::brief_enabled() && method == "tool.list" {
+                compact_tool_catalog(&mut result);
+            }
             v["result"] = result;
-            println!("{}", serde_json::to_string_pretty(&v)?);
+            crate::util::print_json(&v);
             Ok(r.exit_code())
         }
         Err(e) => {
@@ -423,7 +444,7 @@ pub fn cmd_browser(rest: &[String]) -> Result<i32> {
             v["backend"] = serde_json::json!("browser");
             v["port"] = serde_json::json!(port);
             v["timed_out"] = serde_json::json!(timed_out);
-            println!("{}", serde_json::to_string_pretty(&v)?);
+            crate::util::print_json(&v);
             Ok(r.exit_code())
         }
     }
@@ -447,6 +468,22 @@ fn save_base64(file: &str, b64: &str) -> Result<(String, Vec<u8>)> {
     Ok((saved, bytes))
 }
 
+/// Compact the live browser catalog for agent prompts: names, categories and
+/// sensitive flags are enough to choose a tool; descriptions stay in the full
+/// `cua browser list` output.
+fn compact_tool_catalog(result: &mut serde_json::Value) {
+    if let Some(tools) = result.get_mut("tools").and_then(|v| v.as_array_mut()) {
+        for tool in tools {
+            if let Some(o) = tool.as_object_mut() {
+                o.retain(|k, _| matches!(k.as_str(), "name" | "category" | "sensitive"));
+                if o.get("sensitive") == Some(&serde_json::Value::Bool(false)) {
+                    o.remove("sensitive");
+                }
+            }
+        }
+    }
+}
+
 fn summarize(v: &serde_json::Value) -> String {
     for k in ["note", "url", "title", "message", "status"] {
         if let Some(s) = v.get(k).and_then(|x| x.as_str()) {
@@ -455,6 +492,9 @@ fn summarize(v: &serde_json::Value) -> String {
     }
     if let Some(n) = v.get("count").and_then(|x| x.as_i64()) {
         return format!("count={n}");
+    }
+    if let Some(tools) = v.get("tools").and_then(|x| x.as_array()) {
+        return format!("tools={}", tools.len());
     }
     if let Some(t) = v.get("tab_id").and_then(|x| x.as_i64()) {
         return format!("tab_id={t}");
@@ -535,14 +575,14 @@ fn install() -> Result<i32> {
     );
     v["native_host_manifest"] = serde_json::json!(manifest);
     v["extension_origins"] = serde_json::json!(origins);
-    v["token"] = serde_json::json!(token);
+    v["token_id"] = serde_json::json!(cua_browser_bridge::token_id(&token));
     v["next"] = serde_json::json!([
         "edge://extensions (or chrome://extensions) → Developer mode → Load unpacked",
         "either copy works (both origins are registered):",
         serde_json::json!(dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>()),
         "after editing the extension, press ↻ on its card; `cua browser status` confirms the pairing"
     ]);
-    println!("{}", serde_json::to_string_pretty(&v)?);
+    crate::util::print_json(&v);
     Ok(r.exit_code())
 }
 
@@ -567,4 +607,46 @@ fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
 pub fn native_host(origin: &str) -> Result<i32> {
     let ext = extension_dir().unwrap_or_else(bcfg::default_extension_dir);
     cua_browser_bridge::native_host(origin, &ext, &launch());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{compact_tool_catalog, summarize};
+    use serde_json::json;
+
+    #[test]
+    fn tool_catalog_summary_is_not_the_whole_catalog() {
+        let result = json!({"tools": [{"name": "a"}, {"name": "b"}]});
+        assert_eq!(summarize(&result), "tools=2");
+    }
+
+    #[test]
+    fn brief_catalog_keeps_names_categories_and_sensitive_flags() {
+        let mut result = json!({
+            "tools": [
+                {
+                    "name": "session.start",
+                    "description": "long description",
+                    "category": "session",
+                    "timeout_ms": 40000,
+                    "sensitive": false
+                },
+                {
+                    "name": "secret.set",
+                    "description": "another long description",
+                    "category": "session",
+                    "timeout_ms": 40000,
+                    "sensitive": true
+                }
+            ]
+        });
+        compact_tool_catalog(&mut result);
+        let tools = result["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0], json!({"name": "session.start", "category": "session"}));
+        assert_eq!(
+            tools[1],
+            json!({"name": "secret.set", "category": "session", "sensitive": true})
+        );
+    }
 }

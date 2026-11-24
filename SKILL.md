@@ -58,6 +58,46 @@ Warm `cua mode` is ~10 ms; `state`/`shot` remain limited by UIA/capture. The exe
 no idle timeout and is not started at login. `start` reuses a live host; do not start it
 concurrently from several shells.
 
+## Agent output: use `--brief`
+
+For agent work, put `--brief` before the subcommand (or set `CUA_BRIEF=1` for the shell):
+
+```bash
+cua --brief state --window "Notepad"
+cua --brief apps
+```
+
+`--brief` prints one compact JSON line and omits audit fields (`schema`, `tool`, `ts`,
+`dispatched`, `elapsed_ms`, `input_mode`, `delivery`, `route`, `effect`, `sig`,
+`observation`, normal-case `verification`/`evidence`/`safety_mode`), empty values and
+redundant false flags. It keeps decision fields: `status`, `detail`, `state_id`, `target`,
+`nodes`, `screenshot`, `diff`, `code`, `suggestion`. Exit codes and safety behavior are
+unchanged. Use the same command without `--brief` when you need the full receipt/schema.
+`--brief` is a view, not a reduced command set.
+
+`cua --brief apps` keeps visible named windows and the foreground window only; add `--all`
+to keep every HWND. `cua --brief browser list` keeps tool names/categories (see
+`cua-browser`).
+
+## Start here (covers most desktop work)
+
+Use this narrow loop first; every other command remains available:
+
+```bash
+cua check
+cua daemon status            # then daemon start once if needed
+cua apps
+cua state --window <sel>
+cua click|type|key|set-value --window <sel> ...
+cua wait --window <sel> ...
+cua shot --window <sel> --out x.png
+```
+
+Add `sandbox`, `child`, `rec`, `perception`, `python`, `batch` only when the task needs
+background isolation, a second session, replay, visual fallback, multi-step scripting or
+repeatable pipelines. Do not enumerate every subcommand up front; open `cua --help` or the
+relevant section when the narrow loop is insufficient.
+
 ## Optional installs (ask the user first)
 
 ### GPU detector
@@ -262,7 +302,9 @@ refuses rather than clicking the cover. Use `--background`, an a11y action, or r
 target. The check and `SendInput` are separate calls; tell the user if focus changes mid-action.
 
 Waits poll a cached index's RID, not a fresh tree: take a `state` first and re-observe after
-an action changes the tree. A wait without a condition is refused. `--value` reads ValuePattern,
+an action changes the tree. `wait --index` needs at least one of
+`--value/--toggle/--selected/--expanded/--enabled`; a plain window wait only checks that
+the window exists (or use `--gone`/`--foreground`). `--value` reads ValuePattern,
 then RangeValue, then Legacy; an unsupported property yields `satisfied: false` with the read
 error in `last`.
 

@@ -149,10 +149,20 @@ enum PerceptionOp {
 }
 
 #[derive(Parser)]
-#[command(name = "cua", version, about = "Windows computer-use CLI")]
+#[command(
+    name = "cua",
+    version,
+    about = "Windows computer-use CLI",
+    after_help = "Core loop: check, apps, state, click, type, key, set-value, wait, shot, python, daemon.\nAdvanced commands stay available; use --brief for compact agent JSON (full JSON without it)."
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
+    /// Compact agent-facing JSON: omit audit, empty and duplicate fields.
+    /// Full output remains the default; CUA_BRIEF=1 enables the same view
+    /// without the flag.
+    #[arg(long, global = true)]
+    brief: bool,
     /// Resolve every --index against this immutable observation id instead of
     /// the latest observation. A wrong id fails the action; it never silently
     /// re-observes.
@@ -1370,6 +1380,7 @@ fn main() {
                 return code;
             }
             let cli = Cli::parse_from(&raw);
+            util::apply_brief_flag(cli.brief);
             if cli_host::should_proxy(&cli.cmd) {
                 if let Some(code) = cli_host::forward(&raw) {
                     return code;
@@ -1393,6 +1404,7 @@ pub(crate) fn run_cli_argv(argv: &[String]) -> i32 {
     // argument parsing fails, the previous command's id must not leak into the
     // next action as a stale global.
     util::clear_observation_override();
+    util::set_brief(false);
     let cli = match Cli::try_parse_from(argv) {
         Ok(cli) => cli,
         Err(e) => {
@@ -1400,6 +1412,7 @@ pub(crate) fn run_cli_argv(argv: &[String]) -> i32 {
             return e.exit_code();
         }
     };
+    util::apply_brief_flag(cli.brief);
     if let Some(id) = &cli.observation_id {
         util::set_observation_override(id);
     }
@@ -1983,7 +1996,7 @@ fn mode_status(cfg: &SafetyConfig, changed: Option<bool>) -> Value {
 fn cmd_mode(mode: Option<PolicyMode>, confirm: bool) -> Result<i32> {
     let current = util::load_config();
     let Some(target) = mode else {
-        println!("{}", serde_json::to_string_pretty(&mode_status(&current, None))?);
+        util::print_json(&mode_status(&current, None));
         return Ok(0);
     };
     let enable = matches!(target, PolicyMode::Full);
@@ -1995,13 +2008,13 @@ fn cmd_mode(mode: Option<PolicyMode>, confirm: bool) -> Result<i32> {
             "mode": "standard",
             "detail": "switching to full mode requires --confirm: cua mode full --confirm",
         });
-        println!("{}", serde_json::to_string_pretty(&out)?);
+        util::print_json(&out);
         return Ok(2);
     }
     let changed = current.full_mode != enable;
     util::set_full_mode(enable)?;
     let cfg = util::load_config();
-    println!("{}", serde_json::to_string_pretty(&mode_status(&cfg, Some(changed)))?);
+    util::print_json(&mode_status(&cfg, Some(changed)));
     Ok(0)
 }
 
@@ -2040,7 +2053,7 @@ fn cmd_check() -> Result<i32> {
         "session": util::session(),
         "recordings": recordings,
     });
-    println!("{}", serde_json::to_string_pretty(&out)?);
+    util::print_json(&out);
     Ok(0)
 }
 
@@ -2048,13 +2061,26 @@ fn cmd_apps(all: bool) -> Result<i32> {
     let wins = win::list_windows(all);
     let fg = win::foreground_hwnd();
     let fg_info = win::snapshot_window(fg);
-    let v = json!({
+    let mut v = json!({
         "count": wins.len(),
         "foreground_hwnd": fg.0 as isize,
         "foreground_title": fg_info.map(|w| w.title),
         "windows": wins,
     });
-    println!("{}", serde_json::to_string_pretty(&v)?);
+    // Brief is an agent view, not a change to `cua apps --all`: keep only
+    // visible, named top-level windows (or the foreground one) so Explorer
+    // helper HWNDs do not drown the useful list.
+    if util::brief_enabled() && !all {
+        if let Some(arr) = v["windows"].as_array_mut() {
+            arr.retain(|w| {
+                w["visible"].as_bool().unwrap_or(true)
+                    && (!w["title"].as_str().unwrap_or("").is_empty()
+                        || w["foreground"].as_bool().unwrap_or(false))
+            });
+            v["count"] = json!(arr.len());
+        }
+    }
+    util::print_json(&v);
     Ok(0)
 }
 
@@ -2279,7 +2305,7 @@ fn cmd_state(
         "observation": obs_path.to_string_lossy(),
         "diff": diff_v,
     });
-    println!("{}", serde_json::to_string_pretty(&v)?);
+    util::print_json(&v);
     Ok(0)
 }
 
@@ -2304,7 +2330,7 @@ fn cmd_shot(window: Option<String>, screen: bool, out: &str) -> Result<i32> {
         "status": shot.status,
         "source": shot.source,
     });
-    println!("{}", serde_json::to_string_pretty(&v)?);
+    util::print_json(&v);
     Ok(0)
 }
 
@@ -2348,7 +2374,7 @@ fn cmd_grounding(sel: &str, query: &str) -> Result<i32> {
         "observation": obs_path.to_string_lossy(),
         "note": "local UIA grounding; the returned indices belong to the immutable observation saved by this call (state/shot are unchanged)"
     });
-    println!("{}", serde_json::to_string_pretty(&v)?);
+    util::print_json(&v);
     Ok(0)
 }
 
@@ -2408,7 +2434,7 @@ fn cmd_element_at(x: i32, y: i32) -> Result<i32> {
         "ancestors": hit.ancestor_rids.len(),
         "note": "passive UIA probe (no pointer/focus change); index refers to the last state/grounding observation of the window that owns the point",
     });
-    println!("{}", serde_json::to_string_pretty(&v)?);
+    util::print_json(&v);
     Ok(0)
 }
 
@@ -2424,22 +2450,22 @@ fn cmd_perception(op: PerceptionOp) -> Result<i32> {
         PerceptionOp::Serve { stop, idle_minutes, quiet } => {
             if stop {
                 let stopped = perception::serve::stop()?;
-                println!("{}", serde_json::to_string_pretty(&json!({
+                util::print_json(&json!({
                     "schema": "cua-perception-serve-v1",
                     "stopped": stopped,
-                }))?);
+                }));
                 return Ok(0);
             }
             perception::serve::serve(std::time::Duration::from_secs(idle_minutes.max(1) * 60), quiet)
         }
         PerceptionOp::Models { op: PerceptionModelsOp::Verify { deep } } => {
             let v = perception::models::verify_manifest(deep)?;
-            println!("{}", serde_json::to_string_pretty(&v)?);
+            util::print_json(&v);
             Ok(if v["ok"].as_bool().unwrap_or(false) { 0 } else { 1 })
         }
         PerceptionOp::Models { op: PerceptionModelsOp::Install { accept_license, force, groups } } => {
             let v = perception::download::install(accept_license, force, &groups)?;
-            println!("{}", serde_json::to_string_pretty(&v)?);
+            util::print_json(&v);
             Ok(if v["ok"].as_bool().unwrap_or(false) { 0 } else { 1 })
         }
         PerceptionOp::ClickElement { observation_id, element_id, background, right } => {
@@ -2544,7 +2570,7 @@ fn cmd_perception(op: PerceptionOp) -> Result<i32> {
                 }
                 point = json!([cx, cy]);
             }
-            println!("{}", serde_json::to_string_pretty(&json!({
+            util::print_json(&json!({
                 "schema": "cua-perception-click-v1",
                 "observation_id": observation_id,
                 "element_id": element_id,
@@ -2554,7 +2580,7 @@ fn cmd_perception(op: PerceptionOp) -> Result<i32> {
                 "point": point,
                 "verified": false,
                 "note": "a returned call is not proof of an effect; re-observe before retrying",
-            }))?);
+            }));
             Ok(0)
         }
         PerceptionOp::Visualize { image, window, observation_id, out, detail, ocr_profile } => {
@@ -2596,7 +2622,7 @@ fn cmd_perception(op: PerceptionOp) -> Result<i32> {
                     "elements": elements,
                 });
                 std::fs::write(&sidecar, serde_json::to_vec_pretty(&summary)?)?;
-                println!("{}", serde_json::to_string_pretty(&summary)?);
+                util::print_json(&summary);
                 return Ok(0);
             }
             let image_for_default = image.clone();
@@ -2652,7 +2678,7 @@ fn cmd_perception(op: PerceptionOp) -> Result<i32> {
                 "elements": analyzed.elements,
             });
             std::fs::write(&sidecar, serde_json::to_vec_pretty(&summary)?)?;
-            println!("{}", serde_json::to_string_pretty(&summary)?);
+            util::print_json(&summary);
             Ok(0)
         }
         PerceptionOp::MatchText { observation_id, contains, regex, case_sensitive, max } => {
@@ -2685,13 +2711,13 @@ fn cmd_perception(op: PerceptionOp) -> Result<i32> {
                     }
                 }
             }
-            println!("{}", serde_json::to_string_pretty(&json!({
+            util::print_json(&json!({
                 "schema": "cua-perception-match-v1",
                 "observation_id": observation_id,
                 "query": query,
                 "match_mode": if regex.is_some() { "regex" } else { "contains" },
                 "matches": matches,
-            }))?);
+            }));
             Ok(0)
         }
         PerceptionOp::MatchTemplate { observation_id, template, threshold, scales, max_matches } => {
@@ -2720,13 +2746,13 @@ fn cmd_perception(op: PerceptionOp) -> Result<i32> {
                 "score": m.score,
                 "scale": m.scale,
             })).collect();
-            println!("{}", serde_json::to_string_pretty(&json!({
+            util::print_json(&json!({
                 "schema": "cua-perception-template-v1",
                 "observation_id": observation_id,
                 "ambiguous": found.ambiguous,
                 "best_score": found.best_score,
                 "matches": matches,
-            }))?);
+            }));
             Ok(0)
         }
         PerceptionOp::WatchTemplate { window, template, threshold, confirm_frames, timeout_ms, interval_ms } => {
@@ -2739,12 +2765,12 @@ fn cmd_perception(op: PerceptionOp) -> Result<i32> {
             let mut last_score = 0f32;
             loop {
                 if started.elapsed().as_millis() as u64 > timeout_ms {
-                    println!("{}", serde_json::to_string_pretty(&json!({
+                    util::print_json(&json!({
                         "schema": "cua-perception-watch-v1",
                         "window": target_json(&t), "matched": false, "frames": frames,
                         "elapsed_ms": started.elapsed().as_millis() as u64,
                         "reason": "timeout", "best_score": last_score,
-                    }))?);
+                    }));
                     return Ok(1);
                 }
                 if !crate::win::is_window_alive(t.hwnd) {
@@ -2775,7 +2801,7 @@ fn cmd_perception(op: PerceptionOp) -> Result<i32> {
                     if streak >= confirm_frames.max(1) {
                         let origin = crate::win::window_rect(t.hwnd)?;
                         let px_scale = crate::win::frame_scale(t.hwnd);
-                        println!("{}", serde_json::to_string_pretty(&json!({
+                        util::print_json(&json!({
                             "schema": "cua-perception-watch-v1",
                             "window": target_json(&t), "matched": true, "frames": frames,
                             "streak": streak, "elapsed_ms": started.elapsed().as_millis() as u64,
@@ -2787,7 +2813,7 @@ fn cmd_perception(op: PerceptionOp) -> Result<i32> {
                                 r[2] * px_scale,
                                 r[3] * px_scale,
                             ],
-                        }))?);
+                        }));
                         return Ok(0);
                     }
                 } else {
@@ -2836,7 +2862,7 @@ fn cmd_ocr(
     out["source"] = source;
     out["window"] = window_json;
     out["image"] = json!({"width": width, "height": height});
-    println!("{}", serde_json::to_string_pretty(&out)?);
+    util::print_json(&out);
     Ok(0)
 }
 
@@ -2851,15 +2877,12 @@ fn cmd_cursor() -> Result<i32> {
             })
         })
     });
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({
-            "schema": "cua-pointer-v1",
-            "x": x,
-            "y": y,
-            "window": win,
-        }))?
-    );
+    util::print_json(&json!({
+        "schema": "cua-pointer-v1",
+        "x": x,
+        "y": y,
+        "window": win,
+    }));
     Ok(0)
 }
 
@@ -3611,15 +3634,12 @@ fn cmd_get_value(sel: &str, index: usize, sandbox: bool) -> Result<i32> {
     let t = resolve_target(sel)?;
     let rid = rid_for_index(t.info.hwnd, index)?;
     let v = uia::get_value_element(t.hwnd, &rid)?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({
-            "schema": "cua-value-v1",
-            "window": target_json(&t),
-            "index": index,
-            "value": v,
-        }))?
-    );
+    util::print_json(&json!({
+        "schema": "cua-value-v1",
+        "window": target_json(&t),
+        "index": index,
+        "value": v,
+    }));
     Ok(0)
 }
 
@@ -3778,16 +3798,13 @@ fn cmd_grid(sel: &str, index: usize, row: Option<i32>, col: Option<i32>, invoke:
         (Some(r), Some(c)) => uia::grid_cell(t.hwnd, &rid, r, c, invoke, false)?,
         _ => uia::grid_dump(t.hwnd, &rid, max_cells)?,
     };
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({
-            "schema": "cua-grid-v1",
-            "window": target_json(&t),
-            "index": index,
-            "element": name,
-            "grid": out,
-        }))?
-    );
+    util::print_json(&json!({
+        "schema": "cua-grid-v1",
+        "window": target_json(&t),
+        "index": index,
+        "element": name,
+        "grid": out,
+    }));
     Ok(0)
 }
 
@@ -3830,15 +3847,12 @@ fn cmd_realize(sel: &str, index: usize) -> Result<i32> {
     }
     let rid = rid_for_index(t.info.hwnd, index)?;
     let d = uia::realize(t.hwnd, &rid)?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({
-            "schema": "cua-realize-v1",
-            "window": target_json(&t),
-            "index": index,
-            "detail": d,
-        }))?
-    );
+    util::print_json(&json!({
+        "schema": "cua-realize-v1",
+        "window": target_json(&t),
+        "index": index,
+        "detail": d,
+    }));
     Ok(0)
 }
 
@@ -3849,15 +3863,12 @@ fn cmd_table(sel: &str, index: usize, max_headers: usize, sandbox: bool) -> Resu
     let t = resolve_target(sel)?;
     let rid = rid_for_index(t.info.hwnd, index)?;
     let table = uia::table_element(t.hwnd, &rid, max_headers)?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({
-            "schema": "cua-table-v1",
-            "window": target_json(&t),
-            "index": index,
-            "table": table,
-        }))?
-    );
+    util::print_json(&json!({
+        "schema": "cua-table-v1",
+        "window": target_json(&t),
+        "index": index,
+        "table": table,
+    }));
     Ok(0)
 }
 
@@ -3874,18 +3885,15 @@ fn cmd_find_item(
     let t = resolve_target(sel)?;
     let rid = rid_for_index(t.info.hwnd, index)?;
     let item = uia::find_item_element(t.hwnd, &rid, property, value)?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({
-            "schema": "cua-item-v1",
-            "window": target_json(&t),
-            "index": index,
-            "property": property,
-            "value": value,
-            "found": true,
-            "element": item,
-        }))?
-    );
+    util::print_json(&json!({
+        "schema": "cua-item-v1",
+        "window": target_json(&t),
+        "index": index,
+        "property": property,
+        "value": value,
+        "found": true,
+        "element": item,
+    }));
     Ok(0)
 }
 
@@ -3896,17 +3904,14 @@ fn cmd_text(sel: &str, index: usize, max_chars: usize, sandbox: bool) -> Result<
     let t = resolve_target(sel)?;
     let rid = rid_for_index(t.info.hwnd, index)?;
     let (text, truncated) = uia::text_element(t.hwnd, &rid, max_chars)?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({
-            "schema": "cua-text-v1",
-            "window": target_json(&t),
-            "index": index,
-            "chars": text.chars().count(),
-            "truncated": truncated,
-            "text": text,
-        }))?
-    );
+    util::print_json(&json!({
+        "schema": "cua-text-v1",
+        "window": target_json(&t),
+        "index": index,
+        "chars": text.chars().count(),
+        "truncated": truncated,
+        "text": text,
+    }));
     Ok(0)
 }
 
@@ -3943,15 +3948,12 @@ fn cmd_get_range(sel: &str, index: usize, sandbox: bool) -> Result<i32> {
     let t = resolve_target(sel)?;
     let rid = rid_for_index(t.info.hwnd, index)?;
     let v = uia::get_range_element(t.hwnd, &rid)?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({
-            "schema": "cua-range-v1",
-            "window": target_json(&t),
-            "index": index,
-            "range": v,
-        }))?
-    );
+    util::print_json(&json!({
+        "schema": "cua-range-v1",
+        "window": target_json(&t),
+        "index": index,
+        "range": v,
+    }));
     Ok(0)
 }
 
@@ -3959,10 +3961,7 @@ fn cmd_clipboard(op: ClipOp) -> Result<i32> {
     match op {
         ClipOp::Get => {
             let text = clipboard_get()?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({"schema": "cua-clipboard-v1", "text": text}))?
-            );
+            util::print_json(&json!({"schema": "cua-clipboard-v1", "text": text}));
             Ok(0)
         }
         ClipOp::Set { text, record } => {
@@ -4444,21 +4443,18 @@ fn wait_report(
     error: Option<String>,
 ) -> Result<i32> {
     let found = if element.is_none() { last.clone() } else { Value::Null };
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({
-            "schema": "cua-wait-v1",
-            "window": sel,
-            "gone": gone,
-            "foreground": foreground,
-            "element": element.as_ref().map(|e| json!({"index": e.index})),
-            "satisfied": satisfied,
-            "elapsed_ms": elapsed,
-            "found": found,
-            "last": last,
-            "error": error,
-        }))?
-    );
+    util::print_json(&json!({
+        "schema": "cua-wait-v1",
+        "window": sel,
+        "gone": gone,
+        "foreground": foreground,
+        "element": element.as_ref().map(|e| json!({"index": e.index})),
+        "satisfied": satisfied,
+        "elapsed_ms": elapsed,
+        "found": found,
+        "last": last,
+        "error": error,
+    }));
     Ok(if satisfied { 0 } else { 1 })
 }
 
@@ -4848,15 +4844,12 @@ fn cmd_batch(file: &str, continue_on_error: bool) -> Result<i32> {
         }
     }
     let ok = codes.iter().all(|c| *c == 0);
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({
-            "schema": "cua-batch-result-v1",
-            "steps": results,
-            "variables": vars.keys().collect::<Vec<_>>(),
-            "ok": ok,
-        }))?
-    );
+    util::print_json(&json!({
+        "schema": "cua-batch-result-v1",
+        "steps": results,
+        "variables": vars.keys().collect::<Vec<_>>(),
+        "ok": ok,
+    }));
     Ok(if ok { 0 } else { 1 })
 }
 
@@ -4950,23 +4943,20 @@ fn cmd_replay(name: &str, verify: bool) -> Result<i32> {
             break; // stop on first failure, like batch
         }
     }
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({
-            "schema": "cua-replay-result-v1",
-            "recording": name,
-            "steps": results,
-            "ok": all_ok,
-            "verified": if verify { Value::Bool(all_verified) } else { Value::Null },
-            "verified_steps": verified_steps,
-            "unverified_steps": unverified_steps,
-            "coverage": if verify {
-                format!("{verified_steps}/{}", verified_steps + unverified_steps)
-            } else {
-                String::new()
-            },
-        }))?
-    );
+    util::print_json(&json!({
+        "schema": "cua-replay-result-v1",
+        "recording": name,
+        "steps": results,
+        "ok": all_ok,
+        "verified": if verify { Value::Bool(all_verified) } else { Value::Null },
+        "verified_steps": verified_steps,
+        "unverified_steps": unverified_steps,
+        "coverage": if verify {
+            format!("{verified_steps}/{}", verified_steps + unverified_steps)
+        } else {
+            String::new()
+        },
+    }));
     Ok(if all_ok && (!verify || all_verified) { 0 } else { 1 })
 }
 

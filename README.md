@@ -132,6 +132,25 @@ is running, ordinary commands are sent over a per-user named pipe to the already
 instead of starting a ~108 MB process each time. Command syntax, JSON output, exit codes and
 safety checks are unchanged.
 
+### Compact agent output
+
+Add `--brief` before the subcommand (or set `CUA_BRIEF=1`) to get one compact JSON line
+for agent consumption:
+
+```powershell
+cua --brief state --window Notepad
+cua --brief apps
+```
+
+Brief mode omits audit fields (`schema`, `tool`, `ts`, `dispatched`, `elapsed_ms`,
+`input_mode`, `delivery`, `route`, `effect`, `sig`, `observation`, normal-case
+`verification`/`evidence`/`safety_mode`), empty values and redundant false flags. It keeps
+`status`, `detail`, `state_id`, `target`, `nodes`, `screenshot`, `diff`, `code` and
+`suggestion`; exit codes and safety behavior are unchanged. Without the flag, output is the
+full historical JSON. `cua --brief apps` lists only visible named/foreground windows; add
+`--all` to include every HWND. `cua --brief browser list` reduces the catalog to
+names/categories. This is a rendering view, not a smaller command set.
+
 ```powershell
 cua daemon status        # 0 = running, 1 = not running (it does not start anything)
 cua daemon start         # idempotent; returns when the host is ready

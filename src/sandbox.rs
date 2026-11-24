@@ -482,17 +482,14 @@ pub fn cmd_start(exe: &str, args: Option<String>) -> Result<i32> {
         started: crate::util::now_iso(),
     };
     save_state(&st)?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({
-            "schema": "cua-sandbox-v1",
-            "desktop": DESKTOP_NAME,
-            "pid": pid,
-            "keeper_pid": keeper_pid,
-            "exe": exe,
-            "note": "app is running on an invisible desktop; the user's desktop is unaffected. Use 'cua sandbox apps/state/shot/click/type' to control it, 'cua sandbox stop' to end."
-        }))?
-    );
+    crate::util::print_json(&json!({
+        "schema": "cua-sandbox-v1",
+        "desktop": DESKTOP_NAME,
+        "pid": pid,
+        "keeper_pid": keeper_pid,
+        "exe": exe,
+        "note": "app is running on an invisible desktop; the user's desktop is unaffected. Use 'cua sandbox apps/state/shot/click/type' to control it, 'cua sandbox stop' to end."
+    }));
     Ok(0)
 }
 
@@ -504,7 +501,7 @@ pub fn cmd_launch(exe: &str, args: Option<String>) -> Result<i32> {
 pub fn cmd_apps() -> Result<i32> {
     let wins = with_sandbox(enum_desktop_windows_all)?;
     let v = json!({"desktop": DESKTOP_NAME, "count": wins.len(), "windows": wins});
-    println!("{}", serde_json::to_string_pretty(&v)?);
+    crate::util::print_json(&v);
     Ok(0)
 }
 
@@ -652,7 +649,7 @@ pub fn cmd_state(
             "diff": diff_v,
         }))
     })?;
-    println!("{}", serde_json::to_string_pretty(&payload)?);
+    crate::util::print_json(&payload);
     Ok(0)
 }
 
@@ -677,7 +674,7 @@ pub fn cmd_status() -> Result<i32> {
         "processes": procs,
         "started": st.as_ref().map(|s| s.started.clone()),
     });
-    println!("{}", serde_json::to_string_pretty(&v)?);
+    crate::util::print_json(&v);
     Ok(0)
 }
 
@@ -694,7 +691,7 @@ pub fn cmd_shot(sel: &str, out: &str) -> Result<i32> {
         crate::util::save_last_state(&state_id, hwnd_isize, "");
         Ok(json!({"state_id": state_id, "path": path.to_string_lossy(), "width": s.width, "height": s.height, "rendered": s.rendered}))
     })?;
-    println!("{}", serde_json::to_string_pretty(&payload)?);
+    crate::util::print_json(&payload);
     Ok(0)
 }
 
@@ -1020,7 +1017,7 @@ pub fn cmd_get_value(sel: &str, index: usize) -> Result<i32> {
         let v = crate::uia::get_value_element(HWND(hwnd_isize as *mut _), &rid)?;
         Ok(json!({"schema": "cua-value-v1", "value": v}))
     })?;
-    println!("{}", serde_json::to_string_pretty(&payload)?);
+    crate::util::print_json(&payload);
     Ok(0)
 }
 
@@ -1055,17 +1052,14 @@ pub fn cmd_launch_add(exe: &str, args: Option<String>) -> Result<i32> {
     st.pids.push(pid);
     st.processes.push(owned(pid));
     save_state(&st)?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({
-            "schema": "cua-sandbox-v1",
-            "desktop": DESKTOP_NAME,
-            "pid": pid,
-            "exe": exe,
-            "apps": st.pids.len(),
-            "note": "app added to the existing invisible desktop"
-        }))?
-    );
+    crate::util::print_json(&json!({
+        "schema": "cua-sandbox-v1",
+        "desktop": DESKTOP_NAME,
+        "pid": pid,
+        "exe": exe,
+        "apps": st.pids.len(),
+        "note": "app added to the existing invisible desktop"
+    }));
     Ok(0)
 }
 
@@ -1169,7 +1163,7 @@ pub fn cmd_get_range(sel: &str, index: usize) -> Result<i32> {
         let v = crate::uia::get_range_element(HWND(hwnd_isize as *mut _), &rid)?;
         Ok(json!({"schema": "cua-range-v1", "value": v}))
     })?;
-    println!("{}", serde_json::to_string_pretty(&payload)?);
+    crate::util::print_json(&payload);
     Ok(0)
 }
 
@@ -1257,34 +1251,28 @@ pub fn cmd_wait(sel: &str, gone: bool, timeout_ms: u64, interval_ms: u64) -> Res
             }
         }
         if started.elapsed() >= timeout {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "schema": "cua-wait-v1",
-                    "desktop": DESKTOP_NAME,
-                    "window": sel,
-                    "gone": gone,
-                    "satisfied": false,
-                    "elapsed_ms": started.elapsed().as_millis(),
-                    "found": found_title,
-                }))?
-            );
+            crate::util::print_json(&json!({
+                "schema": "cua-wait-v1",
+                "desktop": DESKTOP_NAME,
+                "window": sel,
+                "gone": gone,
+                "satisfied": false,
+                "elapsed_ms": started.elapsed().as_millis(),
+                "found": found_title,
+            }));
             return Ok(1);
         }
         std::thread::sleep(interval);
     }
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({
-            "schema": "cua-wait-v1",
-            "desktop": DESKTOP_NAME,
-            "window": sel,
-            "gone": gone,
-            "satisfied": true,
-            "elapsed_ms": started.elapsed().as_millis(),
-            "found": found_title,
-        }))?
-    );
+    crate::util::print_json(&json!({
+        "schema": "cua-wait-v1",
+        "desktop": DESKTOP_NAME,
+        "window": sel,
+        "gone": gone,
+        "satisfied": true,
+        "elapsed_ms": started.elapsed().as_millis(),
+        "found": found_title,
+    }));
     Ok(0)
 }
 
@@ -1294,30 +1282,24 @@ fn cmd_clipboard(op: crate::ClipOp) -> Result<i32> {
     match op {
         crate::ClipOp::Get => {
             let text = crate::clipboard_get()?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "schema": "cua-clipboard-v1",
-                    "desktop": DESKTOP_NAME,
-                    "note": "the clipboard belongs to the window station, so sandbox and user desktop share it",
-                    "text": text,
-                }))?
-            );
+            crate::util::print_json(&json!({
+                "schema": "cua-clipboard-v1",
+                "desktop": DESKTOP_NAME,
+                "note": "the clipboard belongs to the window station, so sandbox and user desktop share it",
+                "text": text,
+            }));
             Ok(0)
         }
         crate::ClipOp::Set { text, record } => {
             let _ = record;
             let len = text.chars().count();
             crate::clipboard_set(&text)?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "schema": "cua-clipboard-v1",
-                    "desktop": DESKTOP_NAME,
-                    "note": "set on the shared session clipboard — visible to the user desktop too",
-                    "chars": len,
-                }))?
-            );
+            crate::util::print_json(&json!({
+                "schema": "cua-clipboard-v1",
+                "desktop": DESKTOP_NAME,
+                "note": "set on the shared session clipboard — visible to the user desktop too",
+                "chars": len,
+            }));
             Ok(0)
         }
     }
@@ -1338,7 +1320,7 @@ pub fn cmd_grid(sel: &str, index: usize, row: Option<i32>, col: Option<i32>, inv
         };
         Ok(json!({"schema": "cua-grid-v1", "window": hwnd_isize, "index": index, "grid": out}))
     })?;
-    println!("{}", serde_json::to_string_pretty(&payload)?);
+    crate::util::print_json(&payload);
     Ok(0)
 }
 
@@ -1355,7 +1337,7 @@ pub fn cmd_table(sel: &str, index: usize, max_headers: usize) -> Result<i32> {
             "table": table,
         }))
     })?;
-    println!("{}", serde_json::to_string_pretty(&payload)?);
+    crate::util::print_json(&payload);
     Ok(0)
 }
 
@@ -1377,7 +1359,7 @@ pub fn cmd_find_item(sel: &str, index: usize, property: &str, value: &str) -> Re
             "element": item,
         }))
     })?;
-    println!("{}", serde_json::to_string_pretty(&payload)?);
+    crate::util::print_json(&payload);
     Ok(0)
 }
 
@@ -1400,7 +1382,7 @@ pub fn cmd_ocr(sel: &str, max_lines: usize) -> Result<i32> {
         out["image"] = json!({"width": s.width, "height": s.height});
         Ok(out)
     })?;
-    println!("{}", serde_json::to_string_pretty(&payload)?);
+    crate::util::print_json(&payload);
     Ok(0)
 }
 
@@ -1419,7 +1401,7 @@ pub fn cmd_text(sel: &str, index: usize, max_chars: usize) -> Result<i32> {
             "text": text,
         }))
     })?;
-    println!("{}", serde_json::to_string_pretty(&payload)?);
+    crate::util::print_json(&payload);
     Ok(0)
 }
 
@@ -1496,13 +1478,10 @@ pub fn cmd_stop() -> Result<i32> {
     if st.is_some() {
         let _ = std::fs::remove_file(state_path());
     }
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({
-            "schema": "cua-sandbox-stop-v1",
-            "killed_processes": killed,
-            "note": "only identity-checked sandbox processes were killed; the job closes (KILL_ON_JOB_CLOSE) when the keeper exits"
-        }))?
-    );
+    crate::util::print_json(&json!({
+        "schema": "cua-sandbox-stop-v1",
+        "killed_processes": killed,
+        "note": "only identity-checked sandbox processes were killed; the job closes (KILL_ON_JOB_CLOSE) when the keeper exits"
+    }));
     Ok(0)
 }

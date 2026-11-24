@@ -471,17 +471,16 @@ pub fn cmd_status() -> Result<i32> {
     match load() {
         Some(st) => {
             let n = list_frames(&frames_dir(&st)).len();
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "recording": true, "name": st.name, "frames": n, "fps": st.fps,
-                    "target": st.window.clone().unwrap_or_else(|| "screen".into()),
-                    "started": st.started, "dir": st.dir.display().to_string(),
-                    "worker_alive": worker_alive(&st), "worker_pid": st.pid,
-                }))?
-            );
+            crate::util::print_json(&serde_json::json!({
+                "recording": true, "name": st.name, "frames": n, "fps": st.fps,
+                "target": st.window.clone().unwrap_or_else(|| "screen".into()),
+                "started": st.started, "dir": st.dir.display().to_string(),
+                "worker_alive": worker_alive(&st), "worker_pid": st.pid,
+            }));
         }
-        None => println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "recording": false, "worker_alive": false }))?),
+        None => crate::util::print_json(
+            &serde_json::json!({ "recording": false, "worker_alive": false }),
+        ),
     }
     Ok(0)
 }

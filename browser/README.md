@@ -302,7 +302,7 @@ User overrides are merged **ahead of** the built-ins and win on the same `id`. T
 | Extension build stamp | `browser/extension/lib/config.js` `BUILD` → sent in the WS `hello` → surfaced as `extension_build` by `cua browser status` / `/health` | code constant |
 | Audit ring | `audit.tail` / `audit.list` / `audit.stats` tools — in-memory, 500 entries, `seq` mirrored into `chrome.storage.session` | ring of 500 |
 
-`cua browser` entry points: `cua browser status` (daemon + extension health, auto-starts the daemon), `cua browser list` (tool catalog), `cua browser browsers` (connected slots), `cua browser install` (extension copy + native-messaging registration), `cua browser stop`, and `cua browser <tool> '<json>'` for everything else. `cua browser serve --port <n> --token <t>` is what the CLI spawns detached as the daemon — you rarely call it yourself.
+`cua browser` entry points: `cua browser status` (daemon + extension health, auto-starts the daemon), `cua browser list` (tool catalog), `cua browser browsers` (connected slots), `cua browser install` (extension copy + native-messaging registration), `cua browser stop`, and `cua browser <tool> '<json>'` for everything else. `cua browser serve --port <n> --token <t>` is what the CLI spawns detached as the daemon — you rarely call it yourself. For agent runs, `cua --brief browser ...` prints one compact JSON line; `cua --brief browser list` keeps only tool names/categories/sensitive flags. Full output is unchanged without the flag.
 
 **The port is the daemon port, everywhere.** `CUA_BROWSER_PORT` and `browser.json`'s `port` are the only ways to move it in normal use; `cua browser serve --port` exists for the detached process the CLI starts.
 

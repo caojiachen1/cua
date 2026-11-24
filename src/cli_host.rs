@@ -564,12 +564,12 @@ fn spawn_serve(exe: &Path, flags: u32) -> Result<std::process::Child> {
 fn start() -> Result<i32> {
     if let Some(info) = read_info() {
         if pid_alive(info.pid) {
-            println!("{}", serde_json::to_string_pretty(&json!({
+            crate::util::print_json(&json!({
                 "schema": "cua-cli-host-v1",
                 "running": true,
                 "pid": info.pid,
                 "pipe": info.pipe,
-            }))?);
+            }));
             return Ok(0);
         }
         clear_info_owned_by(info.pid);
@@ -584,12 +584,12 @@ fn start() -> Result<i32> {
         std::thread::sleep(Duration::from_millis(50));
         if let Some(info) = read_info() {
             if pid_alive(info.pid) {
-                println!("{}", serde_json::to_string_pretty(&json!({
+                crate::util::print_json(&json!({
                     "schema": "cua-cli-host-v1",
                     "running": true,
                     "pid": info.pid,
                     "pipe": info.pipe,
-                }))?);
+                }));
                 return Ok(0);
             }
         }
@@ -600,37 +600,37 @@ fn start() -> Result<i32> {
 fn status() -> Result<i32> {
     let info = read_info();
     let running = info.as_ref().map(|i| pid_alive(i.pid)).unwrap_or(false);
-    println!("{}", serde_json::to_string_pretty(&json!({
+    crate::util::print_json(&json!({
         "schema": "cua-cli-host-v1",
         "running": running,
         "pid": info.as_ref().map(|i| i.pid),
         "pipe": info.as_ref().map(|i| i.pipe.clone()),
         "started": info.as_ref().map(|i| i.started.clone()),
-    }))?);
+    }));
     Ok(if running { 0 } else { 1 })
 }
 
 fn stop() -> Result<i32> {
     let Some(info) = read_info() else {
-        println!("{}", serde_json::to_string_pretty(&json!({
+        crate::util::print_json(&json!({
             "schema": "cua-cli-host-v1",
             "running": false,
-        }))?);
+        }));
         return Ok(0);
     };
     if !pid_alive(info.pid) {
         clear_info_owned_by(info.pid);
-        println!("{}", serde_json::to_string_pretty(&json!({
+        crate::util::print_json(&json!({
             "schema": "cua-cli-host-v1",
             "running": false,
             "pid": info.pid,
-        }))?);
+        }));
         return Ok(0);
     }
     let request = json!({"kind": "stop", "token": info.token});
     let response = request_timeout(&info, &request, Duration::from_secs(10))?;
     clear_info_owned_by(info.pid);
-    println!("{}", serde_json::to_string_pretty(&response)?);
+    crate::util::print_json(&response);
     if response.get("ok").and_then(Value::as_bool) == Some(true) {
         Ok(0)
     } else {

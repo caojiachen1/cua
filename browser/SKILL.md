@@ -18,13 +18,20 @@ of its own and no Node runtime or helper executable: the bridge is compiled into
 `cua-core.exe` and `cua.exe` is the launcher. **Call only `cua.exe`; never call
 `cua-core.exe` directly.** Source of truth is `browser/README.md`; if this skill and the
 README disagree, the README wins. The registry has **181 tools**; `cua browser list` is the
-live authority (names, categories, descriptions, sensitive flags). Do not work from memory.
+live authority (names, categories, descriptions, sensitive flags). `cua --brief browser list`
+returns names/categories only. Do not work from memory.
+
+**Agent output.** Prefix `--brief` before `browser` (or set `CUA_BRIEF=1`):
+`cua --brief browser status`, `cua --brief browser snapshot ...`. One compact JSON line;
+audit/no-op fields are dropped, `status`/`detail`/`result`/`settle` stay. Full output is
+available without the flag. Exit codes and safety are unchanged.
 
 ## CLI
 
 ```bash
 cua browser status                        # health; auto-starts the daemon
-cua browser list                          # live tool catalog
+cua browser list                          # live tool catalog (descriptions)
+cua --brief browser list                  # names/categories only
 cua browser <tool.name> '<json-params>'   # run one tool
 cua browser browsers                      # connected browser slots
 cua browser screenshot '{}' --out shot.png   # save binary, then Read it
@@ -520,9 +527,12 @@ work around a denied claim.
 
 ## Tool map
 
-Run `cua browser list` before using unfamiliar tools. It is the live **181-tool**
-authority (names, categories, descriptions, sensitive flags); the list below is only the
-high-frequency map, never a substitute.
+Start with the core path: `session.start`, `tab.create`, `snapshot`, `click`, `fill`,
+`press_key`, `wait_for`, `read_page`, `screenshot`, `session.stop`. Add `tab.select`,
+`session.status`, `download`, `evaluate` only when the task needs them. Run
+`cua browser list` when the core path does not fit; it is the live **181-tool** authority
+(names, categories, descriptions, sensitive flags); the list below is only the high-frequency
+map, never a substitute.
 
 - **Page**: `snapshot`, `read_page`, `extract`, `read_site`, `get_html`, `find`, `evaluate`,
   `wait_for`, `page.find_text`, `tabs.content`, `page.probe`, `shadow.*`, `locator.*`,

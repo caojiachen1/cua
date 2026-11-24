@@ -548,7 +548,7 @@ fn emit(r: Receipt, extra: Value) -> Result<i32> {
             dst.insert(k.clone(), val.clone());
         }
     }
-    println!("{}", serde_json::to_string_pretty(&v)?);
+    crate::util::print_json(&v);
     Ok(code)
 }
 
@@ -1176,7 +1176,7 @@ fn print_status_value(
         "cdp": cdp,
         "note": note,
     });
-    println!("{}", serde_json::to_string_pretty(&v)?);
+    crate::util::print_json(&v);
     Ok(if edge.is_some() { 0 } else { 1 })
 }
 

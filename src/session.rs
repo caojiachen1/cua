@@ -224,7 +224,7 @@ fn runas_wait(exe: &Path, args: &str, cwd: &Path) -> Result<()> {
 }
 
 fn print_value(v: &Value) {
-    println!("{}", serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string()));
+    crate::util::print_json(v);
 }
 
 fn host_call(state: &SessionState, op: &str, extra: Value) -> Result<Value> {

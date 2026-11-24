@@ -2,9 +2,132 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::io::Write as _;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const RECEIPT_SCHEMA: &str = "cua-action-receipt-v1";
+
+/// Agent-facing output switch. The full CLI surface and full JSON stay
+/// available; this only selects a smaller rendering for model consumption.
+static BRIEF: AtomicBool = AtomicBool::new(false);
+
+pub fn set_brief(enabled: bool) {
+    BRIEF.store(enabled, Ordering::Relaxed);
+}
+
+fn env_truthy(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false)
+}
+
+/// `--brief` wins; otherwise `CUA_BRIEF=1` enables the same view for a whole
+/// shell, including resident-host and child-session dispatch.
+pub fn apply_brief_flag(flag: bool) {
+    set_brief(flag || env_truthy("CUA_BRIEF"));
+}
+
+pub fn brief_enabled() -> bool {
+    BRIEF.load(Ordering::Relaxed) || env_truthy("CUA_BRIEF")
+}
+
+fn empty_json(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Null => true,
+        serde_json::Value::String(s) => s.is_empty(),
+        serde_json::Value::Array(a) => a.is_empty(),
+        serde_json::Value::Object(o) => o.is_empty(),
+        _ => false,
+    }
+}
+
+fn drop_key(key: &str, value: &serde_json::Value) -> bool {
+    match key {
+        // Audit / transport fields: the full receipt is one command away, but
+        // these do not help the next action.
+        "schema" | "receipt_schema" | "tool" | "ts" | "dispatched" | "elapsed_ms"
+        | "input_mode" | "delivery" | "actual_delivery" | "route" | "effect" | "sig"
+        | "observation" | "config_path" | "data_dir" | "rid" => true,
+        // Keep only exceptional values; absent means the normal case.
+        "verification" => value.as_str() == Some("not_requested"),
+        "evidence" => value.as_str() == Some("complete"),
+        "safety_mode" => value.as_str() == Some("standard"),
+        "warmup_retry" => value.is_null() || value == &serde_json::Value::Bool(false),
+        "truncated" => value == &serde_json::Value::Bool(false),
+        "errors" => value.as_i64() == Some(0),
+        "rendered" => value == &serde_json::Value::Bool(true),
+        "desktop_area" => value == &serde_json::Value::Bool(false),
+        "disabled" | "offscreen" => value == &serde_json::Value::Bool(false),
+        "ctl" => value == &serde_json::Value::Bool(true),
+        _ => false,
+    }
+}
+
+/// Strip audit fields, empty values and redundant false flags recursively.
+/// Arrays keep their order; objects keep their insertion order. This is a
+/// rendering transform only: callers still exit with their original status.
+pub fn compact_json(v: &serde_json::Value) -> serde_json::Value {
+    match v {
+        serde_json::Value::Object(map) => {
+            // Node class names are useful for diagnosis but not for choosing an
+            // action: `i`/type/name/rect/state already identify the element.
+            let is_node = map.contains_key("i") && map.contains_key("type");
+            let mut out = serde_json::Map::new();
+            for (k, val) in map {
+                if is_node && k == "class" {
+                    continue;
+                }
+                if drop_key(k, val) {
+                    continue;
+                }
+                let compacted = if k == "detail" {
+                    val.as_str()
+                        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                        .map(|v| compact_json(&v))
+                        .unwrap_or_else(|| compact_json(val))
+                } else {
+                    compact_json(val)
+                };
+                if empty_json(&compacted) {
+                    continue;
+                }
+                out.insert(k.clone(), compacted);
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(a) => {
+            serde_json::Value::Array(a.iter().map(compact_json).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// The single JSON output path for commands and receipts. Full output is
+/// byte-for-byte the old pretty JSON; `--brief`/`CUA_BRIEF=1` selects the
+/// compact view.
+pub fn print_json(v: &serde_json::Value) {
+    let mut out = std::io::stdout();
+    if brief_enabled() {
+        let mut compacted = compact_json(v);
+        // The wait receipt repeats the last snapshot as `found` when no
+        // element condition was used. Keep one copy in the agent view.
+        if v.get("schema").and_then(|s| s.as_str()) == Some("cua-wait-v1") {
+            if let Some(o) = compacted.as_object_mut() {
+                if o.get("found").is_some() && o.get("found") == o.get("last") {
+                    o.remove("last");
+                }
+            }
+        }
+        // Agent view is machine-first: one JSON document per command, no
+        // pretty-print whitespace. Full mode keeps the historical layout.
+        let _ = serde_json::to_writer(&mut out, &compacted);
+    } else {
+        let _ = serde_json::to_writer_pretty(&mut out, v);
+    }
+    let _ = out.write_all(b"\n");
+    let _ = out.flush();
+}
 
 pub fn data_dir() -> std::path::PathBuf {
     // Tests and isolated agent sessions set this so they never touch the
@@ -189,10 +312,11 @@ impl Receipt {
         self
     }
     pub fn print(&self) {
-        let mut out = std::io::stdout();
-        let _ = serde_json::to_writer_pretty(&mut out, self);
-        let _ = out.write_all(b"\n");
-        let _ = out.flush();
+        // Route all receipts through print_json so --brief applies to action
+        // results as well as state/app/check output.
+        if let Ok(v) = serde_json::to_value(self) {
+            print_json(&v);
+        }
     }
     pub fn exit_code(&self) -> i32 {
         match self.status.as_str() {
@@ -744,6 +868,85 @@ mod tests {
         assert!(ok.dispatched);
         assert_eq!(ok.verification, "not_requested");
         assert_eq!(ok.evidence, "complete");
+    }
+
+    #[test]
+    fn compact_drops_audit_and_empty_values_but_keeps_state() {
+        let v = serde_json::json!({
+            "schema": "cua-observation-v1",
+            "sig": "tree-hash",
+            "observation": "obs-1",
+            "state_id": "s-1",
+            "node_count": 2,
+            "truncated": false,
+            "errors": 0,
+            "view": "control",
+            "window": {"hwnd": 7, "title": "App"},
+            "nodes": [
+                {"i": 0, "type": "Window", "name": "", "disabled": false,
+                 "offscreen": false, "value": null, "aid": ""},
+                {"i": 1, "type": "Button", "name": "OK", "class": "ButtonClass", "aid": "ok", "ctl": false}
+            ],
+            "diff": null
+        });
+        let c = compact_json(&v);
+        assert_eq!(c["state_id"], "s-1");
+        assert_eq!(c["node_count"], 2);
+        assert_eq!(c["window"]["title"], "App");
+        assert!(c["nodes"][1].get("class").is_none());
+        assert_eq!(c["nodes"][0], serde_json::json!({
+            "i": 0, "type": "Window"
+        }));
+        assert_eq!(c["nodes"][1], serde_json::json!({
+            "i": 1, "type": "Button", "name": "OK", "aid": "ok", "ctl": false
+        }));
+        for gone in ["schema", "sig", "observation", "truncated", "errors", "diff"] {
+            assert!(c.get(gone).is_none(), "{gone} should be omitted");
+        }
+
+        // Browser tool results arrive as a JSON string in `detail`; expand it
+        // so callers do not have to unescape a second payload.
+        let nested = serde_json::json!({
+            "cmd": "browser",
+            "detail": "{\"tabs\":[{\"id\":1}],\"schema\":\"x\"}"
+        });
+        let n = compact_json(&nested);
+        assert_eq!(n["detail"]["tabs"][0]["id"], 1);
+        assert!(n["detail"].get("schema").is_none());
+        assert_eq!(compact_json(&serde_json::json!({"detail": "plain text"}))["detail"], "plain text");
+    }
+
+    #[test]
+    fn compact_keeps_only_exceptional_receipt_audit_values() {
+        let normal = serde_json::json!({
+            "schema": "cua-action-receipt-v1",
+            "cmd": "click",
+            "status": "ok",
+            "verification": "not_requested",
+            "evidence": "complete",
+            "safety_mode": "standard",
+            "elapsed_ms": 12,
+            "detail": "clicked"
+        });
+        let c = compact_json(&normal);
+        assert_eq!(c["cmd"], "click");
+        assert_eq!(c["status"], "ok");
+        assert_eq!(c["detail"], "clicked");
+        for gone in ["schema", "verification", "evidence", "safety_mode", "elapsed_ms"] {
+            assert!(c.get(gone).is_none(), "{gone} should be omitted");
+        }
+
+        let exceptional = serde_json::json!({
+            "cmd": "click",
+            "status": "ok",
+            "verification": "failed",
+            "evidence": "incomplete",
+            "safety_mode": "full"
+        });
+        let c = compact_json(&exceptional);
+        assert_eq!(c["verification"], "failed");
+        assert_eq!(c["evidence"], "incomplete");
+        assert_eq!(c["safety_mode"], "full");
     }
 }
 

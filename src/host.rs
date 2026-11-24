@@ -281,15 +281,12 @@ pub fn dispatch(op: HostOp) -> Result<i32> {
                 return Ok(1);
             };
             let alive = ping(&info);
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "ok": alive,
-                    "pipe": info.pipe,
-                    "pid": info.pid,
-                    "started": info.started,
-                }))?
-            );
+            crate::util::print_json(&json!({
+                "ok": alive,
+                "pipe": info.pipe,
+                "pid": info.pid,
+                "started": info.started,
+            }));
             Ok(if alive { 0 } else { 1 })
         }
         HostOp::Stop => {
@@ -306,14 +303,11 @@ pub fn dispatch(op: HostOp) -> Result<i32> {
             let _ = std::fs::remove_file(metadata_path());
             match response {
                 Ok(v) => {
-                    println!("{}", serde_json::to_string_pretty(&json!({"ok": true, "host": v}))?);
+                    crate::util::print_json(&json!({"ok": true, "host": v}));
                     Ok(0)
                 }
                 Err(e) => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&json!({"ok": false, "error": e.to_string()}))?
-                    );
+                    crate::util::print_json(&json!({"ok": false, "error": e.to_string()}));
                     Ok(1)
                 }
             }

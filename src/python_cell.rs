@@ -115,7 +115,7 @@ pub fn run(args: Args) -> Result<i32> {
     }
     let ok = object.get("status").and_then(Value::as_str) == Some("ok")
         && object.get("ok").and_then(Value::as_bool).unwrap_or(false);
-    println!("{}", serde_json::to_string_pretty(&result)?);
+    crate::util::print_json(&result);
     let _ = std::fs::remove_dir_all(&dir);
     Ok(if ok { 0 } else { 1 })
 }
