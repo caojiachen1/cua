@@ -25,6 +25,10 @@ name = "cua-settings"
 path = "src/bin/settings.rs"
 
 [[bin]]
+name = "cua-lite"
+path = "src/bin/cua_lite.rs"
+
+[[bin]]
 name = "florence_bench"
 path = "src/bin/florence_bench.rs"
 required-features = ["candle"]

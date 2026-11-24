@@ -6,8 +6,9 @@
 #     powershell -ExecutionPolicy Bypass -File package.ps1
 #     git add dist/ && git commit -m "Rebuild prebuilt binaries"
 #
-# The zip is committed rather than the raw exe because cua.exe is ~108 MB and
-# GitHub rejects any single file over 100 MB; the deflated archive is ~31 MB.
+# The zip is committed rather than the raw exe because cua-core.exe is ~108 MB and
+# GitHub rejects any single file over 100 MB; the deflated archive is ~62 MB.
+# cua.exe itself is a small launcher that forwards to the resident host.
 param([switch]$SkipBuild, [switch]$Cuda, [switch]$Autotune)
 $ErrorActionPreference = "Stop"
 $root = $PSScriptRoot
@@ -21,8 +22,12 @@ $stage = Join-Path $root "target\package-stage"
 
 if (-not $SkipBuild) {
     Write-Host "== [1/4] cargo build --release" -ForegroundColor Cyan
-    # A resident service or the browser daemon locks the old binary on Windows.
+    # A resident host, preview overlay, perception service or browser daemon
+    # locks one of the old binaries on Windows.
     if (Test-Path "$root\bin\cua.exe") {
+        & "$root\bin\cua.exe" daemon stop 2>$null | Out-Null
+        & "$root\bin\cua.exe" host stop 2>$null | Out-Null
+        & "$root\bin\cua.exe" preview stop 2>$null | Out-Null
         & "$root\bin\cua.exe" perception serve --stop 2>$null | Out-Null
         & "$root\bin\cua.exe" browser stop 2>$null | Out-Null
     }
@@ -32,9 +37,9 @@ if (-not $SkipBuild) {
     Push-Location $root
     $env:GPUI_FXC_PATH = $env:GPUI_FXC_PATH
     if ($features.Count -gt 0) {
-        cargo build --release --bin cua --bin cua-settings --bin testpad ("--features=" + ($features -join ","))
+        cargo build --release --bin cua --bin cua-lite --bin cua-settings --bin testpad ("--features=" + ($features -join ","))
     } else {
-        cargo build --release --bin cua --bin cua-settings --bin testpad
+        cargo build --release --bin cua --bin cua-lite --bin cua-settings --bin testpad
     }
     if ($LASTEXITCODE -ne 0) { Pop-Location; throw "cargo build failed" }
     cargo build --release -p cua-rdp-viewer
@@ -68,12 +73,18 @@ if (Get-Command node -ErrorAction SilentlyContinue) {
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
-$required = @("cua.exe", "cua-settings.exe", "testpad.exe")
+$required = @("cua-lite.exe", "cua.exe", "cua-settings.exe", "testpad.exe")
 foreach ($name in $required) {
     $src = Join-Path "$root\target\release" $name
     if (-not (Test-Path $src)) { throw "missing build output: $src" }
-    Copy-Item $src (Join-Path $stage $name) -Force
 }
+# Ship the small launcher as cua.exe and the real CLI as cua-core.exe. This
+# keeps `cua help`/cold fallback fully functional while ordinary commands use
+# the resident host without loading the ~100 MB core binary.
+Copy-Item (Join-Path "$root\target\release" "cua-lite.exe") (Join-Path $stage "cua.exe") -Force
+Copy-Item (Join-Path "$root\target\release" "cua.exe") (Join-Path $stage "cua-core.exe") -Force
+Copy-Item (Join-Path "$root\target\release" "cua-settings.exe") (Join-Path $stage "cua-settings.exe") -Force
+Copy-Item (Join-Path "$root\target\release" "testpad.exe") (Join-Path $stage "testpad.exe") -Force
 # optional companions
 $hostExe = Join-Path $root "target\session-host\cua-session-host.exe"
 if (Test-Path $hostExe) { Copy-Item $hostExe (Join-Path $stage "cua-session-host.exe") -Force }

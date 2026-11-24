@@ -12,9 +12,12 @@ if (-not $root) { $root = Split-Path -Parent $MyInvocation.MyCommand.Path }
 $version = (Select-String -Path (Join-Path $root "Cargo.toml") -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
 $zipPath = Join-Path $root "dist\cua-$version-win64.zip"
 
-# A resident perception service or the browser daemon locks the old binary on
-# Windows; both are this same exe, so stop them before replacing it.
+# A resident host, preview overlay, perception service or browser daemon locks
+# one of the installed binaries on Windows; stop them before replacing them.
 if (Test-Path "$root\bin\cua.exe") {
+    & "$root\bin\cua.exe" daemon stop 2>$null | Out-Null
+    & "$root\bin\cua.exe" host stop 2>$null | Out-Null
+    & "$root\bin\cua.exe" preview stop 2>$null | Out-Null
     & "$root\bin\cua.exe" perception serve --stop 2>$null | Out-Null
     & "$root\bin\cua.exe" browser stop 2>$null | Out-Null
 }
@@ -41,6 +44,7 @@ if ($usePrebuilt) {
             Write-Host ("   prebuilt {0}, built {1}" -f $m.version, $m.built_at) -ForegroundColor DarkGray
         }
         if (-not (Test-Path "$root\bin\cua.exe")) { throw "archive had no cua.exe" }
+        if (-not (Test-Path "$root\bin\cua-core.exe")) { throw "archive had no cua-core.exe" }
     } catch {
         Write-Host "   warning: prebuilt unpack failed ($_); falling back to a source build" -ForegroundColor Yellow
         $usePrebuilt = $false
@@ -68,9 +72,9 @@ if (-not $usePrebuilt) {
     }
     Push-Location $root
     if ($features.Count -gt 0) {
-        cargo build --release --bin cua --bin cua-settings --bin testpad ("--features=" + ($features -join ","))
+        cargo build --release --bin cua --bin cua-lite --bin cua-settings --bin testpad ("--features=" + ($features -join ","))
     } else {
-        cargo build --release --bin cua --bin cua-settings --bin testpad
+        cargo build --release --bin cua --bin cua-lite --bin cua-settings --bin testpad
     }
     if ($LASTEXITCODE -ne 0) { Pop-Location; throw "cargo build failed" }
     cargo build --release -p cua-rdp-viewer
@@ -94,7 +98,8 @@ if (-not $usePrebuilt) {
 
     Write-Host "== [3/6] copy binaries to bin\" -ForegroundColor Cyan
     New-Item -ItemType Directory -Force -Path "$root\bin" | Out-Null
-    Copy-Item "$root\target\release\cua.exe" "$root\bin\cua.exe" -Force
+    Copy-Item "$root\target\release\cua-lite.exe" "$root\bin\cua.exe" -Force
+    Copy-Item "$root\target\release\cua.exe" "$root\bin\cua-core.exe" -Force
     Copy-Item "$root\target\release\cua-settings.exe" "$root\bin\cua-settings.exe" -Force
     Copy-Item "$root\target\release\testpad.exe" "$root\bin\testpad.exe" -Force
     Copy-Item "$root\target\release\cua-rdp-viewer.exe" "$root\bin\cua-rdp-viewer.exe" -Force

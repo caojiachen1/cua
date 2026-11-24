@@ -10,6 +10,7 @@ mod background;
 mod browser;
 mod control;
 mod control_overlay;
+mod cli_host;
 mod inspector;
 mod control_tip;
 mod capture;
@@ -840,6 +841,12 @@ enum Cmd {
         #[command(subcommand)]
         op: host::HostOp,
     },
+    /// Persistent executor for ordinary CLI commands
+    #[command(name = "daemon")]
+    Daemon {
+        #[command(subcommand)]
+        op: cli_host::DaemonOp,
+    },
     /// Replay a recording; --verify compares per-step state fingerprints.
     Replay {
         name: String,
@@ -1329,7 +1336,23 @@ fn main() {
         .spawn(|| {
             // `cua child ...` / `cua --child ...` is a proxy, so it must not be
             // parsed by the main-session CLI. Everything else keeps its old shape.
-            let raw: Vec<String> = std::env::args().collect();
+            let mut raw: Vec<String> = std::env::args().collect();
+            // `cua-core.exe` is shipped next to the small launcher as the real
+            // implementation. Present the same program name in clap help/errors
+            // as the user-facing `cua.exe`; current_exe() remains the core path.
+            if raw
+                .first()
+                .map(|s| {
+                    std::path::Path::new(s)
+                        .file_stem()
+                        .and_then(|v| v.to_str())
+                        .map(|v| v.eq_ignore_ascii_case("cua-core"))
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false)
+            {
+                raw[0] = "cua.exe".into();
+            }
             // Chrome starts a native-messaging host as `<exe> <origin>`; that
             // argv must never reach clap.
             if let Some(origin) = raw.get(1) {
@@ -1346,7 +1369,12 @@ fn main() {
             if let Some(code) = rfb::maybe_rfb(&raw) {
                 return code;
             }
-            let cli = Cli::parse();
+            let cli = Cli::parse_from(&raw);
+            if cli_host::should_proxy(&cli.cmd) {
+                if let Some(code) = cli_host::forward(&raw) {
+                    return code;
+                }
+            }
             if let Some(id) = &cli.observation_id {
                 util::set_observation_override(id);
             }
@@ -1355,6 +1383,27 @@ fn main() {
         .expect("spawn cua-main");
     let code = worker.join().unwrap_or(1);
     std::process::exit(code);
+}
+
+/// Parse and dispatch one argv from the resident CLI host. Unlike `main`, this
+/// must not call `process::exit`: the host needs the captured exit code so it
+/// can return it to the caller and stay alive for the next command.
+pub(crate) fn run_cli_argv(argv: &[String]) -> i32 {
+    // Each resident-host request starts from a clean observation override. If
+    // argument parsing fails, the previous command's id must not leak into the
+    // next action as a stale global.
+    util::clear_observation_override();
+    let cli = match Cli::try_parse_from(argv) {
+        Ok(cli) => cli,
+        Err(e) => {
+            let _ = e.print();
+            return e.exit_code();
+        }
+    };
+    if let Some(id) = &cli.observation_id {
+        util::set_observation_override(id);
+    }
+    dispatch(cli.cmd)
 }
 
 fn dispatch(cmd: Cmd) -> i32 {
@@ -1544,6 +1593,7 @@ fn dispatch(cmd: Cmd) -> i32 {
                 })
             }
             Cmd::Host { op } => host::dispatch(op),
+            Cmd::Daemon { op } => cli_host::dispatch(op),
             Cmd::Replay { name, verify } => cmd_replay(&name, verify),
             Cmd::Sandbox { op } => sandbox::dispatch(op),
             Cmd::Preview { op } => match op {

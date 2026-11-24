@@ -428,6 +428,12 @@ pub fn set_observation_override(id: &str) {
     }
 }
 
+pub fn clear_observation_override() {
+    if let Ok(mut g) = OBS_OVERRIDE.lock() {
+        *g = None;
+    }
+}
+
 pub fn observation_override() -> Option<String> {
     OBS_OVERRIDE.lock().ok().and_then(|g| g.clone())
 }
