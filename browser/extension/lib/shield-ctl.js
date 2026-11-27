@@ -663,8 +663,7 @@ function domVerdict(dom, label, wantPoint) {
  *  scripts cannot produce that shape (shield.js's stateOf() always carries mode;
  *  frameblock.js deliberately never sendResponse), and it is exactly what
  *  lib/testharness.mjs's default stub returns — tightening it would mean editing
- *  test-{fill,replay,secrets,security}.mjs, which are not this lane. Logged as a
- *  follow-up in D:/Codebase/cua-scratch/log-fix15.md.
+ *  test-{fill,replay,secrets,security}.mjs, which are not this lane.
  *
  *  fix16: kept as DOCUMENTATION, not as code. The reasoning above is sound, the
  *  verdict built on it was unreachable (LIVE-RESULTS-5: 0/345 audit entries) and
@@ -672,7 +671,7 @@ function domVerdict(dom, label, wantPoint) {
  *  What used to be this predicate is now an OBSERVATION the probe carries on every
  *  round — `probe.acks[].st === null` beside `verdict:'not-armed'` is the exact
  *  "no state was delivered" signature, visible from `cua browser audit.tail` instead of
- *  acted on. See D:/Codebase/cua-scratch/log-fix16.md. */
+ *  acted on. */
 
 /** No chrome.scripting channel (harness / restricted frame): the frame's own
  *  addressed reply is the next best thing — and "no shield lives in this
@@ -726,8 +725,7 @@ async function ackVerdict(tabId, frameId, passRes, txn = {}) {
   // fix15's distinction is not thrown away, it is DEMOTED FROM VERDICT TO EVIDENCE: the
   // probe reports "the ack delivered no state at all" (acks[].st === null next
   // to verdict:'not-armed') instead of acting on it. Closing the lie needs the DOM
-  // path's own evidence — that is what shield.pass_gate is for (fix16 probe block,
-  // and the round-6 recipe in D:/Codebase/cua-scratch/log-fix16.md).
+  // path's own evidence — that is what shield.pass_gate is for (fix16 probe block).
   // Still deliberately NOT tightened (fix15 §3, unchanged by this revert): a reply
   // carrying an object with no `mode` ({} / {ok:true}) reads as `not-armed` too.
   // Real content scripts cannot produce that shape (shield.js's stateOf() always
