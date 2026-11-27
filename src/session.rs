@@ -488,38 +488,61 @@ fn cmd_start(
         );
     }
 
-    let host = host_exe()?;
     let dir = crate::util::ensure_data_dir();
     let _ = std::fs::remove_file(error_path());
     let _ = std::fs::remove_file(state_path());
     let cua = std::env::current_exe().context("current_exe")?;
 
-    let mut cmd = Command::new(&host);
-    cmd.arg("--start")
-        .arg("--cua-exe")
-        .arg(&cua)
-        .arg("--data-dir")
-        .arg(&dir);
+    // 观察窗必须是自绘的原生 viewer，不能是 RDP ActiveX：mstscax 处理 RDP 的
+    // 指针位置更新时会用 SetCursorPos 把控制台光标拽到会话指针上——屏蔽键鼠、
+    // 禁用 Input Capture、窗口在托盘里都拦不住。原生 viewer 自己画帧和光标，
+    // 从不碰宿主光标，所以观察窗和子会话的鼠标互不影响。ActiveX host 留作没有
+    // 原生 viewer 时的兜底。
+    let viewer = viewer_exe().ok();
+    let exe: std::path::PathBuf;
+    let mut cmd;
+    if let Some(v) = &viewer {
+        exe = v.clone();
+        cmd = Command::new(&exe);
+        cmd.arg("--data-dir").arg(&dir);
+        if !interactive {
+            cmd.arg("--read-only");
+        }
+        if !show_viewer && !interactive {
+            cmd.arg("--start-hidden");
+        }
+        if keep_startup {
+            cmd.arg("--keep-startup");
+        }
+    } else {
+        exe = host_exe()?;
+        cmd = Command::new(&exe);
+        cmd.arg("--start")
+            .arg("--cua-exe")
+            .arg(&cua)
+            .arg("--data-dir")
+            .arg(&dir);
+        if keep_startup {
+            cmd.arg("--keep-startup");
+        }
+        if no_cursor {
+            cmd.arg("--no-cursor");
+        }
+        if interactive {
+            cmd.arg("--interactive");
+        } else if show_viewer {
+            cmd.arg("--view");
+        }
+    }
     if let Some(width) = width {
         cmd.arg("--width").arg(width.clamp(640, 8192).to_string());
     }
     if let Some(height) = height {
         cmd.arg("--height").arg(height.clamp(480, 8192).to_string());
     }
-    if keep_startup {
-        cmd.arg("--keep-startup");
-    }
-    if no_cursor {
-        cmd.arg("--no-cursor");
-    }
-    if interactive {
-        cmd.arg("--interactive");
-    } else if show_viewer {
-        cmd.arg("--view");
-    }
     cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
     cmd.spawn()
-        .with_context(|| format!("start {}", host.display()))?;
+        .with_context(|| format!("start {}", exe.display()))?;
 
     let deadline = Instant::now() + Duration::from_secs(45);
     let mut latest = None;

@@ -186,6 +186,16 @@ pub struct Args {
     pub codec_explicit: bool,
     pub start_maximized: bool,
     pub fit_desktop_to_window: bool,
+    /// Start in the tray. `cua session start` keeps the viewer hidden by
+    /// default, so the session can run in the background without covering the
+    /// console desktop.
+    pub start_hidden: bool,
+    /// Leave the console user's Run lists and logon tasks alone. `cua session
+    /// start --keep-startup` sets this; otherwise the viewer quarantines them
+    /// so the child session does not replay the user's startup apps.
+    pub keep_startup: bool,
+    /// Watchdog mode: restore an interrupted startup quarantine and exit.
+    pub restore_startup: bool,
 }
 
 impl Args {
@@ -209,6 +219,9 @@ impl Args {
             codec_explicit: false,
             start_maximized: true,
             fit_desktop_to_window: true,
+            start_hidden: false,
+            keep_startup: false,
+            restore_startup: false,
         };
 
         let mut iter = std::env::args().skip(1);
@@ -262,6 +275,15 @@ impl Args {
                 "--read-only" => {
                     args.read_only = true;
                 }
+                "--start-hidden" => {
+                    args.start_hidden = true;
+                }
+                "--keep-startup" => {
+                    args.keep_startup = true;
+                }
+                "--restore-startup" => {
+                    args.restore_startup = true;
+                }
                 "--host-pipe" => {
                     args.host_pipe = Some(iter.next().context("missing value for --host-pipe")?);
                 }
@@ -299,7 +321,9 @@ impl Args {
                          --host-pipe <name> named pipe used by `cua session ...`\n\
                          --data-dir <path>  directory holding session.json\n\
                          --codec <mode>     clear (H.264 4:4:4, default) or smooth (RemoteFX 60 fps)\n\
-                         --read-only        observe without sending mouse or keyboard"
+                         --read-only        observe without sending mouse or keyboard\n\
+                         --keep-startup     do not quarantine the console startup apps\n\
+                         --restore-startup  watchdog mode: restore startup quarantine and exit"
                     );
                     std::process::exit(0);
                 }
@@ -358,7 +382,21 @@ impl Args {
     }
 }
 
+fn default_data_dir(args: &Args) -> PathBuf {
+    args.data_dir.clone().unwrap_or_else(|| {
+        std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("cua")
+    })
+}
+
 pub fn run(args: Args) -> Result<()> {
+    if args.restore_startup {
+        // Watchdog copy of this executable: undoes an interrupted quarantine.
+        crate::quarantine::restore_after_delay(&default_data_dir(&args), 90);
+        return Ok(());
+    }
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         // Without this the default 15.6 ms timer coalescing turns the 4 ms
@@ -370,6 +408,8 @@ pub fn run(args: Args) -> Result<()> {
     let window_width = args.window_width;
     let window_height = args.window_height;
     let window_width_explicit = args.window_width_explicit;
+    let start_hidden = args.start_hidden;
+    let start_maximized = args.start_maximized;
     let remote_width = i32::from(args.width).max(1);
     let remote_height = i32::from(args.height).max(1);
     force_dark_menu_theme();
@@ -427,8 +467,7 @@ pub fn run(args: Args) -> Result<()> {
             let x = sx.clamp(work.left, (work.right - width).max(work.left));
             let y = sy.clamp(work.top, (work.bottom - height).max(work.top));
             (x, y, width, height)
-        } else if window_width_explicit {
-            (
+        } else if window_width_explicit {            (
                 work.left + (work_width - fitted_width) / 2,
                 work.top + (work_height - fitted_height) / 2,
                 fitted_width,
@@ -453,15 +492,31 @@ pub fn run(args: Args) -> Result<()> {
                 height,
             )
         };
+        // A hidden start sizes the window to the whole work area so the remote
+        // desktop matches the panel and the later show needs no resize — a
+        // resize means a reconnect, and that reconnect is the stutter the user
+        // sees when the observation window opens.
+        let (x, y, fitted_width, fitted_height) = if start_hidden && start_maximized {
+            (work.left, work.top, work_width, work_height)
+        } else {
+            (x, y, fitted_width, fitted_height)
+        };
+        // Never let a hidden start paint a first frame: build it without
+        // WS_VISIBLE instead of creating it and hiding right after.
+        let style = if start_hidden {
+            windowed_style()
+        } else {
+            windowed_style() | WS_VISIBLE
+        };
 
         let hwnd = CreateWindowExW(
             // WS_EX_APPWINDOW: the viewer is a normal top-level app, so
             // Windows gives it a taskbar button and Alt+Tab entry whenever it
             // is visible. Closing still parks it in the tray.
-            WINDOW_EX_STYLE(0x0001_0000),
+            WINDOW_EX_STYLE(0x0004_0000),
             class_name,
             PCWSTR::from_raw(wide(&APP_TITLE).as_ptr()),
-            windowed_style() | WS_VISIBLE,
+            style,
             x,
             y,
             fitted_width,
@@ -482,7 +537,11 @@ pub fn run(args: Args) -> Result<()> {
             fitted_height,
             SWP_NOZORDER | SWP_NOACTIVATE,
         );
-        let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+        if start_hidden {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+        }
         let _ = UpdateWindow(hwnd);
 
         let small_icon = app_icon(instance, GetSystemMetrics(SM_CXSMICON));
@@ -507,7 +566,7 @@ pub fn run(args: Args) -> Result<()> {
         if let Some(app) = app_from_window(hwnd) {
             app.init_tray();
             app.start_host_pipe();
-            if app.args.start_maximized {
+            if app.args.start_maximized && !start_hidden {
                 let _ = ShowWindow(hwnd, SW_MAXIMIZE);
             }
             // The maximized client is the only size that can be shown 1:1 on
@@ -522,11 +581,14 @@ pub fn run(args: Args) -> Result<()> {
                     app.args.height = (height & !1) as u16;
                 }
             }
+            // Quarantine before the transport exists: the child session logs on
+            // the moment the transport is created, and the Run lists have to be
+            // ignored by then.
+            app.quarantine_startup();
             if let Err(error) = app.start_rdp() {
                 app.set_error(format!("{error:#}"));
                 let _ = InvalidateRect(hwnd, None, false);
-            }
-            let _ = SetTimer(hwnd, 1, 2, None);
+            }            let _ = SetTimer(hwnd, 1, 2, None);
         }
 
         let mut msg = MSG::default();
@@ -658,6 +720,12 @@ struct ViewerApp {
     reconnect_at: Option<Instant>,
     reconnect_attempts: u32,
     vnc_fallback_tried: bool,
+    /// Console startup apps are quarantined while the child session logs on.
+    startup: Option<crate::quarantine::StartupQuarantine>,
+    startup_release_at: Option<Instant>,
+    glow: Option<GlowSurface>,
+    glow_at: Instant,
+    glow_painted: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -708,6 +776,179 @@ struct SettingsDrag {
     start_y: i32,
     panel_left: i32,
     panel_top: i32,
+}
+
+/// Cached 32bpp premultiplied surface for the control mask, plus the per-pixel
+/// falloff factors (signed distance field of the rounded rect) and the list of
+/// edge pixels that actually carry glow. Rebuilt only when the content size or
+/// the glow depth changes; every frame rewrites the same edge pixels.
+struct GlowSurface {
+    dc: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut u8,
+    key: [i32; 6],
+    tint_f: Vec<u8>,
+    haze_f: Vec<u8>,
+    rim_f: Vec<u8>,
+    band: Vec<u32>,
+}
+
+fn glow_clamp01(value: f64) -> f64 {
+    value.clamp(0.0, 1.0)
+}
+
+/// Cosine falloff: 1 at the edge, smoothly 0 at `depth` (zero derivative at
+/// both ends, which is why the wash has no visible banding).
+fn glow_falloff(inward: f64, depth: i32) -> f64 {
+    if inward <= 0.0 {
+        return 1.0;
+    }
+    let t = inward / depth as f64;
+    if t >= 1.0 {
+        return 0.0;
+    }
+    0.5 * (1.0 + (std::f64::consts::PI * t).cos())
+}
+
+/// Four-stop tint cycle (sky → violet → pink → amber), the 9 s `cua-tint-cycle`.
+fn glow_tint(t: f64, brightness: f64) -> (f32, f32, f32) {
+    const STOPS: [(f64, f64, f64); 4] = [
+        (125.0, 211.0, 252.0),
+        (167.0, 139.0, 250.0),
+        (244.0, 114.0, 182.0),
+        (251.0, 191.0, 36.0),
+    ];
+    let p = (t % 1.0) * STOPS.len() as f64;
+    let index = p as usize;
+    let f = p - index as f64;
+    let a = STOPS[index % STOPS.len()];
+    let b = STOPS[(index + 1) % STOPS.len()];
+    let mix = |a: f64, b: f64| ((a + (b - a) * f) * brightness).clamp(0.0, 255.0) as f32;
+    (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
+}
+
+impl GlowSurface {
+    fn new(hdc: HDC, key: [i32; 6]) -> Option<Self> {
+        let (w, h) = (key[0], key[1]);
+        let mut bmi = BITMAPINFO::default();
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        };
+        let mut bits: *mut c_void = ptr::null_mut();
+        let bitmap = unsafe { CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) };
+        let Ok(bitmap) = bitmap else { return None };
+        if bits.is_null() {
+            let _ = unsafe { DeleteObject(HGDIOBJ(bitmap.0)) };
+            return None;
+        }
+        let dc = unsafe { CreateCompatibleDC(hdc) };
+        let old = unsafe { SelectObject(dc, HGDIOBJ(bitmap.0)) };
+        // Interior must stay fully transparent: it is never written again.
+        unsafe { ptr::write_bytes(bits as *mut u8, 0, (w * h * 4) as usize) };
+        Some(Self {
+            dc,
+            bmp: bitmap,
+            old,
+            bits: bits as *mut u8,
+            key,
+            tint_f: Vec::new(),
+            haze_f: Vec::new(),
+            rim_f: Vec::new(),
+            band: Vec::new(),
+        })
+    }
+
+    fn build_mask(&mut self) {
+        let [w, h, radius, rim, haze, tint] = self.key;
+        let (w, h) = (w as usize, h as usize);
+        let n = w * h;
+        self.tint_f = vec![0; n];
+        self.haze_f = vec![0; n];
+        self.rim_f = vec![0; n];
+        self.band.clear();
+        let hw = w as f64 / 2.0;
+        let hh = h as f64 / 2.0;
+        let rad = radius as f64;
+        for y in 0..h {
+            let py = y as f64 + 0.5 - hh;
+            let row = y * w;
+            for x in 0..w {
+                let px = x as f64 + 0.5 - hw;
+                let qx = px.abs() - (hw - rad);
+                let qy = py.abs() - (hh - rad);
+                let ox = qx.max(0.0);
+                let oy = qy.max(0.0);
+                let sdf = (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - rad;
+                let inward = -sdf;
+                // 1 px anti-aliasing coverage at the rim; outside stays clear.
+                let cov = glow_clamp01(0.5 - sdf);
+                let tf = (255.0 * cov * glow_falloff(inward, tint)).round() as u8;
+                let hf = (255.0 * cov * glow_falloff(inward, haze)).round() as u8;
+                let rf = (255.0 * cov * glow_clamp01(rim as f64 + 0.5 - inward)).round() as u8;
+                let idx = row + x;
+                self.tint_f[idx] = tf;
+                self.haze_f[idx] = hf;
+                self.rim_f[idx] = rf;
+                if (tf | hf | rf) != 0 {
+                    self.band.push(idx as u32);
+                }
+            }
+        }
+    }
+
+    /// tint → white haze → white rim, premultiplied, exactly the .NET order.
+    fn compose(&mut self, tr: f32, tg: f32, tb: f32, opacity: f64) {
+        let kt = (0.92 * opacity) as f32;
+        let kh = (0.55 * opacity) as f32;
+        let kr = (0.98 * opacity) as f32;
+        let pixels = unsafe {
+            std::slice::from_raw_parts_mut(self.bits, (self.key[0] as usize * self.key[1] as usize) * 4)
+        };
+        for &idx in &self.band {
+            let idx = idx as usize;
+            let at = f32::from(self.tint_f[idx]) * kt / 255.0;
+            let ah = f32::from(self.haze_f[idx]) * kh / 255.0;
+            let ar = f32::from(self.rim_f[idx]) * kr / 255.0;
+            let mut pr = tr * at;
+            let mut pg = tg * at;
+            let mut pb = tb * at;
+            let mut pa = at;
+            pr = 255.0 * ah + pr * (1.0 - ah);
+            pg = 255.0 * ah + pg * (1.0 - ah);
+            pb = 255.0 * ah + pb * (1.0 - ah);
+            pa = ah + pa * (1.0 - ah);
+            pr = 255.0 * ar + pr * (1.0 - ar);
+            pg = 255.0 * ar + pg * (1.0 - ar);
+            pb = 255.0 * ar + pb * (1.0 - ar);
+            pa = ar + pa * (1.0 - ar);
+            let offset = idx * 4;
+            pixels[offset] = pb as u8;
+            pixels[offset + 1] = pg as u8;
+            pixels[offset + 2] = pr as u8;
+            pixels[offset + 3] = (pa * 255.0) as u8;
+        }
+    }
+}
+
+impl Drop for GlowSurface {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.dc.0.is_null() {
+                let _ = SelectObject(self.dc, self.old);
+                let _ = DeleteDC(self.dc);
+            }
+            if !self.bmp.0.is_null() {
+                let _ = DeleteObject(HGDIOBJ(self.bmp.0));
+            }
+        }
+    }
 }
 
 impl ViewerApp {
@@ -840,6 +1081,11 @@ impl ViewerApp {
             reconnect_at: None,
             reconnect_attempts: 0,
             vnc_fallback_tried: false,
+            startup: None,
+            startup_release_at: None,
+            glow: None,
+            glow_at: Instant::now(),
+            glow_painted: false,
         }
     }
 
@@ -877,12 +1123,7 @@ impl ViewerApp {
     }
 
     fn data_dir(&self) -> PathBuf {
-        self.args.data_dir.clone().unwrap_or_else(|| {
-            std::env::var_os("LOCALAPPDATA")
-                .map(PathBuf::from)
-                .unwrap_or_else(std::env::temp_dir)
-                .join("cua")
-        })
+        default_data_dir(&self.args)
     }
 
     fn sync_host_state(&mut self, force: bool) {
@@ -1160,6 +1401,29 @@ impl ViewerApp {
         let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
     }
 
+    /// Tray double-click / "打开观察窗" is the look-only entry point: it always
+    /// comes back in the shielded read-only mode instead of restoring whatever
+    /// mode the viewer was last in. Control mode is an explicit action (header
+    /// button or tray "接管控制"); reviving it from the tray meant a restored
+    /// viewer could forward input into the child session (and an active RDP
+    /// surface keeps the session pointer glued to the host pointer).
+    fn show_viewer_shielded(&mut self) {
+        self.last_mouse = None;
+        self.pending_move = None;
+        if !self.args.read_only {
+            self.args.read_only = true;
+            self.release_all_keys();
+            self.shield = self.app_mode;
+            self.status = if self.connected {
+                "Connected · observing".to_owned()
+            } else {
+                self.status.clone()
+            };
+            self.update_tray();
+        }
+        self.show_viewer();
+    }
+
     fn hide_to_tray(&mut self) {
         self.mouse_inside = false;
         self.mouse_local = None;
@@ -1355,7 +1619,7 @@ impl ViewerApp {
     fn handle_tray_command(&mut self, command: u32) {
         match command {
             0 => {}
-            1 => self.show_viewer(),
+            1 => self.show_viewer_shielded(),
             2 => {
                 self.show_viewer();
                 self.settings_open = true;
@@ -1812,6 +2076,108 @@ impl ViewerApp {
         })
     }
 
+    /// Control mask (the .NET viewer's BorderGlow): a breathing gradient frame
+    /// drawn along the content edge while the viewer is observing. Same
+    /// geometry, same two phase cycles (2.8 s breathe, 9 s tint) and the same
+    /// per-pixel composition as the ActiveX host had, so the two viewers look
+    /// identical.
+    fn glow_active(&self) -> bool {
+        self.args.read_only && self.connected
+    }
+
+    fn glow_geometry(&self, content: RECT) -> (i32, i32, i32, i32, i32, i32) {
+        let w = (content.right - content.left).max(1);
+        let h = (content.bottom - content.top).max(1);
+        let ui = self.ui_scale;
+        let radius = ((18.0 * ui).round() as i32)
+            .max(2)
+            .min(w.min(h) / 2);
+        // The glow thins with the window: full thickness at 1600 device px,
+        // 35% floor so a small PiP is not swallowed by a fat frame.
+        let glow_scale = (w as f32 / 1600.0).clamp(0.35, 1.0);
+        let rim = ((1.0 * ui * glow_scale).round() as i32).max(1);
+        let haze = ((10.0 * ui * glow_scale).round() as i32).max(1);
+        let tint = ((30.0 * ui * glow_scale).round() as i32).max(1);
+        (w, h, radius, rim, haze, tint)
+    }
+
+    fn draw_glow(&mut self, memdc: HDC, content: RECT, clip: RECT) {
+        if !self.glow_active() {
+            return;
+        }
+        let (w, h, radius, rim, haze, tint) = self.glow_geometry(content);
+        if w < 2 || h < 2 {
+            return;
+        }
+        let key = [w, h, radius, rim, haze, tint];
+        let mismatch = self
+            .glow
+            .as_ref()
+            .map(|surface| surface.key != key)
+            .unwrap_or(true);
+        if mismatch {
+            self.glow = GlowSurface::new(memdc, key);
+            let Some(surface) = self.glow.as_mut() else { return };
+            surface.build_mask();
+        }
+        let Some(surface) = self.glow.as_mut() else { return };
+
+        let phase = self.started_at.elapsed().as_millis() as f64;
+        let breathe_t = (phase % 2800.0) / 2800.0;
+        let tint_t = (phase % 9000.0) / 9000.0;
+        // CSS keyframes: 0/100% dim, 50% brightest. A full cosine period keeps
+        // the loop seamless instead of sawtoothing back to the dim value.
+        let ease = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * breathe_t.clamp(0.0, 1.0)).cos();
+        let opacity = 0.38 + 0.62 * ease;
+        let brightness = 0.85 + 0.40 * ease;
+        let (tr, tg, tb) = glow_tint(tint_t, brightness);
+
+        surface.compose(tr, tg, tb, opacity);
+
+        let saved = unsafe { SaveDC(memdc) };
+        let damage = intersect(clip, content);
+        if damage.right > damage.left && damage.bottom > damage.top {
+            let _ = unsafe { IntersectClipRect(memdc, damage.left, damage.top, damage.right, damage.bottom) };
+        }
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let _ = unsafe {
+            AlphaBlend(
+                memdc,
+                content.left,
+                content.top,
+                w,
+                h,
+                surface.dc,
+                0,
+                0,
+                w,
+                h,
+                blend,
+            )
+        };
+        if saved != 0 {
+            let _ = unsafe { RestoreDC(memdc, saved) };
+        }
+    }
+
+    /// Border bands the breathing frame repaints each tick. Only the edge is
+    /// invalidated, so a 30 fps glow does not re-blit a full 2560x1280 frame.
+    fn glow_strips(&self, content: RECT) -> Vec<RECT> {
+        let (_, _, _, _, _, tint) = self.glow_geometry(content);
+        let depth = tint + 2;
+        vec![
+            RECT { left: content.left, top: content.top, right: content.right, bottom: content.top + depth },
+            RECT { left: content.left, top: content.bottom - depth, right: content.right, bottom: content.bottom },
+            RECT { left: content.left, top: content.top, right: content.left + depth, bottom: content.bottom },
+            RECT { left: content.right - depth, top: content.top, right: content.right, bottom: content.bottom },
+        ]
+    }
+
     fn disarm_shield(&mut self) {
         self.shield = false;
         self.args.read_only = false;
@@ -1825,6 +2191,37 @@ impl ViewerApp {
         self.remove_tray();
         self.stop_vnc();
         self.stop_transport();
+        self.release_startup_quarantine();
+    }
+
+    /// Only the child session needed this, so the quarantine starts just before
+    /// the transport and disappears as soon as the agent is up (plus a short
+    /// grace period for the logon shell to finish spawning its own items).
+    fn quarantine_startup(&mut self) {
+        if self.args.keep_startup || self.startup.is_some() {
+            return;
+        }
+        let data_dir = self.data_dir();
+        crate::quarantine::restore_stale(&data_dir);
+        let mut quarantine = crate::quarantine::StartupQuarantine::new(data_dir);
+        match quarantine.activate() {
+            Ok(()) => {
+                self.startup = Some(quarantine);
+                self.startup_release_at = None;
+            }
+            Err(error) => {
+                tracing::warn!(?error, "startup quarantine failed");
+                self.startup = None;
+            }
+        }
+    }
+
+    fn release_startup_quarantine(&mut self) {
+        self.startup_release_at = None;
+        if let Some(mut quarantine) = self.startup.take() {
+            quarantine.restore();
+            tracing::info!("startup quarantine released");
+        }
     }
 
     fn on_timer(&mut self) {
@@ -1840,6 +2237,33 @@ impl ViewerApp {
             self.shield_at = Instant::now();
             if let Some(content) = self.content_rect() {
                 damage = union_rect(damage, content);
+            }
+        }
+        // The control mask breathes at 30 fps. Only the edge bands are
+        // invalidated, so the animation never re-blits a full remote frame.
+        let glow_on = self.glow_active()
+            && unsafe {
+                IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool()
+            };
+        if glow_on {
+            if self.glow_at.elapsed() >= Duration::from_millis(33) {
+                self.glow_at = Instant::now();
+                if let Some(content) = self.content_rect() {
+                    for strip in self.glow_strips(content) {
+                        let _ = unsafe { InvalidateRect(self.hwnd, Some(&strip), false) };
+                    }
+                }
+            }
+            self.glow_painted = true;
+        } else if self.glow_painted {
+            self.glow_painted = false;
+            if let Some(content) = self.content_rect() {
+                let _ = unsafe { InvalidateRect(self.hwnd, Some(&content), false) };
+            }
+        }
+        if let Some(at) = self.startup_release_at {
+            if Instant::now() >= at {
+                self.release_startup_quarantine();
             }
         }
         if self
@@ -2070,6 +2494,13 @@ impl ViewerApp {
                         Ok(pipe) => {
                             tracing::info!(pipe, "child agent ready");
                             self.agent_ready = true;
+                            // 20 s after the agent reports in, the logon shell
+                            // has spawned everything it is going to spawn; give
+                            // it that window before handing the Run lists back.
+                            if self.startup.is_some() && self.startup_release_at.is_none() {
+                                self.startup_release_at =
+                                    Some(Instant::now() + Duration::from_secs(20));
+                            }
                         }
                         Err(error) => {
                             tracing::warn!(%error, "child agent launch failed");
@@ -2613,6 +3044,7 @@ impl ViewerApp {
                 }
                 fill(memdc, content, rgb(0, 0, 0));
                 self.draw_content(memdc, content, content);
+                self.draw_glow(memdc, content, damage);
                 if footer > 0 {
                     self.draw_footer(memdc, width, height);
                 }
@@ -2622,6 +3054,7 @@ impl ViewerApp {
                 let _ = BitBlt(hdc, 0, 0, width, height, memdc, 0, 0, SRCCOPY);
             } else {
                 self.draw_content(memdc, content, damage);
+                self.draw_glow(memdc, content, damage);
                 let _ = BitBlt(
                     hdc,
                     damage.left,
@@ -5703,7 +6136,7 @@ unsafe extern "system" fn wndproc(
             if let Some(app) = app {
                 let event = (lparam.0 as u32) & 0xffff;
                 match event {
-                    0x0203 => app.show_viewer(),      // WM_LBUTTONDBLCLK
+                    0x0203 => app.show_viewer_shielded(), // WM_LBUTTONDBLCLK
                     0x0205 | 0x007b => app.show_tray_menu(), // WM_RBUTTONUP / WM_CONTEXTMENU
                     _ => {}
                 }

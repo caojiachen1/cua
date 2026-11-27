@@ -1009,7 +1009,13 @@ namespace CuaSessionHost
                 Renderer = new TrayMenuRenderer(),
                 DropShadowEnabled = true
             };
-            _trayMenu.Items.Add(MenuItem("打开观察窗", delegate { ShowViewer(!_viewOnly); }));
+            // "打开观察窗" is the look-only entry point: it always comes back
+            // in the shielded 只读 observation mode. Restoring the previous
+            // 接管 state here meant a double-click on the tray revived the
+            // RDP ActiveX with input enabled, and mstscax then warped the
+            // user's cursor to wherever the child-session agent moved the
+            // session pointer. Takeover stays an explicit menu/header action.
+            _trayMenu.Items.Add(MenuItem("打开观察窗", delegate { ShowViewer(true); }));
             _trayMenu.Items.Add(MenuItem("子会话设置…", OpenSettings));
             _trayMenu.Items.Add(MenuItem("在子会话打开浏览器", OpenChildEdge));
             _trayMenu.Items.Add(MenuItem("观察模式：RDP (子会话)", delegate { SwitchViewMode(false); }));
@@ -1058,7 +1064,10 @@ namespace CuaSessionHost
                 Visible = true,
                 ContextMenuStrip = _trayMenu
             };
-            _tray.DoubleClick += delegate { ShowViewer(!_viewOnly); };
+            // Double-click = "show me the child session", never "give me
+            // control". Opening in 接管 mode activated the RDP ActiveX and
+            // made it sync the host cursor to the child-session pointer.
+            _tray.DoubleClick += delegate { ShowViewer(true); };
             UpdateTrayMenu();
             UpdateTrayText();
             PromoteTrayIcon();
@@ -1711,11 +1720,9 @@ namespace CuaSessionHost
             {
                 // 只读显示不抢前台（设计 SW_SHOWNA 语义）：接管显示仍然激活
                 _showNoActivate = viewOnly;
-                // Read-only observation stays out of the taskbar as well; the
-                // tray icon is enough and avoids a taskbar-button flash every
-                // time the viewer is restored. Takeover still gets a normal
-                // taskbar entry.
-                if (!Visible) ShowInTaskbar = !viewOnly;
+                // 只读观察也留任务栏按钮：只有托盘图标时用户切不回来，
+                // 屏蔽态还会被当成"程序没开"。
+                if (!Visible) ShowInTaskbar = true;
                 Opacity = 1;
                 WindowState = FormWindowState.Normal;
                 if (_pipBounds.IsEmpty) _pipBounds = DefaultPipBounds(Screen.PrimaryScreen.WorkingArea);
