@@ -167,6 +167,20 @@ fn handle_request(request: &Value, session_id: u32, session_tag: &str, data_dir:
                 Err(e) => json!({ "ok": false, "error": e.to_string(), "code": 1 }),
             }
         }
+        // clipboard bridge ops: the parent CLI mirrors `clipboard set` here and
+        // `clipboard get --child` reads back, so the documented shared-clipboard
+        // semantics hold across the two logon sessions
+        "clipboard_get" => match crate::clipboard_get() {
+            Ok(text) => json!({ "ok": true, "text": text }),
+            Err(e) => json!({ "ok": false, "error": e.to_string(), "code": 1 }),
+        },
+        "clipboard_set" => {
+            let text = request["text"].as_str().unwrap_or("");
+            match crate::clipboard_set(text) {
+                Ok(()) => json!({ "ok": true }),
+                Err(e) => json!({ "ok": false, "error": e.to_string(), "code": 1 }),
+            }
+        }
         other => json!({ "ok": false, "error": format!("unknown op: {other}"), "code": 1 }),
     }
 }
@@ -299,17 +313,17 @@ fn run_command(
     // grandchild process (e.g. a viewer spawned by `main view`) may inherit
     // the stdout write handle, so read_to_end would never see EOF and the
     // pipe loop would wedge forever waiting for join().
-    let (out_tx, out_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let (out_tx, out_rx) = std::sync::mpsc::channel::<(bool, Vec<u8>)>();
     let err_tx = out_tx.clone();
     let out_thread = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = out.read_to_end(&mut buf);
-        let _ = out_tx.send(buf);
+        let _ = out_tx.send((true, buf));
     });
     let err_thread = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = err.read_to_end(&mut buf);
-        let _ = err_tx.send(buf);
+        let _ = err_tx.send((false, buf));
     });
 
     let deadline = start + Duration::from_millis(timeout_ms);
@@ -328,15 +342,21 @@ fn run_command(
 
     alog(&format!("exec: child exited (timed_out={timed_out})"));
     let collect_deadline = Duration::from_secs(2);
-    let stdout = out_rx
-        .recv_timeout(collect_deadline)
-        .unwrap_or_else(|_| {
-            alog("exec: stdout reader still open (inherited handle) — returning partial");
-            Vec::new()
-        });
-    let stderr = out_rx
-        .recv_timeout(collect_deadline)
-        .unwrap_or_default();
+    // The stderr reader usually finishes first (the warning line is tiny while
+    // stdout carries the JSON), so messages must be tagged by source — assuming
+    // stdout arrives first swapped the two streams about half the time.
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    for _ in 0..2 {
+        match out_rx.recv_timeout(collect_deadline) {
+            Ok((true, buf)) => stdout = buf,
+            Ok((false, buf)) => stderr = buf,
+            Err(_) => {
+                alog("exec: a reader still open (inherited handle) — returning partial");
+                break;
+            }
+        }
+    }
     let mut stderr_text = String::from_utf8_lossy(&stderr).to_string();
     if timed_out {
         if !stderr_text.is_empty() && !stderr_text.ends_with('\n') {

@@ -142,6 +142,44 @@ fn wts_enabled() -> Result<bool> {
     Ok(enabled != 0)
 }
 
+/// Clipboard bridge to a live child session. The native viewer replaced the
+/// RDP ActiveX (and its clipboard redirection), so the two logon sessions have
+/// independent clipboards; these helpers restore the documented
+/// shared-clipboard semantics over the agent pipe.
+fn clipboard_bridge_request(body: Value) -> Result<Value> {
+    let st = load_state().ok_or_else(|| anyhow!("no child session; run `cua session start`"))?;
+    if st.agent_pipe.is_empty() || (!st.agent_ready && st.child_session_id == 0) {
+        bail!("child agent is not ready; run `cua session status`");
+    }
+    let text = call_pipe(&st.agent_pipe, &serde_json::to_string(&body)?, 10_000)
+        .with_context(|| format!("child agent pipe '{}'", st.agent_pipe))?;
+    let v: Value = serde_json::from_str(&text).with_context(|| format!("bad agent response: {text}"))?;
+    if let Some(err) = v["error"].as_str() {
+        bail!("{err}");
+    }
+    Ok(v)
+}
+
+pub fn child_clipboard_get() -> Result<String> {
+    let v = clipboard_bridge_request(json!({ "op": "clipboard_get" }))?;
+    Ok(v["text"].as_str().unwrap_or("").to_string())
+}
+
+/// Returns false when there is no live child session (the caller then treats
+/// the mirror as a no-op rather than a failure).
+pub fn child_clipboard_set(text: &str) -> Result<bool> {
+    let st = load_state();
+    let ready = match &st {
+        Some(st) => !st.agent_pipe.is_empty() && (st.agent_ready || st.child_session_id != 0),
+        None => false,
+    };
+    if !ready {
+        return Ok(false);
+    }
+    clipboard_bridge_request(json!({ "op": "clipboard_set", "text": text }))?;
+    Ok(true)
+}
+
 fn call_pipe(name: &str, body: &str, timeout_ms: u32) -> Result<String> {
     let name = wide(&format!("\\\\.\\pipe\\{name}"));
     let input = format!("{body}\n").into_bytes();

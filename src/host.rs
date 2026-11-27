@@ -691,15 +691,16 @@ impl Host {
         let background = request.get("background").and_then(Value::as_bool).unwrap_or(false);
         let right = request.get("right").and_then(Value::as_bool).unwrap_or(false);
         let double = request.get("double").and_then(Value::as_bool).unwrap_or(false);
+        let btn = if right { crate::input::ClickBtn::Right } else { crate::input::ClickBtn::Left };
         let detail;
         if let Some(index) = request.get("index").and_then(Value::as_u64) {
             let obs = self.resolve_observation(request, hwnd)?;
             let node = obs.nodes.iter().find(|n| n.i as u64 == index)
                 .ok_or_else(|| anyhow!("element index {index} not in observation {}", obs.id))?;
             detail = if background {
-                crate::uia::click_element_background(hwnd, &node.rid, double, right)?
+                crate::uia::click_element_background(hwnd, &node.rid, double, btn)?
             } else {
-                crate::uia::click_element(hwnd, &node.rid, double, right)?
+                crate::uia::click_element(hwnd, &node.rid, double, btn)?
             };
         } else {
             let (x, y) = self.click_point(request, hwnd)?;
@@ -709,11 +710,11 @@ impl Host {
                 if let Some(d) = crate::uia::click_at_point_background(hwnd, x, y)? {
                     detail = d;
                 } else {
-                    crate::input::post_click(hwnd, x, y, right, double)?;
+                    crate::input::post_click(hwnd, x, y, btn, double)?;
                     detail = format!("clicked ({x},{y}) via background message input");
                 }
             } else {
-                crate::input::click(x, y, right, double)?;
+                crate::input::click(x, y, btn, double)?;
                 detail = format!("clicked ({x},{y}) via real input");
             }
         }

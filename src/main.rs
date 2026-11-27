@@ -408,6 +408,12 @@ enum Cmd {
         #[arg(long)]
         right: bool,
         #[arg(long)]
+        middle: bool,
+        #[arg(long)]
+        x1: bool,
+        #[arg(long)]
+        x2: bool,
+        #[arg(long)]
         double: bool,
         #[arg(long, default_value = "auto")]
         strategy: String,
@@ -987,7 +993,10 @@ enum RecOp {
 
 #[derive(Subcommand)]
 pub(crate) enum ClipOp {
-    Get,
+    Get {
+        #[arg(long, help = "read the live child session's clipboard through the agent pipe")]
+        child: bool,
+    },
     Set {
         #[arg(long)]
         text: String,
@@ -1042,6 +1051,12 @@ enum SandboxOp {
         shot_id: Option<String>,
         #[arg(long)]
         right: bool,
+        #[arg(long)]
+        middle: bool,
+        #[arg(long)]
+        x1: bool,
+        #[arg(long)]
+        x2: bool,
         #[arg(long)]
         double: bool,
     },
@@ -1504,8 +1519,23 @@ fn dispatch(cmd: Cmd) -> i32 {
             Cmd::Hover { window, index, x, y, shot_id, background, record } => {
                 cmd_hover(window, index, x, y, shot_id, background, record)
             }
-            Cmd::Click { window, index, x, y, x_pct, y_pct, shot_id, right, double, strategy, background, delivery, consume_shot, record, sandbox } => {
-                cmd_click(window, index, x, y, x_pct, y_pct, shot_id, right, double, &strategy, background, delivery, consume_shot, record, sandbox)
+            Cmd::Click { window, index, x, y, x_pct, y_pct, shot_id, right, middle, x1, x2, double, strategy, background, delivery, consume_shot, record, sandbox } => {
+                let clicks = [right, middle, x1, x2].iter().filter(|b| **b).count();
+                if clicks > 1 {
+                    bail!("--right/--middle/--x1/--x2 are mutually exclusive");
+                }
+                let btn = if right {
+                    input::ClickBtn::Right
+                } else if middle {
+                    input::ClickBtn::Middle
+                } else if x1 {
+                    input::ClickBtn::X1
+                } else if x2 {
+                    input::ClickBtn::X2
+                } else {
+                    input::ClickBtn::Left
+                };
+                cmd_click(window, index, x, y, x_pct, y_pct, shot_id, btn, double, &strategy, background, delivery, consume_shot, record, sandbox)
             }
             Cmd::Type { text, window, index, background, replace, submit, record, sandbox } => {
                 cmd_type(&text, window, index, background, replace, submit, record, sandbox)
@@ -2511,11 +2541,12 @@ fn cmd_perception(op: PerceptionOp) -> Result<i32> {
                 .unwrap_or_default();
             let mut method;
             let mut point = Value::Null;
+            let pbtn = if right { input::ClickBtn::Right } else { input::ClickBtn::Left };
             if !rid.is_empty() {
                 method = if background {
-                    uia::click_element_background(h, &rid, false, right)?
+                    uia::click_element_background(h, &rid, false, pbtn)?
                 } else {
-                    uia::click_element(h, &rid, false, right)?
+                    uia::click_element(h, &rid, false, pbtn)?
                 };
             } else {
                 // A visual/coordinate click needs a screenshot whose age and
@@ -2561,11 +2592,13 @@ fn cmd_perception(op: PerceptionOp) -> Result<i32> {
                         bail!("refusing background visual click: the target window is minimized");
                     }
                     let root = crate::win::root_window(h);
-                    input::post_click(root, cx, cy, right, false)?;
+                    let btn = if right { input::ClickBtn::Right } else { input::ClickBtn::Left };
+                    input::post_click(root, cx, cy, btn, false)?;
                     method = format!("visual click at ({cx},{cy}) via message-level input (background; no focus change); effect not verified");
                 } else {
                     crate::win::ensure_point_hits(h, cx, cy)?;
-                    input::click(cx, cy, right, false)?;
+                    let btn = if right { input::ClickBtn::Right } else { input::ClickBtn::Left };
+                    input::click(cx, cy, btn, false)?;
                     method = format!("visual click at ({cx},{cy}) after freshness/hit-test checks; effect not verified");
                 }
                 point = json!([cx, cy]);
@@ -2959,7 +2992,7 @@ fn cmd_click(
     x_pct: Option<i32>,
     y_pct: Option<i32>,
     shot_id: Option<String>,
-    right: bool,
+    btn: input::ClickBtn,
     double: bool,
     strategy: &str,
     background: bool,
@@ -2995,7 +3028,7 @@ fn cmd_click(
         if requested.is_some() {
             bail!("--delivery applies to the active desktop; --sandbox uses its own message-level/UIA contract");
         }
-        let code = sandbox::cmd_click(window, index, x, y, shot_id, right, double)?;
+        let code = sandbox::cmd_click(window, index, x, y, shot_id, btn, double)?;
         return sandbox_recorded(code, "click", &record);
     }
     if background && requested.is_some_and(|d| d != Delivery::Background) {
@@ -3057,13 +3090,13 @@ fn cmd_click(
                             InputMode::A11y | InputMode::BackgroundA11y => {
                                 // strict: a missing pattern must not silently
                                 // degrade to messages or the real pointer
-                                uia::click_element_strict(t.hwnd, &rid, double, right)?
+                                uia::click_element_strict(t.hwnd, &rid, double, btn)?
                             }
                             InputMode::Background => {
-                                uia::click_element_background(t.hwnd, &rid, double, right)?
+                                uia::click_element_background(t.hwnd, &rid, double, btn)?
                             }
-                            InputMode::Event => uia::click_element_event(t.hwnd, &rid, double, right)?,
-                            InputMode::Auto => uia::click_element(t.hwnd, &rid, double, right)?,
+                            InputMode::Event => uia::click_element_event(t.hwnd, &rid, double, btn)?,
+                            InputMode::Auto => uia::click_element(t.hwnd, &rid, double, btn)?,
                         };
                         Ok(ActionReport::new(d, Some(util::new_state_id()))
                             .with_route("uia")
@@ -3076,7 +3109,7 @@ fn cmd_click(
                         let (cx, cy, via) = locate_rect(t.hwnd, &rect, &ctype, &name)?;
                         if mode.is_background() {
                             let root = win::root_window(t.hwnd);
-                            input::post_click(root, cx, cy, right, double)?;
+                            input::post_click(root, cx, cy, btn, double)?;
                             Ok(ActionReport::new(
                                 format!("no runtime id; {via}, clicked ({cx},{cy}) via message-level input"),
                                 Some(util::new_state_id()),
@@ -3086,7 +3119,7 @@ fn cmd_click(
                             .with_effect("unverifiable"))
                         } else {
                             win::ensure_point_hits(t.hwnd, cx, cy)?;
-                            input::click(cx, cy, right, double)?;
+                            input::click(cx, cy, btn, double)?;
                             Ok(ActionReport::new(
                                 format!("no runtime id; {via}, clicked ({cx},{cy})"),
                                 Some(util::new_state_id()),
@@ -3103,12 +3136,17 @@ fn cmd_click(
                 }
                 let (x, y) = (x.ok_or_else(|| anyhow!("--index or --x/--y required"))?, y.ok_or_else(|| anyhow!("--y required"))?);
                 if mode.is_background() {
-                    background_click_coordinate(t, x, y, right, double, use_background_ladder)
+                    background_click_coordinate(t, x, y, btn, double, use_background_ladder)
                 } else {
                     win::ensure_point_hits(t.hwnd, x, y)?;
-                    input::click(x, y, right, double)?;
+                    input::click(x, y, btn, double)?;
+                    let suffix = if btn == input::ClickBtn::Left {
+                        String::new()
+                    } else {
+                        format!(" ({})", btn.label())
+                    };
                     Ok(ActionReport::new(
-                        format!("clicked ({x},{y}) via event strategy"),
+                        format!("clicked ({x},{y}) via event strategy{suffix}"),
                         Some(util::new_state_id()),
                     )
                     .with_delivery("foreground")
@@ -3128,13 +3166,13 @@ fn background_click_coordinate(
     t: &Target,
     x: i32,
     y: i32,
-    right: bool,
+    btn: input::ClickBtn,
     double: bool,
     use_ladder: bool,
 ) -> Result<ActionReport> {
     let root = win::root_window(t.hwnd);
     if !use_ladder {
-        input::post_click(root, x, y, right, double)?;
+        input::post_click(root, x, y, btn, double)?;
         return Ok(ActionReport::new(
             format!("clicked ({x},{y}) via message-level input (background; focus untouched)"),
             Some(util::new_state_id()),
@@ -3147,8 +3185,8 @@ fn background_click_coordinate(
     let class = background::target_class(root);
 
     // a11y-first: a pixel click on an invokable control should use its pattern,
-    // not a synthetic pointer. Right/double have no pattern semantics.
-    if !right && !double {
+    // not a synthetic pointer. Right/middle/X and double have no pattern semantics.
+    if btn == input::ClickBtn::Left && !double {
         match uia::click_at_point_background(root, x, y) {
             Ok(Some(detail)) => {
                 return Ok(ActionReport::new(detail, Some(util::new_state_id()))
@@ -3172,8 +3210,12 @@ fn background_click_coordinate(
         }
     }
 
-    if background::would_be_silently_dropped(root, background::EventKind::MouseClick) {
-        return match background::inject_click(root, x, y, right, double) {
+    // the synthetic-pen fallback only has left/right semantics; middle/X drops
+    // through to window messages, which carry every button
+    if matches!(btn, input::ClickBtn::Left | input::ClickBtn::Right)
+        && background::would_be_silently_dropped(root, background::EventKind::MouseClick)
+    {
+        return match background::inject_click(root, x, y, btn == input::ClickBtn::Right, double) {
             Ok(detail) => Ok(ActionReport::new(detail, Some(util::new_state_id()))
                 .with_delivery("background")
                 .with_route("pen")
@@ -3191,7 +3233,7 @@ fn background_click_coordinate(
         };
     }
 
-    input::post_click(root, x, y, right, double)?;
+    input::post_click(root, x, y, btn, double)?;
     Ok(ActionReport::new(
         format!(
             "clicked ({x},{y}) via message-level input (background; focus untouched; class '{class}')"
@@ -3959,7 +4001,16 @@ fn cmd_get_range(sel: &str, index: usize, sandbox: bool) -> Result<i32> {
 
 fn cmd_clipboard(op: ClipOp) -> Result<i32> {
     match op {
-        ClipOp::Get => {
+        ClipOp::Get { child } => {
+            if child {
+                let text = crate::session::child_clipboard_get()?;
+                util::print_json(&json!({
+                    "schema": "cua-clipboard-v1",
+                    "text": text,
+                    "source": "child",
+                }));
+                return Ok(0);
+            }
             let text = clipboard_get()?;
             util::print_json(&json!({"schema": "cua-clipboard-v1", "text": text}));
             Ok(0)
@@ -3991,7 +4042,25 @@ fn cmd_clipboard(op: ClipOp) -> Result<i32> {
                 |_, _| Ok(()),
                 |_t| {
                     clipboard_set(&text)?;
-                    Ok((format!("clipboard set ({len} chars)"), None))
+                    // restore the documented shared-clipboard semantics: a set in
+                    // this session reaches the child too. Best-effort — the mirror
+                    // result is reported, never fatal.
+                    let mirrored = if std::env::var("CUA_CHILD_SESSION").as_deref() == Ok("1") {
+                        "skipped_in_child"
+                    } else {
+                        match crate::session::child_clipboard_set(&text) {
+                            Ok(true) => "true",
+                            Ok(false) => "no_session",
+                            Err(e) => {
+                                eprintln!("warning: child clipboard mirror failed: {e}");
+                                "failed"
+                            }
+                        }
+                    };
+                    Ok((
+                        format!("clipboard set ({len} chars); mirrored_to_child={mirrored}"),
+                        None,
+                    ))
                 },
             )
         }

@@ -83,6 +83,9 @@ foreach ($name in $required) {
 # the resident host without loading the ~100 MB core binary.
 Copy-Item (Join-Path "$root\target\release" "cua-lite.exe") (Join-Path $stage "cua.exe") -Force
 Copy-Item (Join-Path "$root\target\release" "cua.exe") (Join-Path $stage "cua-core.exe") -Force
+# the native viewer launches the child-session agent from cua-agent.exe beside
+# itself, so the archive must carry it too (same image as cua-core.exe)
+Copy-Item (Join-Path "$root\target\release" "cua.exe") (Join-Path $stage "cua-agent.exe") -Force
 Copy-Item (Join-Path "$root\target\release" "cua-settings.exe") (Join-Path $stage "cua-settings.exe") -Force
 Copy-Item (Join-Path "$root\target\release" "testpad.exe") (Join-Path $stage "testpad.exe") -Force
 # optional companions

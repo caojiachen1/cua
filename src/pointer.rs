@@ -500,7 +500,18 @@ pub fn pre_spec(cmd: &crate::Cmd) -> Option<Spec> {
         // actually be delivered — 键鼠 moves the real pointer/keyboard, UIA
         // drives accessibility patterns without touching the pointer, 消息
         // posts window messages, 窗口/系统 manage windows and processes.
-        Cmd::Click { window, index, x, y, x_pct, y_pct, sandbox, double, background, delivery, .. } if !*sandbox => {
+        Cmd::Click { window, index, x, y, x_pct, y_pct, sandbox, right, middle, x1, x2, double, background, delivery, .. } if !*sandbox => {
+            let button = if *right {
+                "右键"
+            } else if *middle {
+                "中键"
+            } else if *x1 {
+                "X1"
+            } else if *x2 {
+                "X2"
+            } else {
+                ""
+            };
             let tag = if *background || delivery.as_deref() == Some("background") {
                 "消息"
             } else if index.is_some() {
@@ -521,7 +532,18 @@ pub fn pre_spec(cmd: &crate::Cmd) -> Option<Spec> {
             };
             Some(Spec {
                 phase: "pre",
-                verb: if *double { "双击" } else { "点击" },
+                verb: match (*double, button) {
+                    (true, "") => "双击",
+                    (true, "右键") => "右键双击",
+                    (true, "中键") => "中键双击",
+                    (true, "X1") => "X1双击",
+                    (true, "X2") => "X2双击",
+                    (false, "") => "点击",
+                    (false, "右键") => "右键点击",
+                    (false, "中键") => "中键点击",
+                    (false, "X1") => "X1点击",
+                    _ => "X2点击",
+                },
                 tag,
                 detail: d(window, px, py),
                 x: px,

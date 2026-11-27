@@ -1419,10 +1419,10 @@ fn best_point_hit_in_subtree(
 
 /// a11y-first click: Invoke > Toggle > SelectionItem > Legacy default action > coordinates.
 /// Right/double clicks always use real coordinate events (patterns have no such semantics).
-pub fn click_element(hwnd: HWND, rid: &[i32], double: bool, right: bool) -> Result<String> {
+pub fn click_element(hwnd: HWND, rid: &[i32], double: bool, btn: crate::input::ClickBtn) -> Result<String> {
     let el = find_by_rid(hwnd, rid)?;
-    if double || right {
-        return click_element_rect(&el, hwnd, double, right);
+    if double || btn != crate::input::ClickBtn::Left {
+        return click_element_rect(&el, hwnd, double, btn);
     }
     if let Ok(p) = el.get_pattern::<UIInvokePattern>() {
         p.invoke().map_err(|e| anyhow!("invoke failed: {e}"))?;
@@ -1444,10 +1444,10 @@ pub fn click_element(hwnd: HWND, rid: &[i32], double: bool, right: bool) -> Resu
         // legacy providers are frequently stubs (Explorer's grid cells advertise the
         // interface and then refuse it), so a failure here must not block the rect fallback
     }
-    click_element_rect(&el, hwnd, double, right)
+    click_element_rect(&el, hwnd, double, btn)
 }
 
-fn click_element_rect(el: &UIElement, top: HWND, double: bool, right: bool) -> Result<String> {
+fn click_element_rect(el: &UIElement, top: HWND, double: bool, btn: crate::input::ClickBtn) -> Result<String> {
     let r = el.get_bounding_rectangle().map_err(|e| anyhow!("rect: {e}"))?;
     let rect = rect_of(&r);
     if rect[2] <= 0 || rect[3] <= 0 {
@@ -1456,10 +1456,10 @@ fn click_element_rect(el: &UIElement, top: HWND, double: bool, right: bool) -> R
     let cx = rect[0] + rect[2] / 2;
     let cy = rect[1] + rect[3] / 2;
     crate::win::ensure_point_hits(top, cx, cy)?;
-    crate::input::click(cx, cy, right, double)?;
+    crate::input::click(cx, cy, btn, double)?;
     Ok(format!(
         "clicked element at ({cx},{cy}) via event strategy{}{} (no pattern for this gesture)",
-        if right { " right" } else { "" },
+        if btn != crate::input::ClickBtn::Left { format!(" {}", btn.label()) } else { String::new() },
         if double { " double" } else { "" }
     ))
 }
@@ -1517,9 +1517,9 @@ pub fn click_at_point_background(hwnd: HWND, x: i32, y: i32) -> Result<Option<St
 /// Background click (`--background --index`): a11y patterns never move focus, and when
 /// the element has none the gesture degrades to *message-level* input at the element's
 /// rectangle instead of the real pointer a foreground click would steal.
-pub fn click_element_background(hwnd: HWND, rid: &[i32], double: bool, right: bool) -> Result<String> {
+pub fn click_element_background(hwnd: HWND, rid: &[i32], double: bool, btn: crate::input::ClickBtn) -> Result<String> {
     let el = find_by_rid(hwnd, rid)?;
-    if !double && !right {
+    if !double && btn == crate::input::ClickBtn::Left {
         if let Ok(p) = el.get_pattern::<UIInvokePattern>() {
             p.invoke().map_err(|e| anyhow!("invoke failed: {e}"))?;
             return Ok("invoked element via UIA InvokePattern (background; no focus change)".into());
@@ -1547,7 +1547,7 @@ pub fn click_element_background(hwnd: HWND, rid: &[i32], double: bool, right: bo
     let cx = rect[0] + rect[2] / 2;
     let cy = rect[1] + rect[3] / 2;
     let root = crate::win::root_window(hwnd);
-    crate::input::post_click(root, cx, cy, right, double)?;
+    crate::input::post_click(root, cx, cy, btn, double)?;
     Ok(format!(
         "clicked ({cx},{cy}) via message-level input (background; no a11y pattern for this gesture)"
     ))
@@ -1555,14 +1555,15 @@ pub fn click_element_background(hwnd: HWND, rid: &[i32], double: bool, right: bo
 
 /// strategy=event: skip the pattern chain and drive the element's rectangle with
 /// real input. Used when the caller explicitly wants event semantics.
-pub fn click_element_event(hwnd: HWND, rid: &[i32], double: bool, right: bool) -> Result<String> {
+pub fn click_element_event(hwnd: HWND, rid: &[i32], double: bool, btn: crate::input::ClickBtn) -> Result<String> {
     let el = find_by_rid(hwnd, rid)?;
-    click_element_rect(&el, hwnd, double, right)
+    click_element_rect(&el, hwnd, double, btn)
 }
 
 /// a11y-only click: refuses coordinate fallback.
-pub fn click_element_strict(hwnd: HWND, rid: &[i32], double: bool, right: bool) -> Result<String> {    if double || right {
-        bail!("strategy=a11y cannot express right/double clicks (use strategy=auto or coordinates)");
+pub fn click_element_strict(hwnd: HWND, rid: &[i32], double: bool, btn: crate::input::ClickBtn) -> Result<String> {
+    if double || btn != crate::input::ClickBtn::Left {
+        bail!("strategy=a11y cannot express right/middle/x or double clicks (use strategy=auto or coordinates)");
     }
     let el = find_by_rid(hwnd, rid)?;
     if let Ok(p) = el.get_pattern::<UIInvokePattern>() {
@@ -1862,9 +1863,9 @@ pub fn grid_cell(
         let cell_rid = cell.get_runtime_id().unwrap_or_default();
         let detail = if !cell_rid.is_empty() {
             if background {
-                click_element_background(hwnd, &cell_rid, false, false)?
+                click_element_background(hwnd, &cell_rid, false, crate::input::ClickBtn::Left)?
             } else {
-                click_element(hwnd, &cell_rid, false, false)?
+                click_element(hwnd, &cell_rid, false, crate::input::ClickBtn::Left)?
             }
         } else {
             let r = rect_of(&cell.get_bounding_rectangle().map_err(|e| anyhow!("rect: {e}"))?);
@@ -1874,10 +1875,10 @@ pub fn grid_cell(
             let (cx, cy) = (r[0] + r[2] / 2, r[1] + r[3] / 2);
             if background {
                 let root = crate::win::root_window(hwnd);
-                crate::input::post_click(root, cx, cy, false, false)?;
+                crate::input::post_click(root, cx, cy, crate::input::ClickBtn::Left, false)?;
                 format!("cell has no runtime id; clicked ({cx},{cy}) via message-level input")
             } else {
-                crate::input::click(cx, cy, false, false)?;
+                crate::input::click(cx, cy, crate::input::ClickBtn::Left, false)?;
                 format!("cell has no runtime id; clicked ({cx},{cy}) at its rectangle")
             }
         };

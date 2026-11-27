@@ -5,8 +5,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MapVirtualKeyW, SendInput, VkKeyScanW, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
     KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
     MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSE_EVENT_FLAGS, MOUSEINPUT,
+    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN,
+    MOUSEEVENTF_XUP, MOUSE_EVENT_FLAGS, MOUSEINPUT,
     VIRTUAL_KEY, VK_ADD, VK_APPS, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DECIMAL, VK_DELETE, VK_DIVIDE,
     VK_DOWN, VK_END, VK_ESCAPE, VK_F4, VK_HOME, VK_INSERT, VK_LEFT, VK_MENU, VK_MULTIPLY, VK_NEXT,
     VK_NUMLOCK, VK_PAUSE, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SNAPSHOT, VK_SPACE,
@@ -22,6 +23,85 @@ impl MouseFlags {
     pub const UP_L: u32 = MOUSEEVENTF_LEFTUP.0;
     pub const DOWN_R: u32 = MOUSEEVENTF_RIGHTDOWN.0;
     pub const UP_R: u32 = MOUSEEVENTF_RIGHTUP.0;
+    pub const DOWN_M: u32 = MOUSEEVENTF_MIDDLEDOWN.0;
+    pub const UP_M: u32 = MOUSEEVENTF_MIDDLEUP.0;
+}
+
+/// Which mouse button a click presses. UIA patterns only have left semantics,
+/// so right/middle/X gestures always fall through to real coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClickBtn {
+    Left,
+    Right,
+    Middle,
+    X1,
+    X2,
+}
+
+impl ClickBtn {
+    /// (down flag, up flag, mouseData) for the SendInput path. X buttons share
+    /// the XDOWN/XUP flags and carry their 1-based index in mouseData.
+    pub fn mouse(self) -> (u32, u32, u32) {
+        match self {
+            ClickBtn::Left => (MouseFlags::DOWN_L, MouseFlags::UP_L, 0),
+            ClickBtn::Right => (MouseFlags::DOWN_R, MouseFlags::UP_R, 0),
+            ClickBtn::Middle => (MouseFlags::DOWN_M, MouseFlags::UP_M, 0),
+            ClickBtn::X1 => (MOUSEEVENTF_XDOWN.0, MOUSEEVENTF_XUP.0, 1),
+            ClickBtn::X2 => (MOUSEEVENTF_XDOWN.0, MOUSEEVENTF_XUP.0, 2),
+        }
+    }
+
+    /// (down msg, up msg, dbl msg, mk mask, xbutton index) for window messages,
+    /// mirroring post_click's existing L/R sequences (dbl reuses the down msg).
+    pub fn msg(self) -> (u32, u32, u32, u32, usize) {
+        match self {
+            ClickBtn::Left => (
+                WM_LBUTTONDOWN,
+                WM_LBUTTONUP,
+                WM_LBUTTONDBLCLK,
+                0x0001,
+                0,
+            ),
+            ClickBtn::Right => (
+                WM_RBUTTONDOWN,
+                WM_RBUTTONUP,
+                WM_RBUTTONDOWN,
+                0x0002,
+                0,
+            ),
+            ClickBtn::Middle => (
+                WM_MBUTTONDOWN,
+                WM_MBUTTONUP,
+                WM_MBUTTONDOWN,
+                0x0010,
+                0,
+            ),
+            ClickBtn::X1 => (
+                WM_XBUTTONDOWN,
+                WM_XBUTTONUP,
+                WM_XBUTTONDOWN,
+                0x0020,
+                1,
+            ),
+            ClickBtn::X2 => (
+                WM_XBUTTONDOWN,
+                WM_XBUTTONUP,
+                WM_XBUTTONDOWN,
+                0x0020,
+                2,
+            ),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ClickBtn::Left => "left",
+            ClickBtn::Right => "right",
+            ClickBtn::Middle => "middle",
+            ClickBtn::X1 => "x1",
+            ClickBtn::X2 => "x2",
+        }
+    }
 }
 
 fn mouse_input(flags: u32, dx: i32, dy: i32, data: u32) -> INPUT {
@@ -101,19 +181,15 @@ fn send_inputs(inputs: &[INPUT], what: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn click(x: i32, y: i32, right: bool, double: bool) -> Result<()> {
+pub fn click(x: i32, y: i32, btn: ClickBtn, double: bool) -> Result<()> {
     move_to(x, y)?;
     std::thread::sleep(std::time::Duration::from_millis(30));
-    let (down, up) = if right {
-        (MouseFlags::DOWN_R, MouseFlags::UP_R)
-    } else {
-        (MouseFlags::DOWN_L, MouseFlags::UP_L)
-    };
+    let (down_flag, up_flag, data) = btn.mouse();
     let times = if double { 2 } else { 1 };
     for i in 0..times {
-        send_inputs(&[mouse_input(down, 0, 0, 0)], "button down")?;
+        send_inputs(&[mouse_input(down_flag, 0, 0, data)], "button down")?;
         std::thread::sleep(std::time::Duration::from_millis(25));
-        send_inputs(&[mouse_input(up, 0, 0, 0)], "button up")?;
+        send_inputs(&[mouse_input(up_flag, 0, 0, data)], "button up")?;
         if i + 1 < times {
             std::thread::sleep(std::time::Duration::from_millis(60));
         }
@@ -382,13 +458,13 @@ pub fn press_combo(combo: &KeyCombo) -> Result<()> {
     for m in combo.modifiers.iter().rev() {
         up.push(kb_input(*m, 0, KEYEVENTF_KEYUP.0));
     }
-    let mut all = down;
-    all.extend(up);
-    let n = unsafe { SendInput(&all, std::mem::size_of::<INPUT>() as i32) };
-    if n != all.len() as u32 {
-        bail!("SendInput key partial ({n}/{})", all.len());
-    }
-    Ok(())
+    // key-down and key-up must not share one SendInput batch: a zero-hold-time
+    // press never triggers close accelerators (Alt+F4 -> SC_CLOSE) in WinUI
+    // apps, and games sampling held keys miss it too. ~40 ms hold matches a
+    // real keystroke closely enough for every surface we drive.
+    send_inputs(&down, "key down")?;
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    send_inputs(&up, "key up")
 }
 
 pub fn type_text(text: &str) -> Result<()> {
@@ -430,7 +506,8 @@ use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     ChildWindowFromPointEx, CWP_SKIPINVISIBLE, PostMessageW, WM_CHAR, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
 
 /// Find the best child control for message-level typing (EDIT-like), else the window itself.
@@ -574,23 +651,27 @@ pub fn post_key(target: HWND, combo: &KeyCombo) -> Result<()> {
     Ok(())
 }
 
-pub fn post_click(top: HWND, x: i32, y: i32, right: bool, double: bool) -> Result<()> {
+pub fn post_click(top: HWND, x: i32, y: i32, btn: ClickBtn, double: bool) -> Result<()> {
     let (target, client_x, client_y) = child_at_point(top, x, y);
-    let mk: u32 = if right { 0x0002 } else { 0x0001 }; // MK_RBUTTON / MK_LBUTTON
-    let (down, up, dbl) = if right {
-        (WM_RBUTTONDOWN, WM_RBUTTONUP, WM_RBUTTONDOWN)
-    } else {
-        (WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK)
+    let (down, up, dbl, mk, xbtn) = btn.msg();
+    // WM_XBUTTONDOWN carries the 1-based XBUTTON index in the high word of wParam.
+    let wp = |msg_is_x: bool| -> usize {
+        if msg_is_x {
+            ((mk & 0xFFFF) as usize) | (xbtn << 16)
+        } else {
+            mk as usize
+        }
     };
     let lp = ((client_y as isize) << 16) | (client_x as isize & 0xFFFF);
+    let is_x = matches!(btn, ClickBtn::X1 | ClickBtn::X2);
     post(target, WM_MOUSEMOVE, 0, lp, "WM_MOUSEMOVE")?;
-    post(target, down, mk as usize, lp, "button down")?;
-    post(target, up, 0, lp, "button up")?;
+    post(target, down, wp(is_x), lp, "button down")?;
+    post(target, up, wp(is_x), lp, "button up")?;
     if double {
         // The documented double-click sequence is DOWN, UP, DBLCLK, UP. Sending
         // DBLCLK as both downs loses the initial press for controls that care.
-        post(target, dbl, mk as usize, lp, "WM_LBUTTONDBLCLK")?;
-        post(target, up, 0, lp, "button up (double)")?;
+        post(target, dbl, wp(is_x), lp, "button dblclk")?;
+        post(target, up, wp(is_x), lp, "button up (double)")?;
     }
     Ok(())
 }

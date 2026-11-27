@@ -314,8 +314,23 @@ pub fn dispatch(op: SandboxOp) -> Result<i32> {
             cmd_state(&window, depth, no_shot, out, diff, redact, patterns)
         }
         SandboxOp::Shot { window, out } => cmd_shot(&window, &out),
-        SandboxOp::Click { window, index, x, y, shot_id, right, double } => {
-            cmd_click(window, index, x, y, shot_id, right, double)
+        SandboxOp::Click { window, index, x, y, shot_id, right, middle, x1, x2, double } => {
+            let clicks = [right, middle, x1, x2].iter().filter(|b| **b).count();
+            if clicks > 1 {
+                bail!("--right/--middle/--x1/--x2 are mutually exclusive");
+            }
+            let btn = if right {
+                crate::input::ClickBtn::Right
+            } else if middle {
+                crate::input::ClickBtn::Middle
+            } else if x1 {
+                crate::input::ClickBtn::X1
+            } else if x2 {
+                crate::input::ClickBtn::X2
+            } else {
+                crate::input::ClickBtn::Left
+            };
+            cmd_click(window, index, x, y, shot_id, btn, double)
         }
         SandboxOp::Type { text, window, index } => cmd_type(&text, window, index),
         SandboxOp::Key { keys, window, confirm } => cmd_key(&keys, window, confirm),
@@ -729,7 +744,7 @@ pub fn cmd_click(
     x: Option<i32>,
     y: Option<i32>,
     shot_id: Option<String>,
-    right: bool,
+    btn: crate::input::ClickBtn,
     double: bool,
 ) -> Result<i32> {
     let sel = window.clone();
@@ -754,12 +769,12 @@ pub fn cmd_click(
                 // (re-located) rectangle via message-level input, like the user desktop
                 let detail = match crate::target_for_index(info.hwnd, idx)? {
                     crate::ElementTarget::Rid(rid) => {
-                        crate::uia::click_element_background(hwnd, &rid, double, right)?
+                        crate::uia::click_element_background(hwnd, &rid, double, btn)?
                     }
                     crate::ElementTarget::Rect { rect, ctype, name } => {
                         let (cx, cy, via) = crate::locate_rect(hwnd, &rect, &ctype, &name)?;
                         let root = crate::win::root_window(hwnd);
-                        crate::input::post_click(root, cx, cy, right, double)?;
+                        crate::input::post_click(root, cx, cy, btn, double)?;
                         format!("no runtime id; {via}, clicked ({cx},{cy}) via message-level input")
                     }
                 };
@@ -784,7 +799,7 @@ pub fn cmd_click(
                         ));
                     }
                 }
-                crate::input::post_click(HWND(hwnd as *mut _), px, py, right, double)?;
+                crate::input::post_click(HWND(hwnd as *mut _), px, py, btn, double)?;
                 Ok(("ok".into(), format!("clicked ({px},{py}) in '{title}' via message-level input")))
             }
             _ => Ok(("failed".into(), "--index or --x/--y required".into())),
@@ -1280,7 +1295,7 @@ pub fn cmd_wait(sel: &str, gone: bool, timeout_ms: u64, interval_ms: u64) -> Res
 
 fn cmd_clipboard(op: crate::ClipOp) -> Result<i32> {
     match op {
-        crate::ClipOp::Get => {
+        crate::ClipOp::Get { .. } => {
             let text = crate::clipboard_get()?;
             crate::util::print_json(&json!({
                 "schema": "cua-clipboard-v1",
