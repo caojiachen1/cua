@@ -32,7 +32,7 @@ use windows::Win32::Graphics::Gdi::{
     GetTextExtentPoint32W, HALFTONE, SetDIBitsToDevice,
     HBRUSH, HDC, HFONT, HGDIOBJ, HBITMAP, InvalidateRect, IntersectClipRect,
     MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, OUT_DEFAULT_PRECIS,
-    PAINTSTRUCT, SRCCOPY, SaveDC, RestoreDC, PS_SOLID, Polygon,
+    PAINTSTRUCT, SRCCOPY, SaveDC, RestoreDC, PS_SOLID,
     SelectObject, SetBkMode, SetStretchBltMode, SetTextColor, StretchDIBits, TRANSPARENT,
     ScreenToClient, UpdateWindow, SetWindowRgn,
 };
@@ -5464,13 +5464,13 @@ impl ViewerApp {
         if x < content.left || x >= content.right || y < content.top || y >= content.bottom {
             return None;
         }
-        let unit = self.s(1).max(1);
-        let pad = unit.max(2);
+        let unit = self.s(32).max(16);
+        let pad = self.s(1).max(2);
         let rect = RECT {
             left: x - pad,
             top: y - pad,
-            right: x + unit * 12 + pad,
-            bottom: y + unit * 19 + pad,
+            right: x + unit + pad,
+            bottom: y + unit + pad,
         };
         let clipped = intersect(rect, content);
         (clipped.right > clipped.left && clipped.bottom > clipped.top).then_some(clipped)
@@ -5498,32 +5498,29 @@ impl ViewerApp {
         if !intersects(rect, clip) {
             return false;
         }
-        let unit = self.s(1).max(1);
+        let size = self.s(32).max(16);
         let x = point.x;
         let y = point.y;
-        // Classic arrow: hotspot at the top-left, white fill with a black
-        // outline so it stays visible over both light and dark remote content.
-        let points = [
-            POINT { x, y },
-            POINT { x, y: y + unit * 18 },
-            POINT { x: x + unit * 4, y: y + unit * 12 },
-            POINT { x: x + unit * 7, y: y + unit * 19 },
-            POINT { x: x + unit * 9, y: y + unit * 18 },
-            POINT { x: x + unit * 6, y: y + unit * 11 },
-            POINT { x: x + unit * 11, y: y + unit * 11 },
-        ];
+        // Use the native Windows arrow as the locally painted shape. It keeps
+        // the exact proportions and hotspot users expect, while the system
+        // cursor itself stays hidden over the control surface.
         unsafe {
+            let Ok(cursor) = LoadCursorW(None, IDC_ARROW) else {
+                return false;
+            };
             let saved = SaveDC(hdc);
             let _ = IntersectClipRect(hdc, clip.left, clip.top, clip.right, clip.bottom);
-            let brush = CreateSolidBrush(rgb(255, 255, 255));
-            let pen = CreatePen(PS_SOLID, unit.max(1), rgb(0, 0, 0));
-            let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
-            let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
-            let _ = Polygon(hdc, &points);
-            let _ = SelectObject(hdc, old_pen);
-            let _ = SelectObject(hdc, old_brush);
-            let _ = DeleteObject(HGDIOBJ(pen.0));
-            let _ = DeleteObject(HGDIOBJ(brush.0));
+            let _ = DrawIconEx(
+                hdc,
+                x,
+                y,
+                HICON(cursor.0),
+                size,
+                size,
+                0,
+                None,
+                DI_NORMAL,
+            );
             if saved != 0 {
                 let _ = RestoreDC(hdc, saved);
             }
