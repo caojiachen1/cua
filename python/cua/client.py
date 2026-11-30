@@ -24,9 +24,10 @@ PING_TIMEOUT = 2.0
 
 
 class CuaError(RuntimeError):
-    def __init__(self, message: str, code: int | str = 1):
+    def __init__(self, message: str, code: int | str = 1, response: dict | None = None):
         super().__init__(message)
         self.code = code
+        self.response = response or {}
         self.interrupted_by_user = False
 
 
@@ -36,12 +37,24 @@ class _Info:
         self.token = token
 
 
-def _host_file() -> Path:
+def _data_dir() -> Path:
     data = os.environ.get("CUA_DATA_DIR")
     if data:
-        return Path(data) / "python-host.json"
-    root = os.environ.get("LOCALAPPDATA") or str(Path.home())
-    return Path(root) / "cua" / "python-host.json"
+        return Path(data)
+    base = Path(os.environ.get("LOCALAPPDATA") or str(Path.home())) / "cua"
+    cfg_dir = Path(os.environ.get("CUA_CONFIG_DIR") or base)
+    try:
+        cfg = json.loads((cfg_dir / "config.json").read_text(encoding="utf-8"))
+        root = cfg.get("data_root")
+        if isinstance(root, str) and root.strip():
+            return Path(root)
+    except (OSError, ValueError):
+        pass
+    return base
+
+
+def _host_file() -> Path:
+    return _data_dir() / "python-host.json"
 
 
 def _read_info() -> _Info | None:
@@ -205,7 +218,7 @@ class HostClient:
                     code = int(raw_code or 1)
                 except (TypeError, ValueError):
                     code = 1
-            error = CuaError(str(data.get("error") or "cua host error"), code)
+            error = CuaError(str(data.get("error") or "cua host error"), code, data)
             error.interrupted_by_user = bool(data.get("interrupted_by_user"))
             raise error
         return data

@@ -295,6 +295,64 @@ pub fn scroll(x: i32, y: i32, dx: i32, dy: i32) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct DragTiming {
+    pub start_ms: u64,
+    pub press_ms: u64,
+    pub step_ms: u64,
+    pub release_ms: u64,
+}
+
+impl Default for DragTiming {
+    fn default() -> Self {
+        // settle on the start point, hold after press, move between samples,
+        // settle before the drop
+        Self {
+            start_ms: 40,
+            press_ms: 25,
+            step_ms: 8,
+            release_ms: 60,
+        }
+    }
+}
+
+/// Multi-point drag. Every supplied point becomes its own SendInput move:
+/// Windows pointer coalescing is bypassed by the per-point pacing, so a path
+/// through a drag target is not straightened into one jump.
+pub fn drag_path(points: &[(i32, i32)], timing: &DragTiming) -> Result<()> {
+    if points.len() < 2 {
+        bail!("drag-path needs at least 2 points");
+    }
+    if points.len() > 1024 {
+        bail!("drag-path accepts at most 1024 points (got {})", points.len());
+    }
+    check_escape()?;
+    move_to(points[0].0, points[0].1)?;
+    std::thread::sleep(std::time::Duration::from_millis(timing.start_ms));
+    check_escape()?;
+    send_inputs(&[mouse_input(MouseFlags::DOWN_L, 0, 0, 0)], "drag-path button down")?;
+    let finish = |why: Option<anyhow::Error>| -> Result<()> {
+        // Never leave the physical button held after a failed sample.
+        let up = send_inputs(&[mouse_input(MouseFlags::UP_L, 0, 0, 0)], "drag-path button up");
+        match why {
+            Some(e) => Err(e),
+            None => up,
+        }
+    };
+    std::thread::sleep(std::time::Duration::from_millis(timing.press_ms));
+    for p in &points[1..] {
+        if interrupted() {
+            return finish(Some(anyhow::anyhow!("interrupted by user (Esc)")));
+        }
+        if let Err(e) = move_to(p.0, p.1) {
+            return finish(Some(e));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(timing.step_ms));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(timing.release_ms));
+    finish(None)
+}
+
 pub fn drag(x1: i32, y1: i32, x2: i32, y2: i32) -> Result<()> {
     check_escape()?;
     move_to(x1, y1)?;

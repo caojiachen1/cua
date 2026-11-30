@@ -218,6 +218,8 @@ def type(
     index: int | None = None,
     background: bool = False,
     observation_id: str | None = None,
+    paste: bool = False,
+    verify: bool = False,
     **kwargs: Any,
 ) -> dict:
     obs_id = _obs_id(window, hwnd, observation_id)
@@ -228,6 +230,10 @@ def type(
         **_target(window, hwnd, obs),
         **kwargs,
     }
+    if paste:
+        req["paste"] = True
+        if verify:
+            req["verify"] = True
     if index is not None:
         req["index"] = int(index)
         if obs_id:
@@ -551,6 +557,40 @@ def drag(
     started = time.perf_counter()
     response = _host().call("drag", **req)
     _record("drag", {"from": [x1, y1], "to": [x2, y2]}, response, started)
+    return response
+
+
+def drag_path(
+    points: list[tuple[int, int]] | list[list[int]],
+    window: str | None = None,
+    hwnd: int | None = None,
+    start_delay: int = 40,
+    press_delay: int = 25,
+    step_delay: int = 8,
+    release_delay: int = 60,
+    shot_id: str | None = None,
+    **kwargs: Any,
+) -> dict:
+    """Drag through explicit screen points (2-1024), bypassing pointer coalescing."""
+    pts = [[int(x), int(y)] for x, y in points]
+    if len(pts) < 2 or len(pts) > 1024:
+        raise ValueError("drag_path needs 2-1024 points")
+    sid = shot_id or (_last or {}).get("shot_id")
+    if sid is None:
+        raise CuaError("drag_path needs shot_id; call observe()/screenshot() first")
+    req: dict[str, Any] = {
+        "points": pts,
+        "start_delay": int(start_delay),
+        "press_delay": int(press_delay),
+        "step_delay": int(step_delay),
+        "release_delay": int(release_delay),
+        "shot_id": sid,
+        **_target(window, hwnd, _last),
+        **kwargs,
+    }
+    started = time.perf_counter()
+    response = _host().call("drag_path", **req)
+    _record("drag_path", {"points": len(pts)}, response, started)
     return response
 
 

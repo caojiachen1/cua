@@ -156,6 +156,14 @@ Copy-Item "$root\SKILL.md" "$skillDir\SKILL.md" -Force
 $browserSkillDir = Join-Path $env:USERPROFILE ".agents\skills\cua-browser"
 New-Item -ItemType Directory -Force -Path $browserSkillDir | Out-Null
 Copy-Item "$root\browser\SKILL.md" "$browserSkillDir\SKILL.md" -Force
+# Multi-runtime install: the binary carries the same two skills embedded, so
+# the standard agent skill roots get matching copies with version markers.
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = "SilentlyContinue"
+$env:CUA_CLI_HOST_ACTIVE = "1"
+& "$root\bin\cua.exe" skill sync *> $null
+$ErrorActionPreference = $prevEap
+Remove-Item Env:CUA_CLI_HOST_ACTIVE -ErrorAction SilentlyContinue
 # ensure exe on user PATH
 $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
 if ($userPath -notlike "*$root\bin*") {

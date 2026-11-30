@@ -13,7 +13,9 @@ mod control_overlay;
 mod cli_host;
 mod inspector;
 mod control_tip;
+mod doctor;
 mod capture;
+mod capture_helper;
 mod capture_wgc;
 mod edge;
 mod host;
@@ -21,12 +23,17 @@ mod input;
 mod lease;
 mod ocr;
 mod perception;
+mod perm;
 mod pointer;
 mod python_cell;
 mod python_runtime;
 mod rec;
 mod sandbox;
+mod selfupdate;
 mod session;
+mod shot_index;
+mod skills;
+mod startapps;
 mod uia;
 mod util;
 mod win;
@@ -285,9 +292,55 @@ enum PreviewOp {
 }
 
 #[derive(Subcommand)]
+enum SkillOp {
+    /// Write cua + cua-browser SKILL.md into the default agent skill roots
+    Sync {
+        #[arg(long, help = "report what would change without writing")]
+        dry_run: bool,
+        #[arg(long, help = "extra/override skill root (repeatable; disables the default roots)")]
+        root: Vec<String>,
+    },
+    /// Show installed skill versions and drift against this core
+    Status,
+}
+
+#[derive(Subcommand)]
 enum Cmd {
+    /// Install/sync the bundled SKILL.md into local agent runtimes
+    Skill {
+        #[command(subcommand)]
+        op: SkillOp,
+    },
+    /// One-shot health report: daemon, host, browser, UIA, capture, skills
+    Doctor,
+    /// Verify a release archive and replace the installed binaries
+    SelfUpdate {
+        /// manifest JSON (local path or HTTPS): {version,url,sha256}
+        #[arg(long)]
+        manifest: Option<String>,
+        /// local release zip (requires --sha256)
+        #[arg(long, conflicts_with = "manifest")]
+        zip: Option<String>,
+        #[arg(long)]
+        sha256: Option<String>,
+        /// actually stop the daemon and replace files
+        #[arg(long)]
+        yes: bool,
+        /// start the resident executor again after replacing
+        #[arg(long)]
+        restart: bool,
+    },
     /// Health & permission probe (editor check_permissions)
     Check,
+    /// Explain automation permissions: target/foreground/self integrity, elevation, UIAccess
+    Perm {
+        /// window selector (defaults to the foreground window)
+        #[arg(long, conflicts_with = "pid")]
+        window: Option<String>,
+        /// explicit process id instead of a window
+        #[arg(long)]
+        pid: Option<u32>,
+    },
     /// Show or switch the automation policy mode
     Mode {
         /// omit to print the current mode
@@ -301,6 +354,8 @@ enum Cmd {
     Apps {
         #[arg(long)]
         all: bool,
+        #[arg(long, help = "list Start-menu launchable apps (name + AUMID) instead of windows")]
+        launchable: bool,
     },
     /// Window state: UIA tree + screenshot + state_id.
     State {
@@ -443,6 +498,10 @@ enum Cmd {
         replace: bool,
         #[arg(long, help = "press Enter after typing (foreground only)")]
         submit: bool,
+        #[arg(long, help = "paste via clipboard + Ctrl+V instead of per-character input (foreground only; leaves the text on the clipboard)")]
+        paste: bool,
+        #[arg(long, help = "after --paste, read the focused control back through UIA and fail on mismatch; never submits when verification fails")]
+        verify: bool,
         #[arg(long)]
         record: Option<String>,
         #[arg(long)]
@@ -483,6 +542,25 @@ enum Cmd {
         record: Option<String>,
         #[arg(long)]
         sandbox: bool,
+    },
+    /// Drag along an explicit multi-point path (screenshots/gestures that a
+    /// straight interpolation would miss)
+    DragPath {
+        /// JSON points: [[x,y],[x,y],...] or [x,y,x,y,...] (2–1024 points)
+        #[arg(long)]
+        points: String,
+        #[arg(long)]
+        shot_id: Option<String>,
+        #[arg(long, default_value_t = 40)]
+        start_delay: u64,
+        #[arg(long, default_value_t = 25)]
+        press_delay: u64,
+        #[arg(long, default_value_t = 8)]
+        step_delay: u64,
+        #[arg(long, default_value_t = 60)]
+        release_delay: u64,
+        #[arg(long)]
+        record: Option<String>,
     },
     /// Drag from (x1,y1) to (x2,y2) with real input
     Drag {
@@ -713,10 +791,14 @@ enum Cmd {
         #[command(subcommand)]
         op: ClipOp,
     },
-    /// Launch an executable (desktop launch_app / editor launch_app)
+    /// Launch an executable or a Start-menu app by AUMID
     Launch {
+        /// executable path or bare command (mutually exclusive with --aumid)
         #[arg(long)]
-        exe: String,
+        exe: Option<String>,
+        /// packaged-app AUMID, or a Start-menu name resolved against Get-StartApps
+        #[arg(long, conflicts_with = "exe")]
+        aumid: Option<String>,
         #[arg(long, allow_hyphen_values = true)]
         args: Option<String>,
         #[arg(long, help = "working directory for the new process")]
@@ -1345,6 +1427,13 @@ enum SandboxOp {
 
 fn main() {
     win::dpi_aware();
+    if std::env::args().nth(1).as_deref() == Some("__capture-helper") {
+        let code = capture_helper::serve().unwrap_or_else(|e| {
+            eprintln!("capture helper: {e:#}");
+            1
+        });
+        std::process::exit(code);
+    }
     // The settings app's 推理设备 choice (config `det_backend`) becomes the
     // process-wide detector preference. An explicit CUA_DET_BACKEND in the
     // environment still wins — this only fills it in when unset.
@@ -1480,9 +1569,34 @@ fn dispatch(cmd: Cmd) -> i32 {
             eprintln!("warning: cua full mode is active — the application deny list is NOT enforced");
         }
         match cmd {
+            Cmd::Skill { op } => match op {
+                SkillOp::Sync { dry_run, root } => {
+                    let roots: Vec<std::path::PathBuf> = if root.is_empty() {
+                        skills::default_roots()
+                    } else {
+                        root.into_iter().map(std::path::PathBuf::from).collect()
+                    };
+                    let report = skills::sync(&roots, dry_run)?;
+                    util::print_json(&report);
+                    Ok(0)
+                }
+                SkillOp::Status => {
+                    util::print_json(&skills::status());
+                    Ok(0)
+                }
+            },
+            Cmd::Doctor => {
+                let report = doctor::run()?;
+                util::print_json(&report);
+                Ok(if report["ok"].as_bool() == Some(true) { 0 } else { 1 })
+            }
+            Cmd::SelfUpdate { manifest, zip, sha256, yes, restart } => {
+                selfupdate::run(manifest.as_deref(), zip.as_deref(), sha256.as_deref(), yes, restart)
+            }
             Cmd::Check => cmd_check(),
+            Cmd::Perm { window, pid } => cmd_perm(window, pid),
             Cmd::Mode { mode, confirm } => cmd_mode(mode, confirm),
-            Cmd::Apps { all } => cmd_apps(all),
+            Cmd::Apps { all, launchable } => cmd_apps(all, launchable),
             Cmd::State { window, depth, no_shot, out, diff, redact, patterns, raw, perception, detail, ocr_profile, deadline_ms, stream } => {
                 // The settings app's 视觉布局检测 switch supplies the default:
                 // when it is on, a plain `cua state` also runs the visual
@@ -1550,8 +1664,8 @@ fn dispatch(cmd: Cmd) -> i32 {
                 };
                 cmd_click(window, index, x, y, x_pct, y_pct, shot_id, btn, double, &strategy, background, delivery, consume_shot, record, sandbox)
             }
-            Cmd::Type { text, window, index, background, replace, submit, record, sandbox } => {
-                cmd_type(&text, window, index, background, replace, submit, record, sandbox)
+            Cmd::Type { text, window, index, background, replace, submit, paste, verify, record, sandbox } => {
+                cmd_type(&text, window, index, background, replace, submit, paste, verify, record, sandbox)
             }
             Cmd::Key { keys, window, confirm, background, record, sandbox } => {
                 cmd_key(&keys, window, confirm, background, record, sandbox)
@@ -1561,6 +1675,9 @@ fn dispatch(cmd: Cmd) -> i32 {
             }
             Cmd::Drag { x1, y1, x2, y2, shot_id, background, record, sandbox } => {
                 cmd_drag(x1, y1, x2, y2, shot_id, background, record, sandbox)
+            }
+            Cmd::DragPath { points, shot_id, start_delay, press_delay, step_delay, release_delay, record } => {
+                cmd_drag_path(&points, shot_id, start_delay, press_delay, step_delay, release_delay, record)
             }
             Cmd::SetValue { window, index, value, clear, record, sandbox } => {
                 let v = if clear {
@@ -1605,8 +1722,12 @@ fn dispatch(cmd: Cmd) -> i32 {
                 cmd_scroll_item(&window, index, align_top, record, sandbox)
             }
             Cmd::Clipboard { op } => cmd_clipboard(op),
-            Cmd::Launch { exe, args, cwd, no_clean_env, foreground, minimized, record, sandbox } => {
-                cmd_launch(&exe, args, cwd, !no_clean_env, !foreground, minimized, record, sandbox)
+            Cmd::Launch { exe, aumid, args, cwd, no_clean_env, foreground, minimized, record, sandbox } => {
+                match (exe, aumid) {
+                    (Some(exe), None) => cmd_launch(&exe, args, cwd, !no_clean_env, !foreground, minimized, record, sandbox),
+                    (None, Some(aumid)) => cmd_launch_aumid(&aumid, args, !foreground, record, sandbox),
+                    _ => bail!("pass exactly one of --exe or --aumid"),
+                }
             }
             Cmd::Open { name, foreground, record } => cmd_open(&name, !foreground, record),
             Cmd::Activate { window, record } => cmd_window_op(&window, "activate", record, false),
@@ -1938,7 +2059,16 @@ where
                     match f(&t) {
                         Ok(result) => {
                             let r = result.into();
-                            let outcome = ActionOutcome::ok(r.detail.clone(), r.state_id.clone());
+                            let outcome = ActionOutcome {
+                                status: if r.failed {
+                                    action::OutcomeStatus::Failed
+                                } else {
+                                    action::OutcomeStatus::Ok
+                                },
+                                dispatched: r.dispatched.unwrap_or(!r.failed),
+                                detail: r.detail.clone(),
+                                state_id: r.state_id.clone(),
+                            };
                             report = Some(r);
                             (tj, outcome)
                         }
@@ -1986,6 +2116,16 @@ where
         .as_ref()
         .and_then(|r| r.suggestion.clone())
         .or_else(|| report.as_ref().and_then(|r| r.suggestion.clone()));
+    if let Some(r) = report.as_ref() {
+        for (k, v) in &r.extra {
+            receipt.extra.insert(k.clone(), v.clone());
+        }
+    }
+    if let Some(r) = refusal.as_ref() {
+        for (k, v) in &r.extra {
+            receipt.extra.insert(k.clone(), v.clone());
+        }
+    }
     outcome.apply(&mut receipt);
     // A physical Esc during a real-input sequence stops the remaining steps.
     // The status stays failed (part of the gesture may have landed), but the
@@ -1999,6 +2139,23 @@ where
     // are cua's own stable wording, so this is mapping rather than guessing.
     if receipt.status != "ok" && receipt.suggestion.is_none() {
         receipt.suggestion = default_suggestion(receipt.detail.as_deref().unwrap_or(""));
+    }
+    // A failed action often means Windows refused cross-integrity UIA or input.
+    // Record the target/foreground/self permission facts so the caller can fix
+    // the cause instead of retrying blind, and make the fix the suggestion.
+    if receipt.status != "ok" && !receipt.interrupted_by_user {
+        if let Some(ctx) = perm::context_for_target(&receipt.target) {
+            let reason = ctx["diagnosis"].as_str().unwrap_or("ok").to_string();
+            if reason != "ok" {
+                receipt.suggestion = Some(
+                    ctx["advice"]
+                        .as_str()
+                        .unwrap_or("check cua perm for the target's integrity level")
+                        .to_string(),
+                );
+            }
+            receipt.extra.insert("permission_context".into(), ctx);
+        }
     }
     if receipt.status == "ok" && req.consume_shot {
         util::consume_last_state();
@@ -2146,7 +2303,42 @@ fn cmd_check() -> Result<i32> {
     Ok(0)
 }
 
-fn cmd_apps(all: bool) -> Result<i32> {
+fn cmd_perm(window: Option<String>, pid: Option<u32>) -> Result<i32> {
+    let (target_pid, target_window) = if let Some(p) = pid {
+        (p, Value::Null)
+    } else {
+        let t = match &window {
+            Some(sel) => resolve_target(sel)?,
+            None => {
+                let h = win::foreground_hwnd();
+                let info = win::snapshot_window(h).ok_or_else(|| anyhow!("no foreground window"))?;
+                Target { info, hwnd: h }
+            }
+        };
+        (t.info.pid, target_json(&t))
+    };
+    let executor_pid = crate::cli_host::resident_pid().unwrap_or_else(std::process::id);
+    let mut out = perm::context_with_self(target_pid, executor_pid);
+    out["schema"] = json!("cua-permission-v1");
+    if !target_window.is_null() {
+        out["window"] = target_window;
+    }
+    out["elevated"] = out["self"]["elevated"].clone();
+    out["cli_elevated"] = json!(win::is_elevated());
+    util::print_json(&out);
+    Ok(if out["diagnosis"].as_str() == Some("ok") { 0 } else { 3 })
+}
+
+fn cmd_apps(all: bool, launchable: bool) -> Result<i32> {
+    if launchable {
+        let apps = startapps::list()?;
+        util::print_json(&json!({
+            "schema": "cua-apps-v1",
+            "launchable": apps,
+            "count": apps.len(),
+        }));
+        return Ok(0);
+    }
     let wins = win::list_windows(all);
     let fg = win::foreground_hwnd();
     let fg_info = win::snapshot_window(fg);
@@ -2363,7 +2555,13 @@ fn cmd_state(
         match shot {
             Ok(s) => {
                 capture::save_png(&s, &path)?;
-                Some(json!({"path": path.to_string_lossy(), "width": s.width, "height": s.height, "rendered": s.rendered, "status": s.status, "source": s.source}))
+                let mut sj = json!({"path": path.to_string_lossy(), "width": s.width, "height": s.height, "rendered": s.rendered, "status": s.status, "source": s.source, "capture_route": if crate::capture_helper::last_used_helper() { "helper" } else { "inproc" }});
+                if let Some(o) = crate::shot_index::fresh(&state_id, &path.to_string_lossy(), "window").as_object() {
+                    for (k, val) in o {
+                        sj[k] = val.clone();
+                    }
+                }
+                Some(sj)
             }
             Err(e) => Some(json!({"error": format!("{e:#}")})),
         }
@@ -2418,7 +2616,20 @@ fn cmd_shot(window: Option<String>, screen: bool, out: &str) -> Result<i32> {
         "rendered": shot.rendered,
         "status": shot.status,
         "source": shot.source,
+        "capture_route": if screen { "inproc" } else if crate::capture_helper::last_used_helper() { "helper" } else { "inproc" },
     });
+    let mut v = v;
+    if let Some(o) = crate::shot_index::fresh(
+        &state_id,
+        &path.to_string_lossy(),
+        if screen { "screen" } else { "window" },
+    )
+    .as_object()
+    {
+        for (k, val) in o {
+            v[k] = val.clone();
+        }
+    }
     util::print_json(&v);
     Ok(0)
 }
@@ -3414,12 +3625,23 @@ fn cmd_type(
     background: bool,
     replace: bool,
     submit: bool,
+    paste: bool,
+    verify: bool,
     record: Option<String>,
     sandbox: bool,
 ) -> Result<i32> {
     if sandbox {
+        if paste || verify {
+            bail!("--paste/--verify are not available in the sandbox (no shared clipboard/focused UIA)");
+        }
         let code = sandbox::cmd_type(&text, window, index)?;
         return sandbox_recorded(code, "type", &record);
+    }
+    if verify && !paste {
+        bail!("--verify only applies to --paste (per-character typing has no atomic readback point)");
+    }
+    if paste && background {
+        bail!("--paste delivers a real Ctrl+V and needs the foreground; drop --background");
     }
     let argv = record_argv(&record);
     let text = text.to_string();
@@ -3444,7 +3666,7 @@ fn cmd_type(
             }
         },
         |cfg, t| safety_gate(cfg, t),
-        |t| {
+        |t| -> Result<ActionReport> {
             if mode.is_background() {
                 let root = win::root_window(t.hwnd);
                 match index {
@@ -3461,7 +3683,8 @@ fn cmd_type(
                         return Ok((
                             format!("typed {n} units into element {idx} via message-level input (background; focus untouched)"),
                             None,
-                        ));
+                        )
+                            .into());
                     }
                     None => {
                         let target = input::find_input_target(root);
@@ -3469,7 +3692,8 @@ fn cmd_type(
                         return Ok((
                             format!("typed {n} units via message-level input (background; focus untouched)"),
                             None,
-                        ));
+                        )
+                            .into());
                     }
                 }
             }
@@ -3485,6 +3709,65 @@ fn cmd_type(
                 input::press_combo(&select_all)?;
                 std::thread::sleep(std::time::Duration::from_millis(30));
             }
+            if paste {
+                clipboard_set(&text)?;
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                let paste_combo = input::parse_combo("ctrl+v")?;
+                input::press_combo(&paste_combo)?;
+                // Give the target's paste handler time to update its UIA value.
+                std::thread::sleep(std::time::Duration::from_millis(160));
+                if input::escape_down() {
+                    bail!("user pressed Esc during paste; stopped before submit/verification");
+                }
+                let chars = text.chars().count();
+                if verify {
+                    let check = paste_readback(&text, t.info.pid);
+                    let matched = check["match"].as_bool().unwrap_or(false);
+                    if !matched {
+                        return Ok(ActionReport::new(
+                            format!("pasted {chars} chars via clipboard but readback did not match; clipboard still holds the text"),
+                            None,
+                        )
+                        .with_route("send_input")
+                        .with_extra("paste_verify", check)
+                        .failed_after_dispatch(
+                            "paste_verify_failed",
+                            "readback mismatch — Enter was NOT sent; check focus/clipboard contents, or drop --verify and inspect with get-value",
+                        ));
+                    }
+                    if submit {
+                        std::thread::sleep(std::time::Duration::from_millis(30));
+                        let enter = input::parse_combo("enter")?;
+                        input::press_combo(&enter)?;
+                    }
+                    let method = check["method"].as_str().unwrap_or("uia");
+                    return Ok(ActionReport::new(
+                        format!(
+                            "pasted {chars} chars via clipboard (Ctrl+V), verified via {method}{}; clipboard still holds the text",
+                            if submit { ", submitted" } else { "" }
+                        ),
+                        None,
+                    )
+                    .with_route("send_input")
+                    .with_effect("verified")
+                    .with_extra("paste_verify", check));
+                }
+                if submit {
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    let enter = input::parse_combo("enter")?;
+                    input::press_combo(&enter)?;
+                }
+                return Ok(ActionReport::new(
+                    format!(
+                        "pasted {chars} chars via clipboard (Ctrl+V){}; clipboard still holds the text",
+                        if submit { ", submitted" } else { "" }
+                    ),
+                    None,
+                )
+                .with_route("send_input")
+                .with_effect("unverifiable")
+                .with_extra("paste_verify", json!({"requested": false})));
+            }
             input::type_text(&text)?;
             if submit {
                 std::thread::sleep(std::time::Duration::from_millis(30));
@@ -3497,9 +3780,53 @@ fn cmd_type(
                 (false, true) => " (submitted)",
                 (false, false) => "",
             };
-            Ok((format!("typed {} chars{how}", text.chars().count()), None))
+            Ok((format!("typed {} chars{how}", text.chars().count()), None).into())
         },
     )
+}
+
+fn normalize_newlines(s: &str) -> String {
+    s.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// Compare the text a paste intended with what the focused control reports.
+/// Controls that rewrite line endings are matched after normalization; a
+/// different process owning the focus is called out instead of blamed on paste.
+fn paste_readback(expected: &str, target_pid: u32) -> Value {
+    match uia::focused_value(200_000) {
+        Ok((pid, ctype, method, actual)) => {
+            if pid != target_pid {
+                return json!({
+                    "requested": true,
+                    "match": false,
+                    "reason": "focus_elsewhere",
+                    "focused_pid": pid,
+                    "target_pid": target_pid,
+                    "method": method,
+                    "control_type": ctype,
+                });
+            }
+            let e = normalize_newlines(expected);
+            let a = normalize_newlines(&actual);
+            let exact = e == a;
+            let trailing_ok = !exact && e.trim_end_matches('\n') == a.trim_end_matches('\n');
+            json!({
+                "requested": true,
+                "match": exact || trailing_ok,
+                "normalized_trailing_newline": trailing_ok && !exact,
+                "method": method,
+                "control_type": ctype,
+                "expected_chars": e.chars().count(),
+                "actual_chars": a.chars().count(),
+            })
+        }
+        Err(e) => json!({
+            "requested": true,
+            "match": false,
+            "reason": "unreadable",
+            "error": e.to_string(),
+        }),
+    }
 }
 
 fn cmd_key(
@@ -3573,6 +3900,55 @@ fn cmd_key(
     )
 }
 
+fn scroll_probe(hwnd: windows::Win32::Foundation::HWND) -> (Option<String>, Option<(f64, f64)>) {
+    let frame = crate::capture::shot_window(hwnd, false)
+        .ok()
+        .map(|s| util::frame_fingerprint(&s));
+    let offsets = uia::scroll_offsets(hwnd);
+    (frame, offsets)
+}
+
+fn scroll_evidence(
+    before: &(Option<String>, Option<(f64, f64)>),
+    after: &(Option<String>, Option<(f64, f64)>),
+) -> Value {
+    let frame_changed = match (&before.0, &after.0) {
+        (Some(a), Some(b)) => Some(a != b),
+        _ => None,
+    };
+    let delta = match (before.1, after.1) {
+        (Some((h1, v1)), Some((h2, v2))) => Some(json!({
+            "h": h2 - h1,
+            "v": v2 - v1,
+        })),
+        _ => None,
+    };
+    let uia_moved = delta
+        .as_ref()
+        .map(|d| {
+            d["h"].as_f64().unwrap_or(0.0).abs() > 0.01
+                || d["v"].as_f64().unwrap_or(0.0).abs() > 0.01
+        });
+    let moved = match (frame_changed, uia_moved) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), Some(false)) => Some(false),
+        (Some(false), None) | (None, Some(false)) => Some(false),
+        _ => None,
+    };
+    let evidence = match (frame_changed.is_some(), uia_moved.is_some()) {
+        (true, true) => "frame+uia",
+        (true, false) => "frame",
+        (false, true) => "uia",
+        _ => "none",
+    };
+    json!({
+        "moved": moved,
+        "evidence": evidence,
+        "frame_changed": frame_changed,
+        "uia_delta": delta,
+    })
+}
+
 fn cmd_scroll(
     dx: i32,
     dy: i32,
@@ -3629,13 +4005,19 @@ fn cmd_scroll(
                     (r[0] + r[2] / 2, r[1] + r[3] / 2)
                 }
             };
+            let before = scroll_probe(t.hwnd);
             if mode.is_background() {
                 let root = win::root_window(t.hwnd);
                 input::post_scroll(root, px, py, dx, dy)?;
-                return Ok((
+                std::thread::sleep(std::time::Duration::from_millis(140));
+                let ev = scroll_evidence(&before, &scroll_probe(t.hwnd));
+                let moved = ev["moved"].as_bool() == Some(true);
+                return Ok(ActionReport::new(
                     format!("scrolled dx={dx} dy={dy} at ({px},{py}) via message-level input (background; focus untouched)"),
                     None,
-                ));
+                )
+                .with_effect(if moved { "verified" } else { "unverifiable" })
+                .with_extra("scroll_evidence", ev));
             }
             // best effort: wheel messages follow the pointer on Win10+, so raising is
             // only needed for "scroll inactive windows = off"; never fail the scroll on it
@@ -3644,7 +4026,12 @@ fn cmd_scroll(
             }
             win::ensure_point_hits(t.hwnd, px, py)?;
             input::scroll(px, py, dx, dy)?;
-            Ok((format!("scrolled dx={dx} dy={dy} at ({px},{py})"), None))
+            std::thread::sleep(std::time::Duration::from_millis(140));
+            let ev = scroll_evidence(&before, &scroll_probe(t.hwnd));
+            let moved = ev["moved"].as_bool() == Some(true);
+            Ok(ActionReport::new(format!("scrolled dx={dx} dy={dy} at ({px},{py})"), None)
+                .with_effect(if moved { "verified" } else { "unverifiable" })
+                .with_extra("scroll_evidence", ev))
         },
     )
 }
@@ -3703,6 +4090,85 @@ fn cmd_drag(x1: i32, y1: i32, x2: i32, y2: i32, shot_id: Option<String>, backgro
             }
             input::drag(x1, y1, x2, y2)?;
             Ok((format!("dragged ({x1},{y1})->({x2},{y2})"), Some(util::new_state_id())))
+        },
+    )
+}
+
+fn parse_points(raw: &str) -> Result<Vec<(i32, i32)>> {
+    let v: Value = serde_json::from_str(raw).map_err(|e| anyhow!("--points must be JSON: {e}"))?;
+    let arr = v.as_array().ok_or_else(|| anyhow!("--points must be a JSON array"))?;
+    let mut pts = Vec::new();
+    if arr.iter().all(Value::is_array) {
+        for p in arr {
+            let pair = p.as_array().filter(|a| a.len() == 2).ok_or_else(|| {
+                anyhow!("each point must be [x,y]; got {p}")
+            })?;
+            let x = pair[0].as_i64().ok_or_else(|| anyhow!("point x is not an integer"))? as i32;
+            let y = pair[1].as_i64().ok_or_else(|| anyhow!("point y is not an integer"))? as i32;
+            pts.push((x, y));
+        }
+    } else {
+        let nums: Vec<i64> = arr
+            .iter()
+            .map(|n| n.as_i64().ok_or_else(|| anyhow!("flat point list contains a non-integer")))
+            .collect::<Result<_>>()?;
+        if nums.len() % 2 != 0 {
+            bail!("flat point list needs an even number of coordinates");
+        }
+        for c in nums.chunks(2) {
+            pts.push((c[0] as i32, c[1] as i32));
+        }
+    }
+    if pts.len() < 2 {
+        bail!("drag-path needs at least 2 points (got {})", pts.len());
+    }
+    if pts.len() > 1024 {
+        bail!("drag-path accepts at most 1024 points (got {})", pts.len());
+    }
+    Ok(pts)
+}
+
+fn cmd_drag_path(
+    points: &str,
+    shot_id: Option<String>,
+    start_delay: u64,
+    press_delay: u64,
+    step_delay: u64,
+    release_delay: u64,
+    record: Option<String>,
+) -> Result<i32> {
+    let pts = parse_points(points)?;
+    let argv = record_argv(&record);
+    let timing = input::DragTiming {
+        start_ms: start_delay,
+        press_ms: press_delay,
+        step_ms: step_delay,
+        release_ms: release_delay,
+    };
+    guarded_action_req(
+        ActionRequest::new("drag-path", argv, &record, InputMode::Auto),
+        || {
+            let h = window_from_point(pts[0].0, pts[0].1)?;
+            let info = win::snapshot_window(h).ok_or_else(|| anyhow!("cannot snapshot window"))?;
+            Ok(Target { info, hwnd: h })
+        },
+        |cfg, t| {
+            safety_gate(cfg, t)?;
+            require_shot_id(cfg, &shot_id, t)
+        },
+        |_t| {
+            input::drag_path(&pts, &timing)?;
+            Ok((
+                format!(
+                    "dragged through {} points from ({},{}) to ({},{})",
+                    pts.len(),
+                    pts[0].0,
+                    pts[0].1,
+                    pts[pts.len() - 1].0,
+                    pts[pts.len() - 1].1
+                ),
+                Some(util::new_state_id()),
+            ))
         },
     )
 }
@@ -4194,6 +4660,121 @@ pub fn clipboard_set(text: &str) -> Result<()> {
         let _ = CloseClipboard();
         result
     }
+}
+
+fn cmd_launch_aumid(
+    query: &str,
+    args: Option<String>,
+    background: bool,
+    record: Option<String>,
+    sandbox: bool,
+) -> Result<i32> {
+    if sandbox {
+        bail!("--aumid launches through the shell in the interactive session; it is not available in the sandbox");
+    }
+    let resolved = startapps::resolve(query)?;
+    let app = &resolved["match"];
+    if app.is_null() {
+        let candidates = resolved["candidates"].clone();
+        let empty = candidates.as_array().map(|a| a.is_empty()).unwrap_or(true);
+        let mut r = Receipt::new("launch").refused(
+            json!({"aumid": query}),
+            if empty {
+                "no Start-menu app matches that name or AUMID"
+            } else {
+                "more than one Start-menu app matches; refusing to guess"
+            },
+        );
+        r.code = Some(if empty { "app_not_found" } else { "ambiguous_aumid" }.into());
+        r.suggestion = Some(if empty {
+            "run `cua apps --launchable` and pass --aumid with the exact AppID".into()
+        } else {
+            "run `cua apps --launchable`, then pass --aumid with one exact AppID from the candidates".into()
+        });
+        r.extra.insert("candidates".into(), candidates);
+        r.print();
+        return Ok(r.exit_code());
+    }
+    let aumid = app["aumid"].as_str().unwrap_or("").to_string();
+    let name = app["name"].as_str().unwrap_or("").to_string();
+    if !aumid.contains('!') {
+        let mut r = Receipt::new("launch").refused(
+            json!({"aumid": aumid, "name": name}),
+            "this Start-menu entry is a desktop app, not a packaged AUMID",
+        );
+        r.code = Some("not_packaged".into());
+        r.suggestion = Some(format!(
+            "launch it as an executable instead: cua launch --exe \"{}\"",
+            aumid
+        ));
+        r.print();
+        return Ok(r.exit_code());
+    }
+    let argv = record_argv(&record);
+    let aumid2 = aumid.clone();
+    let name2 = name.clone();
+    guarded_action(
+        "launch",
+        argv,
+        &record,
+        || {
+            Ok(Target {
+                info: WinInfo {
+                    hwnd: 0,
+                    title: name2.clone(),
+                    class: String::new(),
+                    pid: 0,
+                    process: aumid2.clone(),
+                    visible: false,
+                    minimized: false,
+                    maximized: false,
+                    foreground: false,
+                    rect: [0, 0, 0, 0],
+                    desktop_area: false,
+                },
+                hwnd: windows::Win32::Foundation::HWND::default(),
+            })
+        },
+        |cfg, t| {
+            // An AUMID is not an executable path, so also test the display name
+            // and a substring pass: packaged terminals and shells must not slip
+            // past a deny token just because their AppID is opaque.
+            let probes = [t.info.process.as_str(), t.info.title.as_str()];
+            for probe in probes {
+                if let Some(d) = util::denied_token(cfg, probe) {
+                    return Err(format!(
+                        "refused by safety policy: launching '{}' matches the deny token '{d}'",
+                        t.info.title
+                    ));
+                }
+            }
+            if !cfg.full_mode {
+                let hay = format!("{} {}", t.info.process, t.info.title).to_ascii_lowercase();
+                if let Some(d) = cfg
+                    .deny_processes
+                    .iter()
+                    .find(|d| hay.contains(&d.to_ascii_lowercase()))
+                {
+                    return Err(format!(
+                        "refused by safety policy: launching '{}' matches the deny token '{d}'",
+                        t.info.title
+                    ));
+                }
+            }
+            if let Some(reason) = crate::edge::child_launch_guard(&t.info.process) {
+                return Err(reason);
+            }
+            Ok(())
+        },
+        |_t| {
+            let pid = startapps::activate(&aumid, args.as_deref())?;
+            let mut detail = format!("launched '{name}' via AUMID {aumid} (pid {pid})");
+            if background {
+                detail.push_str("; packaged-app activation brings its window up — background was not honoured");
+            }
+            Ok((detail, None))
+        },
+    )
 }
 
 fn cmd_launch(

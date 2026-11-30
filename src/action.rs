@@ -144,6 +144,14 @@ pub struct ActionReport {
     pub effect: Option<String>,
     pub code: Option<String>,
     pub suggestion: Option<String>,
+    /// Set when the action dispatched but its postcondition check failed. The
+    /// receipt stays `failed` while keeping the evidence extras.
+    pub failed: bool,
+    /// Override the dispatch flag (a paste that landed but failed readback did
+    /// dispatch real input).
+    pub dispatched: Option<bool>,
+    /// Extra top-level receipt fields this action can justify with evidence.
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl ActionReport {
@@ -169,6 +177,22 @@ impl ActionReport {
         self.effect = Some(effect.to_string());
         self
     }
+
+    pub fn with_extra(mut self, key: &str, value: serde_json::Value) -> Self {
+        self.extra.insert(key.to_string(), value);
+        self
+    }
+
+    /// Dispatch happened, postcondition did not hold: failed status, real
+    /// dispatch flag, and the evidence fields the caller needs to recover.
+    pub fn failed_after_dispatch(mut self, code: &str, suggestion: &str) -> Self {
+        self.failed = true;
+        self.dispatched = Some(true);
+        self.code = Some(code.to_string());
+        self.suggestion = Some(suggestion.to_string());
+        self.effect = Some("unverifiable".into());
+        self
+    }
 }
 
 impl From<(String, Option<String>)> for ActionReport {
@@ -186,6 +210,7 @@ pub struct ActionRefusal {
     pub code: String,
     pub suggestion: Option<String>,
     pub route: Option<String>,
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl ActionRefusal {
@@ -195,7 +220,13 @@ impl ActionRefusal {
             code: code.into(),
             suggestion: None,
             route: None,
+            extra: serde_json::Map::new(),
         }
+    }
+
+    pub fn with_extra(mut self, key: &str, value: serde_json::Value) -> Self {
+        self.extra.insert(key.to_string(), value);
+        self
     }
 
     pub fn with_suggestion(mut self, suggestion: impl Into<String>) -> Self {

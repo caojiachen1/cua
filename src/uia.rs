@@ -6,9 +6,9 @@ use std::sync::OnceLock;
 use uiautomation::controls::ControlType;
 use uiautomation::patterns::{
     UIExpandCollapsePattern, UIGridPattern, UIInvokePattern, UILegacyIAccessiblePattern,
-    UIItemContainerPattern, UIRangeValuePattern, UIScrollItemPattern, UISelectionItemPattern,
-    UITableItemPattern, UITablePattern, UITextPattern, UITogglePattern, UITransformPattern,
-    UIValuePattern, UIVirtualizedItemPattern,
+    UIItemContainerPattern, UIRangeValuePattern, UIScrollItemPattern, UIScrollPattern,
+    UISelectionItemPattern, UITableItemPattern, UITablePattern, UITextPattern, UITogglePattern,
+    UITransformPattern, UIValuePattern, UIVirtualizedItemPattern,
 };
 use uiautomation::types::{ExpandCollapseState, Handle, Rect, ToggleState, TreeScope, UIProperty};
 use uiautomation::variants::Variant;
@@ -1674,6 +1674,67 @@ pub fn expanded_of_element(hwnd: HWND, rid: &[i32]) -> Result<String> {
 pub fn enabled_of_element(hwnd: HWND, rid: &[i32]) -> Result<bool> {
     let el = find_by_rid(hwnd, rid)?;
     Ok(el.is_enabled()?)
+}
+
+/// Read the focused element's value for paste verification. Tries
+/// ValuePattern, then LegacyIAccessible, then TextPattern. Returns the owning
+/// process id, control type, method and text.
+pub fn focused_value(max_chars: usize) -> Result<(u32, String, String, String)> {
+    let a = automation()?;
+    let el = a
+        .get_focused_element()
+        .map_err(|e| anyhow!("no focused element: {e}"))?;
+    let pid = el.get_process_id().unwrap_or(0) as u32;
+    let ctype = el.get_control_type().map(type_name).unwrap_or_default();
+    if let Ok(p) = el.get_pattern::<UIValuePattern>() {
+        return Ok((pid, ctype, "value".into(), p.get_value()?));
+    }
+    if let Ok(p) = el.get_pattern::<UILegacyIAccessiblePattern>() {
+        return Ok((pid, ctype, "legacy".into(), p.get_value()?));
+    }
+    if let Ok(p) = el.get_pattern::<UITextPattern>() {
+        let range = p
+            .get_document_range()
+            .map_err(|e| anyhow!("document range: {e}"))?;
+        let max = max_chars.clamp(1, 1_000_000);
+        let raw = range
+            .get_text((max as i32).saturating_add(1))
+            .map_err(|e| anyhow!("get_text: {e}"))?;
+        return Ok((
+            pid,
+            ctype,
+            "text".into(),
+            raw.chars().take(max).collect::<String>(),
+        ));
+    }
+    bail!("focused element exposes no readable value (Value/Legacy/Text)")
+}
+
+/// Scroll position of the first control that exposes ScrollPattern. `-1.0`
+/// means "not scrollable in that direction"; both -1 means no usable signal.
+pub fn scroll_offsets(hwnd: HWND) -> Option<(f64, f64)> {
+    let a = automation().ok()?;
+    let cond = a.create_true_condition().ok()?;
+    let root = a.element_from_handle(Handle::from(hwnd.0 as isize)).ok()?;
+    let mut queue = vec![root];
+    let mut visited = 0;
+    while let Some(el) = queue.pop() {
+        visited += 1;
+        if visited > 600 {
+            break;
+        }
+        if let Ok(p) = el.get_pattern::<UIScrollPattern>() {
+            let h = p.get_horizontal_scroll_percent().unwrap_or(-1.0);
+            let v = p.get_vertical_scroll_percent().unwrap_or(-1.0);
+            if h >= 0.0 || v >= 0.0 {
+                return Some((h, v));
+            }
+        }
+        if let Ok(children) = el.find_all(TreeScope::Children, &cond) {
+            queue.extend(children);
+        }
+    }
+    None
 }
 
 /// Read a bounded TextPattern document range. Returns (text, truncated).

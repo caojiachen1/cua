@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -89,6 +90,8 @@ pub(crate) enum DaemonOp {
     Status,
     /// Ask the resident CLI host to exit.
     Stop,
+    /// Restart the resident CLI host elevated through the UAC consent prompt.
+    Elevate,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -107,6 +110,12 @@ fn metadata_path() -> PathBuf {
 fn read_info() -> Option<HostInfo> {
     let raw = std::fs::read(metadata_path()).ok()?;
     serde_json::from_slice(&raw).ok()
+}
+
+/// PID of the live resident executor, if one is advertised. Used by diagnostics
+/// that must report the integrity of the process that actually performs actions.
+pub(crate) fn resident_pid() -> Option<u32> {
+    read_info().and_then(|i| pid_alive(i.pid).then_some(i.pid))
 }
 
 fn write_info(info: &HostInfo) -> Result<()> {
@@ -606,6 +615,13 @@ fn status() -> Result<i32> {
         "pid": info.as_ref().map(|i| i.pid),
         "pipe": info.as_ref().map(|i| i.pipe.clone()),
         "started": info.as_ref().map(|i| i.started.clone()),
+        "elevated": info
+            .as_ref()
+            .filter(|i| running)
+            .map(|i| crate::perm::process(i.pid)["elevated"].clone())
+            .unwrap_or(Value::Null),
+        "version": env!("CARGO_PKG_VERSION"),
+        "skills": crate::skills::status(),
     }));
     Ok(if running { 0 } else { 1 })
 }
@@ -638,12 +654,139 @@ fn stop() -> Result<i32> {
     }
 }
 
+/// Stop the current unelevated host, then re-launch the same executable with
+/// `daemon serve` through ShellExecuteExW("runas"). The new host advertises its
+/// own pipe/token in cli-host.json; the next ordinary command reconnects to it,
+/// so no caller-side session state needs migrating. The browser bridge is a
+/// separate process and keeps running at its own integrity level.
+fn elevate() -> Result<i32> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED};
+    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+    use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+    if let Some(info) = read_info() {
+        if pid_alive(info.pid)
+            && crate::perm::process(info.pid)["elevated"].as_bool() == Some(true)
+        {
+            crate::util::print_json(&json!({
+                "schema": "cua-cli-host-v1",
+                "elevated": true,
+                "running": true,
+                "pid": info.pid,
+                "detail": "the resident executor is already elevated",
+            }));
+            return Ok(0);
+        }
+    }
+    if let Some(info) = read_info() {
+        if pid_alive(info.pid) {
+            // Best-effort stop; a host that ignores the request is replaced below.
+            let _ = request_timeout(&info, &json!({"kind": "stop", "token": info.token}), Duration::from_secs(5));
+            clear_info_owned_by(info.pid);
+            for _ in 0..100 {
+                if !pid_alive(info.pid) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        } else {
+            clear_info_owned_by(info.pid);
+        }
+    }
+
+    let exe = std::env::current_exe()?;
+    let verb = wide("runas");
+    let file: Vec<u16> = exe.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let params = wide("daemon serve");
+    let dir: Vec<u16> = std::env::current_dir()?.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut sei = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: PCWSTR(verb.as_ptr()),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(params.as_ptr()),
+        lpDirectory: PCWSTR(dir.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+    let spawned = unsafe { ShellExecuteExW(&mut sei) };
+    if let Err(e) = spawned {
+        let cancelled = e.code().0 as u32 == 0x8007_04C7
+            || unsafe { GetLastError() } == ERROR_CANCELLED;
+        crate::util::print_json(&json!({
+            "schema": "cua-cli-host-v1",
+            "ok": false,
+            "elevated": false,
+            "code": if cancelled { "uac_cancelled" } else { "uac_failed" },
+            "detail": if cancelled {
+                "elevation was cancelled at the UAC prompt".to_string()
+            } else {
+                format!("could not start the elevated executor: {e}")
+            },
+            "suggestion": "the agent must not click the UAC dialog; the user confirms it on the secure desktop",
+        }));
+        return Ok(2);
+    }
+    unsafe {
+        if !sei.hProcess.is_invalid() {
+            let _ = CloseHandle(sei.hProcess);
+        }
+    }
+
+    for _ in 0..300 {
+        std::thread::sleep(Duration::from_millis(100));
+        if let Some(info) = read_info() {
+            if pid_alive(info.pid) && crate::perm::process(info.pid)["elevated"].as_bool() == Some(true) {
+                crate::util::print_json(&json!({
+                    "schema": "cua-cli-host-v1",
+                    "ok": true,
+                    "elevated": true,
+                    "pid": info.pid,
+                    "pipe": info.pipe,
+                    "detail": "resident executor restarted elevated; the next command reconnects",
+                    "browser_bridge": "separate process, unchanged",
+                }));
+                return Ok(0);
+            }
+        }
+    }
+    crate::util::print_json(&json!({
+        "schema": "cua-cli-host-v1",
+        "ok": false,
+        "elevated": false,
+        "code": "elevate_timeout",
+        "detail": "the elevated executor did not advertise a pipe in 30s",
+        "suggestion": "check that UAC was approved; then run `cua daemon status`",
+    }));
+    Ok(1)
+}
+
+pub(crate) fn stop_quiet() -> Result<()> {
+    if let Some(info) = read_info() {
+        if pid_alive(info.pid) {
+            let _ = request_timeout(&info, &json!({"kind": "stop", "token": info.token}), Duration::from_secs(10));
+            clear_info_owned_by(info.pid);
+            // Renaming a running exe fails with a sharing violation; wait for the
+            // old resident executor to actually exit before the caller replaces it.
+            for _ in 0..100 {
+                if !pid_alive(info.pid) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn dispatch(op: DaemonOp) -> Result<i32> {
     match op {
         DaemonOp::Start => start(),
         DaemonOp::Serve { pipe, token } => serve(pipe, token),
         DaemonOp::Status => status(),
         DaemonOp::Stop => stop(),
+        DaemonOp::Elevate => elevate(),
     }
 }
 
@@ -660,6 +803,10 @@ pub(crate) fn should_proxy(cmd: &crate::Cmd) -> bool {
             | crate::Cmd::Viewer { .. }
             | crate::Cmd::Settings
             | crate::Cmd::Agent { .. }
+            | crate::Cmd::SelfUpdate { .. }
+            | crate::Cmd::Doctor
+            | crate::Cmd::Skill { .. }
+            | crate::Cmd::Perm { .. }
             | crate::Cmd::Browser { .. }
             | crate::Cmd::Perception { op: crate::PerceptionOp::Serve { .. } }
             | crate::Cmd::Sandbox { op: crate::SandboxOp::Keepalive }

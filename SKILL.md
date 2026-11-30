@@ -221,11 +221,13 @@ cua click --window W --index N [--double|--right]       # Invoke > Toggle > Sele
 cua click --x X --y Y --shot-id ID [--double|--right]   # real SendInput
 cua click ... --background                              # message-level, no focus change
 cua type --text "..." [--window W] [--background]       # real unicode keyboard (IME-safe)
+cua type --text "..." --paste [--verify]                # clipboard+Ctrl+V; UIA readback
 cua key --keys "ctrl+s" [--window W] [--confirm] [--background]
 cua key --keys "A" | "plus"                             # bare printable -> IME-safe text
 cua key --keys "shift+1" | "end" | "f5"                # modifiers/navigation -> real keys
 cua scroll --dy 3 [--dx 1] [--window W] [--x --y --shot-id]
 cua drag --x1 .. --y1 .. --x2 .. --y2 --shot-id ID
+cua drag-path --points "[[100,100],[300,120],[300,400]]" --shot-id ID
 cua hover --window W --index N | --x X --y Y --shot-id ID
 cua set-value --window W --index N --value "..."        # Value > RangeValue > Legacy
 cua set-value --window W --index N --clear
@@ -247,6 +249,13 @@ cua clipboard set --text "..." | cua clipboard get
 cua launch --exe notepad.exe [--args "--flag x"] [--cwd DIR] [--no-clean-env]
 cua launch --exe app.exe --foreground                   # opt in to raising the new window
 cua launch --exe app.exe --minimized                    # start minimized; never steals focus
+cua apps --launchable                                   # Start-menu apps: name + AUMID + kind
+cua launch --aumid "Calculator"                         # name or exact AUMID; ambiguity lists candidates
+cua perm [--window W | --pid N]                         # integrity/elevation/UIAccess diagnosis
+cua daemon elevate                                      # restart executor elevated (user confirms UAC)
+cua skill sync | cua skill status                       # install embedded skills / detect drift
+cua doctor                                              # daemon/host/browser/UIA/capture/skills
+cua self-update --manifest URL --yes                   # sha256-verified binary replacement
 cua open --name calc    # .exe targets launch directly (sanitized env); others ShellExecute
 cua activate|minimize|maximize|restore|close --window W # close needs --confirm
 cua resize --window W [--width --height --x --y]        # SetWindowPos, no focus change
@@ -282,7 +291,8 @@ screenshot path. Index actions bind to the observation id; coordinate clicks nee
 When `window`/`hwnd` is explicit, index actions use that window's latest observation unless
 `observation_id` pins one. The SDK mirrors the CLI: `get_value`/`set_value`, `toggle`,
 `select`/`select_add`/`select_remove`, `expand`/`collapse`, `set_range`/`get_range`, `hover`,
-`minimize`/`maximize`/`restore`, `resize`, `close(confirm=True)`. Use `cua.activate(...)`
+`minimize`/`maximize`/`restore`, `resize`, `close(confirm=True)`, `drag_path(points, ...)` and
+`type(..., paste=True, verify=True, replace=True)`. Use `cua.activate(...)`
 before real typing/key input; `background=True` keeps focus untouched. Variables and imports
 persist across cells in one session. A timeout kills the worker and the next cell starts from
 a clean namespace; an exception keeps the partial bindings. Each cell closes its host
@@ -303,7 +313,13 @@ input reaches classic EDIT/RICHEDIT/BUTTON controls (verified on Character Map);
 DirectUI surfaces ignore it — use a11y actions (`click --index`, `set-value`, `toggle`).
 
 `type`/`key` without `--background` require the target foreground and **refuse outright** if
-`SetForegroundWindow` is blocked by focus-steal protection. Coordinate clicks (`--x/--y`,
+`SetForegroundWindow` is blocked by focus-steal protection. `type --paste` writes CF_UNICODETEXT,
+sends Ctrl+V and leaves the text on the clipboard; `--verify` reads the focused control back
+through Value/Legacy/Text patterns and fails with `code:"paste_verify_failed"` instead of
+submitting when the readback differs. A non-empty field needs `--replace` (Ctrl+A first);
+`--verify` compares the whole focused value, not a substring. `drag-path` sends every supplied point separately
+(2–1024, `--start-delay/--press-delay/--step-delay/--release-delay`), so a curved gesture is not
+straightened by pointer coalescing. Coordinate clicks (`--x/--y`,
 `drag`, `scroll`, rectangle fallback) move the real cursor and compete with the user's mouse;
 `--index` a11y actions, `--background` input and the hidden-desktop sandbox do not. Before
 physical input cua checks `WindowFromPoint`: if another top-level window covers the point, it
@@ -327,6 +343,27 @@ until accessibility is on: launch with `--args "--force-renderer-accessibility"`
 UIA tree, then drive with `grounding` + `click --index`. NetEase Cloud Music needs the flag;
 Soda Music toggles accessibility while a client walks the tree, so poll `state` instead of
 trusting the first capture.
+
+### Permissions, health, updates
+
+Windows silently blocks UIA and synthetic input across integrity levels. A failed action
+carries `permission_context` (target/foreground/self: integrity, elevated, UIAccess) and an
+actionable suggestion; `cua perm --window W` prints the same diagnosis directly (exit 3 when it
+is not `ok`). `cua daemon elevate` restarts the resident executor through UAC. The agent must
+never click the UAC dialog: ask the user to approve it on the secure desktop.
+
+`cua doctor` reports daemon, Python host, browser bridge, UIA, capture (and the isolated capture
+helper's spawn count), session and skill drift. `cua skill sync` writes the embedded
+`cua`/`cua-browser` SKILL.md into the standard agent skill directories;
+`cua skill status` flags a skill/core version mismatch. `cua self-update --manifest URL --yes`
+accepts HTTPS or a local manifest `{version,url,sha256}`, verifies SHA-256 before stopping the
+daemon, replaces `cua-core.exe`/`cua.exe` with `.old-<version>` backups, and restores them on
+failure. Without `--yes` it only verifies and prints the plan.
+
+Screenshots never embed old bytes in a new result. Each fresh shot carries `shot_id`, `age_ms:0`
+and `captured_at`; when a previous shot is older than two minutes the new result includes
+`previous_screenshot.placeholder` (`[earlier screenshot omitted: …]`). Treat that placeholder as
+"no visual evidence" and take a new capture instead of re-reading the old file.
 
 Some providers (QQ Music's TXGuiFoundation) expose no runtime id. `click`/`hover --index`
 then re-locate by name+type in a fresh walk and act on the current rectangle — the receipt
@@ -527,4 +564,7 @@ same hidden desktop.
 - a11y-first: element index > set-value > paste/key > coordinates.
 - Refresh with `state` after every action before the next decision.
 - Never guess coordinates from an old screenshot; always use a fresh shot_id.
+- A `[earlier screenshot omitted: …]` placeholder is not evidence: take a new shot.
+- Permission failures: read `permission_context`/`cua perm` before retrying; escalate only via
+  `cua daemon elevate` and let the user approve UAC.
 - Never first()/nth() through candidates; use `grounding` to disambiguate by name.

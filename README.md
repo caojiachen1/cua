@@ -69,6 +69,8 @@ cua grid --window App --index 3 --row 2 --col 1         # GridPattern: address a
 cua transform --window App --index 0 --move-to 400,300  # move a window with no mouse
 cua type --window App --text hi --background           # message-level, focus stays put
 cua type --window App --text hi --background --index N # aim at one field in a multi-edit window
+cua type --window App --text "long text" --paste --verify  # clipboard paste + UIA readback
+cua drag-path --points "[[100,100],[300,120],[300,400]]" --shot-id ID  # multi-point gesture
 cua wait --window "title:Report" --gone                # also: hover / cursor / resize / restore
 cua wait --window App --index 6 --value "Ready"        # element-level wait (toggle/selected/expanded/enabled)
 cua text --window Notepad --index 6 --max-chars 80     # TextPattern range (bounded)
@@ -97,6 +99,13 @@ cua child edge --status                                 # Edge path, profile, lo
 cua launch --exe "C:\Windows\System32\msinfo32.exe" --cwd D:\    # env sanitized; opens in the background
 cua launch --exe app.exe --foreground                   # opt in to raising the new window
 cua launch --exe app.exe --minimized                    # start minimized, still no focus change
+cua apps --launchable                                   # Start-menu apps: name + AUMID
+cua launch --aumid "Calculator"                         # name or exact AUMID; ambiguity lists candidates
+cua perm --window App                                   # integrity/elevation/UIAccess diagnosis
+cua daemon elevate                                      # restart the executor through UAC
+cua doctor                                             # daemon/host/browser/UIA/capture/skills
+cua skill sync                                         # install the bundled skills into agent runtimes
+cua self-update --manifest URL --yes                   # SHA-256-verified binary replacement
 cua rec start --fps 2 --out session                    # record the screen while you work
 cua rec stop                                           # -> mp4 with ffmpeg, else an HTML player
 cua rec cancel                                         # force-stop a stuck recorder, keep frames
@@ -183,6 +192,56 @@ Holding Esc during a real-input sequence (click, scroll, drag, type, key) stops 
 steps, releases any held mouse button and marks the receipt `interrupted_by_user: true` with
 `code: "interrupted_by_user"` (exit 1). Message-level `--background` input is not interrupted.
 
+## Permissions, health and updates
+
+Windows blocks UIA and synthetic input across integrity levels without a useful error. Failed
+actions now carry `permission_context` with the target's, foreground's and cua's integrity
+level, elevation and UIAccess; `cua perm --window W` (or `--pid N`) prints the same diagnosis
+and exits 3 when it is not `ok`. `cua daemon elevate` stops the resident executor, re-launches
+it with `ShellExecuteExW("runas")` and waits for its new pipe advertisement; the next command
+reconnects. The agent never clicks the UAC dialog — the user approves it on the secure desktop.
+
+`cua doctor` checks the resident executor, Python host, browser bridge, UIA, screen capture,
+the isolated capture helper, the current session and skill/core version pairing. `cua skill
+sync` installs the embedded `cua` and `cua-browser` skill files into the standard agent skill
+directories; `cua skill status` reports drift. `cua self-update` accepts an
+HTTPS or local manifest `{version,url,sha256}` (or `--zip` plus `--sha256`), verifies the
+archive before touching the install, stops the daemon, replaces `cua-core.exe`/`cua.exe` with
+`.old-<version>` backups and restores them if a write fails. Without `--yes` it only verifies.
+
+Window capture runs in a reusable `__capture-helper` child process: a WGC/GPU provider crash
+takes down the helper instead of the CLI, and the next capture restarts it once, falling back
+to in-process capture if the child cannot start. `CUA_CAPTURE_INPROC=1` forces the old path.
+`cua doctor` exposes helper starts and the last capture route.
+
+## Input affordances
+
+`cua type --paste` writes the text to the clipboard, sends Ctrl+V and reports that the text
+remains on the clipboard. `--verify` reads the focused control back through ValuePattern,
+LegacyIAccessible or TextPattern; a mismatch is `code: "paste_verify_failed"` and never presses
+Enter. `--replace` sends Ctrl+A first, which is required when the field already has text;
+verification compares the whole focused value. `cua drag-path --points "[[x,y],...]"` accepts 2–1024 explicit screen points with
+`--start-delay/--press-delay/--step-delay/--release-delay` (40/25/8/60 ms default) and sends each
+point separately so Windows pointer coalescing cannot straighten the gesture. Esc still stops
+the path and releases the button.
+
+Scroll receipts include `scroll_evidence`: a 16×16 block-averaged frame hash compared before and
+after the wheel, plus a UIA ScrollPattern offset delta when a scrollable control exists.
+`moved` is `true`, `false` or `null` (no signal), with `evidence: frame+uia|frame|uia|none`.
+
+`cua apps --launchable` lists Start-menu apps as `{name, aumid, kind}` (`kind` is `packaged`
+or `desktop`). `cua launch --aumid <name or AUMID>` resolves exact AUMIDs first, then exact
+names, then a unique substring; anything
+ambiguous returns `code: "ambiguous_aumid"` with candidates instead of guessing, and activation
+uses `IApplicationActivationManager`. Desktop Start-menu entries are refused with
+`not_packaged` and a `--exe` suggestion. Packaged-app activation brings its window up, so
+`--background` only records that it could not be honored.
+
+Fresh screenshots carry `shot_id`, `captured_at`, `age_ms: 0` and, when the previous shot is
+older than `CUA_SHOT_PLACEHOLDER_MS` (default 120000), a
+`previous_screenshot.placeholder` such as `[earlier screenshot omitted: 185.0s old, s-…]`. Clients
+should render that placeholder instead of re-reading stale image bytes.
+
 ## Python cells
 
 `cua python` runs Python cells against two resident processes: the Rust control host and a
@@ -219,11 +278,13 @@ bridge still run in the Rust host.
 ```python
 import cua
 
-o = cua.observe(window="Notepad", depth=8)
+o = cua.observe(window="Notepad", depth=8, screenshot=True)
 cua.activate(window="Notepad")                 # real typing needs the target foreground
 cua.click(index=6, observation_id=o["observation_id"])
 cua.type("hello")
 cua.key("ctrl+s")
+cua.type("long text", paste=True, verify=True)  # clipboard paste + UIA readback
+cua.drag_path([(100, 100), (300, 120), (300, 400)], shot_id=o["shot_id"])
 cua.scroll(dy=-3, window="Notepad", background=True)
 print(cua.browser("status"))
 ```

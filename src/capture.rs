@@ -39,6 +39,12 @@ pub struct Shot {
 }
 
 pub fn shot_window(hwnd: HWND, client_only: bool) -> Result<Shot> {
+    crate::capture_helper::shot_window(hwnd, client_only)
+}
+
+/// In-process capture: WGC, then PrintWindow/GDI. Used by the helper itself and
+/// as the fallback when the helper cannot start.
+pub fn shot_window_direct(hwnd: HWND, client_only: bool) -> Result<Shot> {
     let (w, h) = window_pixel_size(hwnd)?;
     if w <= 0 || h <= 0 || w > 20000 || h > 20000 {
         bail!("bad window size {w}x{h}");

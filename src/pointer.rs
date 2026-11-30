@@ -688,7 +688,10 @@ pub fn pre_spec(cmd: &crate::Cmd) -> Option<Spec> {
         }),
         // process launches: no pointer involved
         Cmd::Open { name, .. } => Some(Spec { phase: "pre", verb: "打开", tag: "系统", detail: name.chars().take(24).collect(), x: None, y: None, click: false, ok: None, window_sel: None, index: None, post_xy: None }),
-        Cmd::Launch { exe, sandbox, .. } if !*sandbox => Some(Spec { phase: "pre", verb: "启动", tag: "系统", detail: exe.chars().take(24).collect(), x: None, y: None, click: false, ok: None, window_sel: None, index: None, post_xy: None }),
+        Cmd::Launch { exe, aumid, sandbox, .. } if !*sandbox => {
+            let label = exe.as_deref().or(aumid.as_deref()).unwrap_or("");
+            Some(Spec { phase: "pre", verb: "启动", tag: "系统", detail: label.chars().take(24).collect(), x: None, y: None, click: false, ok: None, window_sel: None, index: None, post_xy: None })
+        }
         Cmd::Clipboard { op: crate::ClipOp::Set { .. } } => {
             let (x, y) = fg().map(|(a, b)| (Some(a), Some(b))).unwrap_or((None, None));
             Some(Spec { phase: "pre", verb: "剪贴", tag: "剪贴板", detail: "写入剪贴板".into(), x, y, click: false, ok: None, window_sel: None, index: None, post_xy: None })

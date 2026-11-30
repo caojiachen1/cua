@@ -418,6 +418,20 @@ pub fn cmd_browser(rest: &[String]) -> Result<i32> {
                 detail = format!("saved {saved} ({})", file_size_note(&bytes));
                 extra.insert("saved_to".into(), serde_json::json!(saved));
             }
+            if method == "screenshot" {
+                let id = crate::util::new_state_id();
+                let path = extra
+                    .get("saved_to")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                extra.insert("shot_id".into(), serde_json::json!(id));
+                if let Some(o) = crate::shot_index::fresh(&id, &path, "browser").as_object() {
+                    for (k, val) in o {
+                        extra.insert(k.clone(), val.clone());
+                    }
+                }
+            }
             let r = Receipt::new("browser").ok(
                 serde_json::json!({ "call": raw_call, "tool": method, "params": params }),
                 &detail,

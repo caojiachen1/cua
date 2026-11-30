@@ -291,6 +291,10 @@ pub struct Receipt {
     /// standard | full; full records that the application deny list was not enforced
     #[serde(skip_serializing_if = "Option::is_none")]
     pub safety_mode: Option<String>,
+    /// Command-specific evidence (permission_context, scroll_evidence, paste_verify, ...).
+    /// Flattened so new evidence does not need a schema change per feature.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 fn verification_default() -> String {
@@ -382,6 +386,7 @@ impl Receipt {
             } else {
                 "standard".into()
             }),
+            extra: serde_json::Map::new(),
         }
     }
     pub fn ok(mut self, target: serde_json::Value, detail: &str) -> Self {
@@ -1007,6 +1012,42 @@ pub fn fnv1a(bytes: &[u8]) -> u64 {
         h = h.wrapping_mul(0x100000001b3);
     }
     h
+}
+
+/// Content hash for scroll evidence: 16x16 block-averaged grayscale, so cursor
+/// blink/anti-aliasing noise does not flip a frame but real movement does.
+pub fn frame_fingerprint(shot: &crate::capture::Shot) -> String {
+    if shot.width == 0 || shot.height == 0 {
+        return "empty".into();
+    }
+    const GRID: u32 = 16;
+    let mut cells = [0u64; (GRID * GRID) as usize];
+    let mut counts = [0u64; (GRID * GRID) as usize];
+    for y in 0..shot.height {
+        let gy = (y * GRID / shot.height).min(GRID - 1);
+        for x in 0..shot.width {
+            let gx = (x * GRID / shot.width).min(GRID - 1);
+            let idx = (gy * GRID + gx) as usize;
+            let p = ((y * shot.width + x) * 4) as usize;
+            if p + 2 < shot.rgba.len() {
+                let l = (shot.rgba[p] as u64 * 299
+                    + shot.rgba[p + 1] as u64 * 587
+                    + shot.rgba[p + 2] as u64 * 114)
+                    / 1000;
+                cells[idx] += l;
+                counts[idx] += 1;
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(cells.len());
+    for i in 0..cells.len() {
+        out.push(if counts[i] == 0 {
+            0
+        } else {
+            (cells[i] / counts[i]) as u8
+        });
+    }
+    format!("{:016x}", fnv1a(&out))
 }
 
 #[cfg(test)]

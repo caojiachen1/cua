@@ -38,6 +38,7 @@ const SHORT_COMMANDS: &[&str] = &[
     "key",
     "scroll",
     "drag",
+    "drag-path",
     "set-value",
     "get-value",
     "toggle",

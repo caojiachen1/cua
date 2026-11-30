@@ -488,6 +488,7 @@ impl Host {
                 "activate" => self.activate(request),
                 "scroll" => self.scroll(request),
                 "drag" => self.drag(request),
+                "drag_path" => self.drag_path(request),
                 "set_value" => self.set_value(request),
                 "get_value" => self.get_value(request),
                 "toggle" => self.toggle(request),
@@ -669,7 +670,7 @@ impl Host {
             image.save(&path)?;
             (shot.width, shot.height, 1.0)
         };
-        Ok(json!({
+        let mut value = json!({
             "path": path.to_string_lossy(),
             "width": width,
             "height": height,
@@ -679,7 +680,13 @@ impl Host {
             "rendered": shot.rendered,
             "status": shot.status,
             "source": shot.source,
-        }))
+        });
+        if let Some(o) = crate::shot_index::fresh(id, &path.to_string_lossy(), "window").as_object() {
+            for (k, v) in o {
+                value[k] = v.clone();
+            }
+        }
+        Ok(value)
     }
 
     fn screenshot(&mut self, request: &Value) -> Result<Value> {
@@ -770,10 +777,89 @@ impl Host {
     fn type_text(&mut self, request: &Value) -> Result<Value> {
         let text = request.get("text").and_then(Value::as_str).unwrap_or("");
         let background = request.get("background").and_then(Value::as_bool).unwrap_or(false);
+        let paste = request.get("paste").and_then(Value::as_bool).unwrap_or(false);
+        let verify = request.get("verify").and_then(Value::as_bool).unwrap_or(false);
+        let replace = request.get("replace").and_then(Value::as_bool).unwrap_or(false);
+        let submit = request.get("submit").and_then(Value::as_bool).unwrap_or(false);
+        if verify && !paste {
+            bail!("verify only applies to paste");
+        }
+        if paste && background {
+            bail!("paste delivers a real Ctrl+V and needs the foreground; drop background");
+        }
+        if background && (replace || submit) {
+            bail!("replace/submit need real input; drop background or drop those flags");
+        }
         let hwnd = self.target_hwnd(request)?;
         let index = request.get("index").and_then(Value::as_u64);
         if index.is_some() && !background {
             bail!("index typing needs background=true or use set_value; foreground typing goes to the focused control");
+        }
+        if paste {
+            if !crate::win::is_foreground(hwnd) {
+                bail!("target window is not foreground; activate it before pasting");
+            }
+            if replace {
+                crate::input::press_combo(&crate::input::parse_combo("ctrl+a")?)?;
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+            crate::clipboard_set(text)?;
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            crate::input::press_combo(&crate::input::parse_combo("ctrl+v")?)?;
+            std::thread::sleep(std::time::Duration::from_millis(160));
+            if crate::input::escape_down() {
+                bail!("user pressed Esc during paste");
+            }
+            let mut submitted = "";
+            let mut out = json!({
+                "ok": true,
+                "action": "type",
+                "detail": format!("pasted {} chars via clipboard (Ctrl+V); clipboard still holds the text", text.chars().count()),
+                "paste": true,
+            });
+            if verify {
+                let pid = crate::win::snapshot_window(hwnd).map(|w| w.pid).unwrap_or(0);
+                let check = crate::paste_readback(text, pid);
+                let matched = check["match"].as_bool().unwrap_or(false);
+                out["paste_verify"] = check.clone();
+                if !matched {
+                    return Ok(json!({
+                        "ok": false,
+                        "code": "paste_verify_failed",
+                        "error": "pasted text but the focused control's readback did not match; Enter was not sent",
+                        "paste": true,
+                        "paste_verify": check,
+                    }));
+                }
+                out["verified"] = json!(true);
+            }
+            if submit {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                crate::input::press_combo(&crate::input::parse_combo("enter")?)?;
+                submitted = ", submitted";
+                out["submitted"] = json!(true);
+            }
+            out["detail"] = json!(format!(
+                "pasted {} chars via clipboard (Ctrl+V){}; clipboard still holds the text",
+                text.chars().count(),
+                submitted
+            ));
+            if verify {
+                out["detail"] = json!(format!(
+                    "pasted {} chars via clipboard (Ctrl+V), verified via {}{}; clipboard still holds the text",
+                    text.chars().count(),
+                    out["paste_verify"]["method"].as_str().unwrap_or("uia"),
+                    submitted
+                ));
+            }
+            return Ok(out);
+        }
+        if replace {
+            if !crate::win::is_foreground(hwnd) {
+                bail!("target window is not foreground; activate it before replacing");
+            }
+            crate::input::press_combo(&crate::input::parse_combo("ctrl+a")?)?;
+            std::thread::sleep(std::time::Duration::from_millis(30));
         }
         let detail = if let Some(index) = index {
             let obs = self.resolve_observation(request, hwnd)?;
@@ -793,7 +879,11 @@ impl Host {
                 bail!("target window is not foreground; activate it before real typing");
             }
             crate::input::type_text(text)?;
-            format!("typed {} chars via real input", text.chars().count())
+            if submit {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                crate::input::press_combo(&crate::input::parse_combo("enter")?)?;
+            }
+            format!("typed {} chars via real input{}", text.chars().count(), if submit { ", submitted" } else { "" })
         };
         Ok(json!({"ok": true, "action": "type", "detail": detail}))
     }
@@ -830,13 +920,21 @@ impl Host {
             (Some(x), Some(y)) => (x as i32, y as i32),
             _ => crate::input::cursor_pos(),
         };
+        let hwnd = self.target_hwnd(request)?;
+        let before = crate::scroll_probe(hwnd);
         if background {
-            let hwnd = self.target_hwnd(request)?;
-            crate::input::post_scroll(hwnd, x, y, dx, dy)?;
+            crate::input::post_scroll(crate::win::root_window(hwnd), x, y, dx, dy)?;
         } else {
             crate::input::scroll(x, y, dx, dy)?;
         }
-        Ok(json!({"ok": true, "action": "scroll", "detail": format!("scroll ({dx},{dy}) at ({x},{y})")}))
+        std::thread::sleep(std::time::Duration::from_millis(140));
+        let ev = crate::scroll_evidence(&before, &crate::scroll_probe(hwnd));
+        Ok(json!({
+            "ok": true,
+            "action": "scroll",
+            "detail": format!("scroll ({dx},{dy}) at ({x},{y})"),
+            "scroll_evidence": ev,
+        }))
     }
 
     fn drag(&mut self, request: &Value) -> Result<Value> {
@@ -852,6 +950,42 @@ impl Host {
             crate::input::drag(x1, y1, x2, y2)?;
         }
         Ok(json!({"ok": true, "action": "drag", "detail": format!("drag ({x1},{y1}) -> ({x2},{y2})")}))
+    }
+
+    fn drag_path(&mut self, request: &Value) -> Result<Value> {
+        let arr = request
+            .get("points")
+            .and_then(Value::as_array)
+            .ok_or_else(|| anyhow!("points required: [[x,y],...]"))?;
+        let mut pts = Vec::with_capacity(arr.len());
+        for p in arr {
+            let pair = p
+                .as_array()
+                .filter(|a| a.len() == 2)
+                .ok_or_else(|| anyhow!("each point must be [x,y]"))?;
+            let x = pair[0].as_i64().ok_or_else(|| anyhow!("point x is not an integer"))? as i32;
+            let y = pair[1].as_i64().ok_or_else(|| anyhow!("point y is not an integer"))? as i32;
+            pts.push((x, y));
+        }
+        if pts.len() < 2 || pts.len() > 1024 {
+            bail!("drag_path needs 2-1024 points (got {})", pts.len());
+        }
+        let hwnd = self.target_hwnd(request)?;
+        let shot = request.get("shot_id").and_then(Value::as_str);
+        crate::check_shot_id(shot, hwnd).map_err(|e| anyhow!(e))?;
+        let timing = crate::input::DragTiming {
+            start_ms: request.get("start_delay").and_then(Value::as_u64).unwrap_or(40),
+            press_ms: request.get("press_delay").and_then(Value::as_u64).unwrap_or(25),
+            step_ms: request.get("step_delay").and_then(Value::as_u64).unwrap_or(8),
+            release_ms: request.get("release_delay").and_then(Value::as_u64).unwrap_or(60),
+        };
+        crate::input::drag_path(&pts, &timing)?;
+        Ok(json!({
+            "ok": true,
+            "action": "drag_path",
+            "detail": format!("dragged through {} points", pts.len()),
+            "points": pts.len(),
+        }))
     }
 
     fn set_value(&mut self, request: &Value) -> Result<Value> {
