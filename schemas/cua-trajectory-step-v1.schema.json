@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "cua-trajectory-step-v1",
+  "type": "object",
+  "required": [
+    "schema",
+    "step",
+    "ts",
+    "argv",
+    "output"
+  ],
+  "properties": {
+    "schema": {
+      "const": "cua-trajectory-step-v1"
+    },
+    "step": {
+      "type": "integer"
+    },
+    "ts": {
+      "type": "string"
+    },
+    "argv": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "cwd": {
+      "type": "string"
+    },
+    "output": {
+      "type": "object"
+    }
+  }
+}

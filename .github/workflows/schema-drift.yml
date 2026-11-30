@@ -1,0 +1,17 @@
+name: schema-drift
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  schema:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build CLI
+        run: cargo build --bin cua
+      - name: Check committed schemas
+        run: cargo run --quiet -- schema --check --out schemas

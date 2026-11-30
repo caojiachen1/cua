@@ -234,6 +234,7 @@ mod tests {
             selected: None,
             expanded: None,
             range: None,
+            role: None,
             patterns: patterns.iter().map(|s| s.to_string()).collect(),
         }
     }

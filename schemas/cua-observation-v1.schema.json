@@ -1,0 +1,137 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "cua-observation-v1",
+  "type": "object",
+  "required": [
+    "state_id",
+    "window",
+    "revision",
+    "node_count",
+    "nodes"
+  ],
+  "properties": {
+    "state_id": {
+      "type": "string"
+    },
+    "revision": {
+      "type": "string",
+      "description": "UI-tree signature; pass back as --revision or state --since"
+    },
+    "status": {
+      "enum": [
+        "ok",
+        "no_change"
+      ]
+    },
+    "window": {
+      "type": "object"
+    },
+    "node_count": {
+      "type": "integer"
+    },
+    "truncated": {
+      "type": "boolean"
+    },
+    "errors": {
+      "type": "integer"
+    },
+    "nodes": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/node"
+      }
+    },
+    "screenshot": {
+      "type": [
+        "object",
+        "null"
+      ]
+    }
+  },
+  "$defs": {
+    "node": {
+      "type": "object",
+      "required": [
+        "i",
+        "type",
+        "name",
+        "rect"
+      ],
+      "properties": {
+        "i": {
+          "type": "integer"
+        },
+        "type": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "value": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "class": {
+          "type": "string"
+        },
+        "aid": {
+          "type": "string"
+        },
+        "rect": {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          },
+          "minItems": 4,
+          "maxItems": 4
+        },
+        "disabled": {
+          "type": "boolean"
+        },
+        "offscreen": {
+          "type": "boolean"
+        },
+        "toggle": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "selected": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "expanded": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "range": {
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "role": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "MSAA role from LegacyIAccessible, present with --patterns"
+        },
+        "patterns": {
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    }
+  }
+}

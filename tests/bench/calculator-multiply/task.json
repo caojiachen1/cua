@@ -1,0 +1,12 @@
+{
+  "name": "calculator-multiply",
+  "description": "Open Calculator, compute 6 * 7 with the keyboard, and read the display back through UIA.",
+  "variants": [
+    {
+      "id": 0,
+      "setup": "setup.ps1",
+      "oracle": "oracle.ps1",
+      "evaluate": "evaluate.ps1"
+    }
+  ]
+}

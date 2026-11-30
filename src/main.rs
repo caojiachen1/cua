@@ -7,6 +7,7 @@ mod rfb;
 mod action;
 mod agent;
 mod background;
+mod bench;
 mod browser;
 mod control;
 mod control_overlay;
@@ -18,9 +19,13 @@ mod capture;
 mod capture_helper;
 mod capture_wgc;
 mod edge;
+mod form;
+mod guard;
 mod host;
 mod input;
 mod lease;
+mod mcp;
+mod msaa;
 mod ocr;
 mod perception;
 mod perm;
@@ -29,13 +34,17 @@ mod python_cell;
 mod python_runtime;
 mod rec;
 mod sandbox;
+mod schema;
 mod selfupdate;
 mod session;
 mod shot_index;
 mod skills;
 mod startapps;
+mod stream;
+mod traj;
 mod uia;
 mod util;
+mod verify;
 mod win;
 mod wgc_shared;
 
@@ -176,6 +185,13 @@ struct Cli {
     /// re-observes.
     #[arg(long, global = true, value_name = "ID")]
     observation_id: Option<String>,
+    /// Refuse a mutating action before delivery when the target window's tree
+    /// revision (state's `revision`/`sig`) no longer matches.
+    #[arg(long, global = true, value_name = "REV")]
+    revision: Option<String>,
+    /// Act-time target guard: off | shadow (count only) | guard (refuse) | on (guard + pixel check)
+    #[arg(long, global = true, value_name = "MODE")]
+    guard: Option<String>,
 }
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug)]
@@ -193,6 +209,67 @@ impl PolicyMode {
             PolicyMode::Full => "full",
         }
     }
+}
+
+#[derive(Subcommand)]
+enum TrajOp {
+    /// Start recording every JSON output as an ordered step
+    Start {
+        /// trajectory name (default: run-<unix seconds>)
+        #[arg(long)]
+        name: String,
+        /// explicit directory (default: <data root>/trajectories/<name>)
+        #[arg(long)]
+        dir: Option<String>,
+        /// substring to replace with [redacted] in every step (repeatable)
+        #[arg(long, value_delimiter = ',')]
+        redact: Vec<String>,
+        /// copy referenced screenshots next to each step
+        #[arg(long, default_value_t = true)]
+        shots: bool,
+    },
+    /// Stop recording and report the step count
+    Stop,
+    /// Show the active trajectory
+    Status,
+    /// Export a recorded trajectory as ATIF JSON or JSONL
+    Export {
+        /// trajectory name under <data root>/trajectories
+        #[arg(long)]
+        name: Option<String>,
+        /// explicit trajectory directory
+        #[arg(long)]
+        dir: Option<String>,
+        /// atif | jsonl
+        #[arg(long, default_value = "atif")]
+        format: String,
+        /// write to this file instead of printing
+        #[arg(long)]
+        out: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum BenchOp {
+    /// List bench tasks under a directory (default: tests/bench)
+    List {
+        #[arg(long, default_value = "tests/bench")]
+        dir: String,
+    },
+    /// Run a task's setup/oracle/evaluate and write summary.json
+    Run {
+        /// task directory (contains task.json or setup/oracle/evaluate.ps1)
+        task: String,
+        #[arg(long)]
+        variant: Option<usize>,
+        #[arg(long, default_value_t = 1)]
+        attempts: u32,
+        /// run the oracle before evaluating (default on; --no-oracle prepares only)
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        oracle: bool,
+        #[arg(long, default_value_t = 120000)]
+        timeout_ms: u64,
+    },
 }
 
 #[derive(Subcommand)]
@@ -312,7 +389,95 @@ enum Cmd {
         op: SkillOp,
     },
     /// One-shot health report: daemon, host, browser, UIA, capture, skills
-    Doctor,
+    Doctor {
+        /// Canonical check list only (schema cua-doctor-json-v1)
+        #[arg(long)]
+        json: bool,
+    },
+    /// MCP stdio server for agent clients; `--config` prints a snippet, `--install` writes one
+    Mcp {
+        /// print a client configuration snippet instead of serving
+        #[arg(long)]
+        config: bool,
+        /// write the client configuration file (backs up an existing file)
+        #[arg(long)]
+        install: bool,
+        /// override the config path (for tests or non-standard installs)
+        #[arg(long)]
+        path: Option<String>,
+        #[arg(long, default_value = "desktop")]
+        client: String,
+    },
+    /// Typed state verification: poll window/element predicates until true
+    Verify {
+        #[arg(long)]
+        window: String,
+        /// predicate JSON, or @file
+        #[arg(long)]
+        json: String,
+        #[arg(long, default_value_t = 10000)]
+        timeout_ms: u64,
+        #[arg(long, default_value_t = 200)]
+        interval_ms: u64,
+    },
+    /// Wait until the window's UIA tree stops changing (idle revision)
+    Settle {
+        #[arg(long)]
+        window: String,
+        #[arg(long, default_value_t = 150)]
+        idle_ms: u64,
+        #[arg(long, default_value_t = 5000)]
+        timeout_ms: u64,
+        #[arg(long, help = "only hash this region: x,y,w,h")]
+        rect: Option<String>,
+    },
+    /// Per-step trajectory recording (JSON outputs + screenshots)
+    Traj {
+        #[command(subcommand)]
+        op: TrajOp,
+    },
+    /// Task-level benchmark harness (setup/oracle/evaluate + reward/pass@k)
+    Bench {
+        #[command(subcommand)]
+        op: BenchOp,
+    },
+    /// Emit JSON Schemas for receipts, observations, verify and the MCP catalog
+    Schema {
+        /// write one file per schema into this directory
+        #[arg(long)]
+        out: Option<String>,
+        /// compare the directory against this binary's schemas and exit 1 on drift
+        #[arg(long)]
+        check: bool,
+    },
+    /// Serve a watch-only MJPEG stream of one window in a browser
+    Stream {
+        #[arg(long)]
+        window: String,
+        #[arg(long, default_value = "127.0.0.1")]
+        bind: String,
+        #[arg(long, default_value_t = 8766)]
+        port: u16,
+        #[arg(long, default_value_t = 10)]
+        fps: u32,
+        #[arg(long, default_value_t = 75)]
+        quality: u8,
+        /// required when --bind is not loopback
+        #[arg(long, default_value = "")]
+        token: String,
+    },
+    /// Plan which form field each value belongs to (local scorer; no typing)
+    FormPlan {
+        #[arg(long)]
+        window: String,
+        /// JSON object of facts, or @file
+        #[arg(long)]
+        values: String,
+        #[arg(long, default_value_t = 0.45)]
+        min_score: f64,
+        #[arg(long, default_value_t = 20)]
+        depth: usize,
+    },
     /// Verify a release archive and replace the installed binaries
     SelfUpdate {
         /// manifest JSON (local path or HTTPS): {version,url,sha256}
@@ -369,6 +534,8 @@ enum Cmd {
         out: Option<String>,
         #[arg(long, help = "diff against the previous state of this window")]
         diff: bool,
+        #[arg(long, help = "revision from an earlier state: a matching tree returns status=no_change instead of nodes")]
+        since: Option<String>,
         #[arg(long, help = "redact text values")]
         redact: bool,
         #[arg(long, help = "also list supported UIA patterns per element (slower)")]
@@ -385,6 +552,11 @@ enum Cmd {
         deadline_ms: Option<u64>,
         #[arg(long, help = "emit an immutable fast snapshot, then a final caption revision")]
         stream: bool,
+    },
+    /// Native MSAA/oleacc tree for legacy controls (diagnostic second tree)
+    Msaa {
+        #[arg(long)]
+        window: String,
     },
     /// Screenshot a window (works for background/occluded) or the screen
     Shot {
@@ -1503,6 +1675,16 @@ fn main() {
             if let Some(id) = &cli.observation_id {
                 util::set_observation_override(id);
             }
+            if let Some(rev) = &cli.revision {
+                util::set_revision_override(rev);
+            }
+            if let Some(mode) = &cli.guard {
+                if let Some(m) = guard::Mode::parse(mode) {
+                    guard::set_mode(m);
+                } else {
+                    eprintln!("cua: --guard expects off|shadow|guard|on (got '{mode}'); using env/default");
+                }
+            }
             dispatch(cli.cmd)
         })
         .expect("spawn cua-main");
@@ -1518,6 +1700,8 @@ pub(crate) fn run_cli_argv(argv: &[String]) -> i32 {
     // argument parsing fails, the previous command's id must not leak into the
     // next action as a stale global.
     util::clear_observation_override();
+    util::clear_revision_override();
+    guard::clear_mode();
     util::set_brief(false);
     let cli = match Cli::try_parse_from(argv) {
         Ok(cli) => cli,
@@ -1529,6 +1713,14 @@ pub(crate) fn run_cli_argv(argv: &[String]) -> i32 {
     util::apply_brief_flag(cli.brief);
     if let Some(id) = &cli.observation_id {
         util::set_observation_override(id);
+    }
+    if let Some(rev) = &cli.revision {
+        util::set_revision_override(rev);
+    }
+    if let Some(mode) = &cli.guard {
+        if let Some(m) = guard::Mode::parse(mode) {
+            guard::set_mode(m);
+        }
     }
     dispatch(cli.cmd)
 }
@@ -1585,10 +1777,156 @@ fn dispatch(cmd: Cmd) -> i32 {
                     Ok(0)
                 }
             },
-            Cmd::Doctor => {
+            Cmd::Doctor { json } => {
                 let report = doctor::run()?;
-                util::print_json(&report);
+                if json {
+                    util::print_json(&doctor::canonical(&report));
+                } else {
+                    util::print_json(&report);
+                }
                 Ok(if report["ok"].as_bool() == Some(true) { 0 } else { 1 })
+            }
+            Cmd::Mcp { config, install, path, client } => {
+                if install {
+                    let report = mcp::install_client(&client, path.as_deref())
+                        .map_err(anyhow::Error::msg)?;
+                    util::print_json(&report);
+                    Ok(0)
+                } else if config {
+                    let exe = std::env::current_exe()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_else(|_| "cua.exe".into());
+                    let snippet = match client.as_str() {
+                        "agent" | "toml" => format!(
+                            "[mcp_servers.cua]\ncommand = \"{}\"\nargs = [\"mcp\"]",
+                            exe.replace('\\', "\\\\")
+                        ),
+                        _ => format!(
+                            "{{\n  \"mcpServers\": {{\n    \"cua\": {{\n      \"command\": \"{}\",\n      \"args\": [\"mcp\"]\n    }}\n  }}\n}}",
+                            exe.replace('\\', "\\\\")
+                        ),
+                    };
+                    util::print_json(&json!({
+                        "schema": "cua-mcp-config-v1",
+                        "client": client,
+                        "command": exe,
+                        "args": ["mcp"],
+                        "snippet": snippet,
+                    }));
+                    Ok(0)
+                } else {
+                    mcp::serve_stdio()
+                }
+            }
+            Cmd::Verify { window, json, timeout_ms, interval_ms } => {
+                let predicate = verify::parse_predicate(&json)?;
+                let result = verify::run(&verify::Options {
+                    window,
+                    predicate,
+                    timeout_ms,
+                    interval_ms,
+                })?;
+                let ok = result["status"].as_str() == Some("verified");
+                util::print_json(&result);
+                Ok(if ok { 0 } else { 1 })
+            }
+            Cmd::Settle { window, idle_ms, timeout_ms, rect } => {
+                let rect = match rect.as_deref() {
+                    None => None,
+                    Some(raw) => {
+                        let parts: Vec<u32> = raw
+                            .split(',')
+                            .map(|p| p.trim().parse::<u32>())
+                            .collect::<std::result::Result<_, _>>()
+                            .map_err(|_| anyhow::anyhow!("--rect expects x,y,w,h"))?;
+                        if parts.len() != 4 {
+                            bail!("--rect expects x,y,w,h");
+                        }
+                        Some((parts[0], parts[1], parts[2].max(1), parts[3].max(1)))
+                    }
+                };
+                let v = verify::settle(&verify::SettleOptions {
+                    window,
+                    idle_ms,
+                    timeout_ms,
+                    rect,
+                })?;
+                util::print_json(&v);
+                Ok(if v["status"].as_str() == Some("settled") { 0 } else { 1 })
+            }
+            Cmd::Traj { op } => match op {
+                TrajOp::Start { name, dir, redact, shots } => {
+                    let v = traj::start(&name, dir.as_deref(), &redact, shots)?;
+                    util::print_json(&v);
+                    Ok(0)
+                }
+                TrajOp::Stop => {
+                    util::print_json(&traj::stop()?);
+                    Ok(0)
+                }
+                TrajOp::Status => {
+                    util::print_json(&traj::status());
+                    Ok(0)
+                }
+                TrajOp::Export { name, dir, format, out } => {
+                    util::print_json(&traj::export(
+                        name.as_deref(),
+                        dir.as_deref(),
+                        &format,
+                        out.as_deref(),
+                    )?);
+                    Ok(0)
+                }
+            },
+            Cmd::Bench { op } => match op {
+                BenchOp::List { dir } => {
+                    util::print_json(&bench::list(std::path::Path::new(&dir))?);
+                    Ok(0)
+                }
+                BenchOp::Run { task, variant, attempts, oracle, timeout_ms } => {
+                    let v = bench::run(&bench::RunOptions {
+                        task,
+                        variant,
+                        attempts,
+                        oracle,
+                        timeout_ms,
+                    })?;
+                    util::print_json(&v);
+                    Ok(0)
+                }
+            },
+            Cmd::Stream { window, bind, port, fps, quality, token } => {
+                stream::serve(&stream::Options {
+                    window,
+                    bind,
+                    port,
+                    fps,
+                    quality,
+                    token,
+                })?;
+                Ok(0)
+            }
+            Cmd::FormPlan { window, values, min_score, depth } => {
+                let v = form::run(&form::Options {
+                    window,
+                    values,
+                    min_score,
+                    depth,
+                })?;
+                util::print_json(&v);
+                Ok(0)
+            }
+            Cmd::Schema { out, check } => {
+                if check {
+                    let dir = out.as_deref().unwrap_or("schemas");
+                    let report = schema::check(dir)?;
+                    let ok = report["ok"].as_bool() == Some(true);
+                    util::print_json(&report);
+                    Ok(if ok { 0 } else { 1 })
+                } else {
+                    util::print_json(&schema::run(out.as_deref())?);
+                    Ok(0)
+                }
             }
             Cmd::SelfUpdate { manifest, zip, sha256, yes, restart } => {
                 selfupdate::run(manifest.as_deref(), zip.as_deref(), sha256.as_deref(), yes, restart)
@@ -1597,7 +1935,7 @@ fn dispatch(cmd: Cmd) -> i32 {
             Cmd::Perm { window, pid } => cmd_perm(window, pid),
             Cmd::Mode { mode, confirm } => cmd_mode(mode, confirm),
             Cmd::Apps { all, launchable } => cmd_apps(all, launchable),
-            Cmd::State { window, depth, no_shot, out, diff, redact, patterns, raw, perception, detail, ocr_profile, deadline_ms, stream } => {
+            Cmd::State { window, depth, no_shot, out, diff, since, redact, patterns, raw, perception, detail, ocr_profile, deadline_ms, stream } => {
                 // The settings app's 视觉布局检测 switch supplies the default:
                 // when it is on, a plain `cua state` also runs the visual
                 // pipeline (UIA tree + OCR/detector grounding). An explicit
@@ -1614,8 +1952,8 @@ fn dispatch(cmd: Cmd) -> i32 {
                     None
                 });
                 if perception.is_some() || detail.is_some() || ocr_profile.is_some() || stream || deadline_ms.is_some() {
-                    if diff || patterns || raw {
-                        bail!("--diff/--patterns/--raw are not supported together with --perception yet; use the v1 state path");
+                    if diff || patterns || raw || since.is_some() {
+                        bail!("--diff/--patterns/--raw/--since are not supported together with --perception yet; use the v1 state path");
                     }
                     let t = resolve_target(&window)?;
                     perception::pipeline::run(perception::pipeline::Request {
@@ -1632,8 +1970,12 @@ fn dispatch(cmd: Cmd) -> i32 {
                         redact,
                     })
                 } else {
-                    cmd_state(&window, depth, no_shot, out, diff, redact, patterns, raw)
+                    cmd_state(&window, depth, no_shot, out, diff, since.as_deref(), redact, patterns, raw)
                 }
+            }
+            Cmd::Msaa { window } => {
+                util::print_json(&msaa::dump(&window)?);
+                Ok(0)
             }
             Cmd::Perception { op } => cmd_perception(op),
             Cmd::Shot { window, screen, out } => cmd_shot(window, screen, &out),
@@ -2022,12 +2364,40 @@ where
         Err(e) => (Value::Null, ActionOutcome::failed(format!("{e}"))),
         Ok(t) => {
             let tj = target_json(&t);
-            if let Err(reason) = pre(&cfg, &t) {
+            // Revision guard: if the caller pinned the tree it saw, make sure the
+            // tree is still that tree before any input is delivered. A stale pin
+            // is a refusal, not a silent retry against moved UI.
+            let stale = match util::revision_override() {
+                Some(expected) => match util::state_fingerprint(t.info.hwnd) {
+                    Ok(current) if current == expected => None,
+                    Ok(current) => Some(
+                        ActionRefusal::new(
+                            "stale_revision",
+                            format!("window tree changed since revision {expected} (now {current})"),
+                        )
+                        .with_extra("expected_revision", json!(expected))
+                        .with_extra("current_revision", json!(current))
+                        .with_suggestion("re-read cua state and retry with the new --revision"),
+                    ),
+                    Err(e) => Some(
+                        ActionRefusal::new(
+                            "revision_unavailable",
+                            format!("cannot read window revision: {e:#}"),
+                        )
+                        .with_suggestion("drop --revision or retry after the window is readable"),
+                    ),
+                },
+                None => None,
+            };
+            if let Some(r) = stale {
+                refusal = Some(r.clone());
+                (tj, ActionOutcome::refused(r.detail))
+            } else if let Err(reason) = pre(&cfg, &t) {
                 (tj, ActionOutcome::refused(reason))
             } else {
                 let mut lease_error: Option<ActionRefusal> = None;
                 if lease::applies() {
-                    match lease::acquire(&req.cmd, lease::ACTION_TTL) {
+                    match lease::acquire_for(&req.cmd, lease::ACTION_TTL, t.info.hwnd) {
                         Ok(guard) => _lease_guard = Some(guard),
                         Err(lease::LeaseError::Busy(h)) => {
                             lease_error = Some(
@@ -2127,6 +2497,7 @@ where
         }
     }
     outcome.apply(&mut receipt);
+    receipt.outcome = Some(classify_outcome(&receipt).to_string());
     // A physical Esc during a real-input sequence stops the remaining steps.
     // The status stays failed (part of the gesture may have landed), but the
     // flag and code tell the caller this was the user, not a broken target.
@@ -2173,6 +2544,19 @@ where
     let receipt = util::finish_action(&req.meta(), receipt, sig_after.as_deref());
     receipt.print();
     Ok(receipt.exit_code())
+}
+
+fn classify_outcome(r: &Receipt) -> &'static str {
+    match (r.status.as_str(), r.verification.as_str()) {
+        ("refused", _) => "refused",
+        ("ok", "passed") => "confirmed",
+        ("ok", "failed") => "partial",
+        ("ok", _) if r.effect.as_deref() == Some("verified") => "confirmed",
+        ("ok", _) if !r.dispatched => "suspected_noop",
+        ("ok", _) => "unverifiable",
+        (_, _) if r.dispatched => "partial",
+        _ => "suspected_noop",
+    }
 }
 
 fn strip_record_args(args: &[String]) -> Vec<String> {
@@ -2466,6 +2850,7 @@ fn cmd_state(
     no_shot: bool,
     out: Option<String>,
     diff: bool,
+    since: Option<&str>,
     redact: bool,
     patterns: bool,
     raw: bool,
@@ -2502,6 +2887,23 @@ fn cmd_state(
     } else {
         tree.nodes.clone()
     };
+    // Revision check: the caller already knows this tree. Returning early is
+    // the difference between 40 KB of identical nodes and a two-field answer.
+    if let Some(prev) = since.filter(|s| !s.is_empty()) {
+        if prev == tree.sig {
+            let v = json!({
+                "schema": "cua-observation-v1",
+                "status": "no_change",
+                "window": target_json(&t),
+                "revision": tree.sig,
+                "node_count": tree.nodes.len(),
+                "truncated": tree.truncated,
+                "since": prev,
+            });
+            util::print_json(&v);
+            return Ok(0);
+        }
+    }
     let state_id = util::new_state_id();
     let mut prev_elems: Vec<Value> = util::load_observation_nodes(t.info.hwnd)
         .and_then(|e| serde_json::from_value::<Vec<Value>>(e).ok())
@@ -2578,8 +2980,11 @@ fn cmd_state(
     util::save_last_observation(t.info.hwnd, &state_id);
 
     let v = json!({
+        "schema": "cua-observation-v1",
+        "status": "ok",
         "state_id": state_id,
         "window": target_json(&t),
+        "revision": tree.sig,
         "node_count": tree.nodes.len(),
         "truncated": tree.truncated,
         "errors": tree.errors,
@@ -3547,6 +3952,9 @@ fn node_from_cache(cache: &serde_json::Value, idx: usize) -> Result<serde_json::
 
 pub fn target_for_index(hwnd: isize, idx: usize) -> Result<ElementTarget> {
     let node = cached_node(hwnd, idx)?;
+    // Act-time guard: the cached node is the caller's claim; verify it still
+    // describes the live element before any input is delivered.
+    crate::guard::check(hwnd, idx, &node).map_err(|r| anyhow!(r))?;
     let rid: Vec<i32> = node["rid"]
         .as_array()
         .map(|a| a.iter().filter_map(|v| v.as_i64().map(|x| x as i32)).collect())

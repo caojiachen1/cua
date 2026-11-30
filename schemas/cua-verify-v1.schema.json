@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "cua-verify-v1",
+  "type": "object",
+  "required": [
+    "schema",
+    "status",
+    "reason"
+  ],
+  "properties": {
+    "schema": {
+      "const": "cua-verify-v1"
+    },
+    "status": {
+      "enum": [
+        "verified",
+        "failed",
+        "unknown"
+      ]
+    },
+    "reason": {
+      "type": "string"
+    },
+    "elapsed_ms": {
+      "type": "integer"
+    },
+    "revision": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "window": {
+      "type": "string"
+    },
+    "checks": {
+      "type": [
+        "array",
+        "object",
+        "null"
+      ]
+    }
+  },
+  "additionalProperties": true
+}

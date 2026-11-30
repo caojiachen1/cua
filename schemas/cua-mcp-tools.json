@@ -1,0 +1,599 @@
+[
+  {
+    "name": "cua_apps",
+    "description": "List top-level windows (or Start-menu launchable apps).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "all": {
+          "type": "boolean",
+          "description": "include every HWND, not just visible named windows"
+        },
+        "launchable": {
+          "type": "boolean",
+          "description": "list Start-menu apps (name + AUMID) instead of windows"
+        },
+        "full": {
+          "type": "boolean",
+          "description": "return the full receipt/observation instead of the compact --brief view"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "cua_state",
+    "description": "Observe one window: accessibility tree + screenshot + revision. Use `since` to ask for no_change/diff instead of a full tree.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "description": "title substring, title:Exact, process:name.exe, class:X, pid:N, or hwnd"
+        },
+        "depth": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 40
+        },
+        "no_shot": {
+          "type": "boolean"
+        },
+        "since": {
+          "type": "string",
+          "description": "revision returned by an earlier cua_state; a matching tree returns no_change"
+        },
+        "diff": {
+          "type": "boolean",
+          "description": "include a diff against the previous state"
+        },
+        "patterns": {
+          "type": "boolean"
+        },
+        "raw": {
+          "type": "boolean"
+        },
+        "full": {
+          "type": "boolean",
+          "description": "return the full receipt/observation instead of the compact --brief view"
+        }
+      },
+      "required": [
+        "window"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "cua_click",
+    "description": "Click a UIA element by index, or screen coordinates from a fresh observation.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string"
+        },
+        "index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "x": {
+          "type": "integer"
+        },
+        "y": {
+          "type": "integer"
+        },
+        "x_pct": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000
+        },
+        "y_pct": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000
+        },
+        "shot_id": {
+          "type": "string",
+          "description": "state_id from the observation the coordinates came from"
+        },
+        "right": {
+          "type": "boolean"
+        },
+        "middle": {
+          "type": "boolean"
+        },
+        "double": {
+          "type": "boolean"
+        },
+        "background": {
+          "type": "boolean"
+        },
+        "delivery": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "background",
+            "foreground"
+          ]
+        },
+        "revision": {
+          "type": "string",
+          "description": "refuse before delivery if the window tree changed since this revision"
+        },
+        "full": {
+          "type": "boolean",
+          "description": "return the full receipt/observation instead of the compact --brief view"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "cua_type",
+    "description": "Type text into the focused window, a target window, or one indexed field.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string"
+        },
+        "window": {
+          "type": "string"
+        },
+        "index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "background": {
+          "type": "boolean"
+        },
+        "replace": {
+          "type": "boolean"
+        },
+        "submit": {
+          "type": "boolean"
+        },
+        "paste": {
+          "type": "boolean"
+        },
+        "verify": {
+          "type": "boolean"
+        },
+        "revision": {
+          "type": "string"
+        },
+        "full": {
+          "type": "boolean",
+          "description": "return the full receipt/observation instead of the compact --brief view"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "cua_key",
+    "description": "Press a key combo such as ctrl+s or alt+F4.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "keys": {
+          "type": "string"
+        },
+        "window": {
+          "type": "string"
+        },
+        "background": {
+          "type": "boolean"
+        },
+        "confirm": {
+          "type": "boolean"
+        },
+        "revision": {
+          "type": "string"
+        },
+        "full": {
+          "type": "boolean",
+          "description": "return the full receipt/observation instead of the compact --brief view"
+        }
+      },
+      "required": [
+        "keys"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "cua_set_value",
+    "description": "Set a field through ValuePattern/RangeValue/LegacyIAccessible.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string"
+        },
+        "index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "value": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "string"
+        },
+        "full": {
+          "type": "boolean",
+          "description": "return the full receipt/observation instead of the compact --brief view"
+        }
+      },
+      "required": [
+        "window",
+        "index",
+        "value"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "cua_scroll",
+    "description": "Scroll a window by wheel notches, optionally background.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string"
+        },
+        "dx": {
+          "type": "integer"
+        },
+        "dy": {
+          "type": "integer"
+        },
+        "x": {
+          "type": "integer"
+        },
+        "y": {
+          "type": "integer"
+        },
+        "shot_id": {
+          "type": "string"
+        },
+        "background": {
+          "type": "boolean"
+        },
+        "revision": {
+          "type": "string"
+        },
+        "full": {
+          "type": "boolean",
+          "description": "return the full receipt/observation instead of the compact --brief view"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "cua_drag_path",
+    "description": "Drag along explicit screen points from a fresh observation.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "points": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            },
+            "minItems": 2,
+            "maxItems": 2
+          },
+          "minItems": 2
+        },
+        "shot_id": {
+          "type": "string"
+        },
+        "full": {
+          "type": "boolean",
+          "description": "return the full receipt/observation instead of the compact --brief view"
+        }
+      },
+      "required": [
+        "points",
+        "shot_id"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "cua_launch",
+    "description": "Launch an executable or Start-menu app in the background.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "exe": {
+          "type": "string"
+        },
+        "aumid": {
+          "type": "string"
+        },
+        "args": {
+          "type": "string"
+        },
+        "cwd": {
+          "type": "string"
+        },
+        "foreground": {
+          "type": "boolean"
+        },
+        "minimized": {
+          "type": "boolean"
+        },
+        "full": {
+          "type": "boolean",
+          "description": "return the full receipt/observation instead of the compact --brief view"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "cua_activate",
+    "description": "Bring a window to the foreground.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string"
+        },
+        "full": {
+          "type": "boolean",
+          "description": "return the full receipt/observation instead of the compact --brief view"
+        }
+      },
+      "required": [
+        "window"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "cua_wait",
+    "description": "Wait for a window to exist/disappear or an element condition to hold.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string"
+        },
+        "gone": {
+          "type": "boolean"
+        },
+        "foreground": {
+          "type": "boolean"
+        },
+        "index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "value": {
+          "type": "string"
+        },
+        "toggle": {
+          "type": "string",
+          "enum": [
+            "on",
+            "off",
+            "indeterminate"
+          ]
+        },
+        "selected": {
+          "type": "boolean"
+        },
+        "expanded": {
+          "type": "string",
+          "enum": [
+            "expanded",
+            "collapsed"
+          ]
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "interval_ms": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "full": {
+          "type": "boolean",
+          "description": "return the full receipt/observation instead of the compact --brief view"
+        }
+      },
+      "required": [
+        "window"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "cua_verify",
+    "description": "Evaluate typed window/element predicates until they hold or the timeout expires. Returns verified/failed/unknown with a reason.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string"
+        },
+        "json": {
+          "type": "string",
+          "description": "predicate object, e.g. {\"all\":[{\"element\":{\"index\":6},\"property\":\"value\",\"equals\":\"Ready\"}]}"
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "interval_ms": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "full": {
+          "type": "boolean",
+          "description": "return the full receipt/observation instead of the compact --brief view"
+        }
+      },
+      "required": [
+        "window",
+        "json"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "cua_settle",
+    "description": "Wait until the window's accessibility tree stops changing; returns the stable revision.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string"
+        },
+        "idle_ms": {
+          "type": "integer",
+          "minimum": 30
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 100
+        },
+        "full": {
+          "type": "boolean",
+          "description": "return the full receipt/observation instead of the compact --brief view"
+        }
+      },
+      "required": [
+        "window"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "cua_batch",
+    "description": "Run a sequence of CLI steps in one call; stops at the first failure unless continue_on_error.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "steps": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "description": "each step is an argv array, e.g. [\"click\",\"--window\",\"Notepad\",\"--index\",\"4\"]"
+        },
+        "continue_on_error": {
+          "type": "boolean"
+        },
+        "full": {
+          "type": "boolean",
+          "description": "return the full receipt/observation instead of the compact --brief view"
+        }
+      },
+      "required": [
+        "steps"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "cua_python",
+    "description": "Run one Python cell against the persistent interpreter and control host.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "fresh": {
+          "type": "boolean"
+        },
+        "full": {
+          "type": "boolean",
+          "description": "return the full receipt/observation instead of the compact --brief view"
+        }
+      },
+      "required": [
+        "code"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "cua_rec",
+    "description": "Control screen recording: start, stop, cancel, or status.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "start",
+            "stop",
+            "cancel",
+            "status"
+          ]
+        },
+        "window": {
+          "type": "string"
+        },
+        "fps": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 30
+        },
+        "out": {
+          "type": "string"
+        },
+        "max_seconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "full": {
+          "type": "boolean",
+          "description": "return the full receipt/observation instead of the compact --brief view"
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "cua_doctor",
+    "description": "One-call health report with canonical checks (binary, UIA, capture, lease, browser, child session, skills).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "full": {
+          "type": "boolean",
+          "description": "return the full receipt/observation instead of the compact --brief view"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+]

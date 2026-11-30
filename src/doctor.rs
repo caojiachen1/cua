@@ -102,6 +102,116 @@ pub fn run() -> Result<Value> {
         "child_session_id": crate::session::child_session_id(),
     });
 
+    // Canonical check list: stable ids, one status each, one actionable fix.
+    // `ok` is the answer to "can this host drive a desktop at all"; individual
+    // checks carry the degradations a caller may tolerate.
+    let mut checks: Vec<Value> = Vec::new();
+    let mut push = |id: &str, status: &str, detail: String, fix: &str| {
+        checks.push(json!({"id": id, "status": status, "detail": detail, "fix": fix}));
+    };
+    push(
+        "core",
+        "ok",
+        format!("cua {} on windows", env!("CARGO_PKG_VERSION")),
+        "",
+    );
+    push(
+        "daemon",
+        if daemon["running"].as_bool() == Some(true) { "ok" } else { "degraded" },
+        if daemon["running"].as_bool() == Some(true) {
+            format!("resident executor pid {}", daemon["pid"])
+        } else {
+            "resident executor not running (commands fall back to one-shot)".into()
+        },
+        "cua host start",
+    );
+    push(
+        "host",
+        if host["running"].as_bool() == Some(true) { "ok" } else { "degraded" },
+        if host["running"].as_bool() == Some(true) {
+            "python host reachable".into()
+        } else {
+            "python host not running (`cua python` starts it on demand)".into()
+        },
+        "cua python status",
+    );
+    push(
+        "uia",
+        if uia { "ok" } else { "unavailable" },
+        if uia { "UI Automation ready".into() } else { "UI Automation could not initialize".into() },
+        "check that the process is running in an interactive session",
+    );
+    push(
+        "capture",
+        if capture["ok"].as_bool() == Some(true) { "ok" } else { "degraded" },
+        if capture["ok"].as_bool() == Some(true) {
+            format!("{} via {}", capture["source"].as_str().unwrap_or("?"), capture["capture_route"].as_str().unwrap_or("?"))
+        } else {
+            capture["error"].as_str().unwrap_or("capture failed").to_string()
+        },
+        "try `cua shot --screen`, then re-run doctor",
+    );
+    push(
+        "browser_bridge",
+        if browser["daemon"].as_bool() == Some(true) { "ok" } else { "degraded" },
+        if browser["daemon"].as_bool() == Some(true) {
+            format!("daemon on port {}", browser["port"])
+        } else {
+            "browser bridge daemon not running (only browser commands need it)".into()
+        },
+        "cua browser start",
+    );
+    let child = crate::session::child_session_id();
+    push(
+        "session",
+        if child.is_some() { "ok" } else { "degraded" },
+        match child {
+            Some(id) => format!("running inside child session {id}"),
+            None => "interactive session; desktop input is shared with the user".into(),
+        },
+        "use `cua child start` for isolated runs",
+    );
+    let lease_path = crate::lease::path();
+    let lease_held = lease_path.is_file();
+    push(
+        "input_lease",
+        if crate::lease::applies() && lease_held { "degraded" } else { "ok" },
+        if !crate::lease::applies() {
+            "disabled by CUA_NO_INPUT_LEASE".into()
+        } else if lease_held {
+            "another cua process holds the desktop input lease".into()
+        } else {
+            "free".into()
+        },
+        "wait for the other session or set CUA_NO_INPUT_LEASE=1",
+    );
+    let serve_up = crate::util::data_dir()
+        .join("cache")
+        .join("perception-serve.json")
+        .is_file();
+    push(
+        "perception",
+        if serve_up || crate::perception::serve::enabled() { "ok" } else { "degraded" },
+        if serve_up {
+            "resident perception service is up".into()
+        } else if crate::perception::serve::enabled() {
+            "perception runs in-process (service starts on first use)".into()
+        } else {
+            "perception service disabled by CUA_PERCEPTION_SERVE=0".into()
+        },
+        "cua perception serve",
+    );
+    push(
+        "skills",
+        if skills["drift"].as_bool() == Some(true) { "degraded" } else { "ok" },
+        if skills["drift"].as_bool() == Some(true) {
+            "installed skill version differs from this core".into()
+        } else {
+            "skill version matches".into()
+        },
+        "cua skill sync",
+    );
+
     let ok = uia && capture["ok"].as_bool() == Some(true);
     Ok(json!({
         "schema": "cua-doctor-v1",
@@ -119,6 +229,18 @@ pub fn run() -> Result<Value> {
         "permission": crate::perm::self_info(),
         "session": session,
         "skills": skills,
+        "checks": checks,
         "problems": problems,
     }))
+}
+
+/// The stable subset for machine clients: `doctor --json` prints exactly this.
+pub fn canonical(report: &Value) -> Value {
+    json!({
+        "schema": "cua-doctor-json-v1",
+        "version": report["version"].clone(),
+        "ok": report["ok"].clone(),
+        "checks": report["checks"].clone(),
+        "problems": report["problems"].clone(),
+    })
 }

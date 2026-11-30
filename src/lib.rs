@@ -3,12 +3,18 @@
 // external tests and development probes can exercise them without spawning
 // the whole CLI.
 pub mod action;
+pub mod bench;
 pub mod capture;
 pub mod capture_helper;
 pub mod capture_wgc;
+pub mod form;
+pub mod guard;
 pub mod input;
 pub mod lease;
 pub mod perception;
+pub mod stream;
+pub mod traj;
 pub mod uia;
 pub mod util;
+pub mod verify;
 pub mod win;

@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "cua-guard-metrics-v1",
+  "type": "object",
+  "required": [
+    "schema",
+    "checked",
+    "would_refuse",
+    "refused"
+  ],
+  "properties": {
+    "schema": {
+      "const": "cua-guard-metrics-v1"
+    },
+    "checked": {
+      "type": "integer"
+    },
+    "would_refuse": {
+      "type": "integer"
+    },
+    "refused": {
+      "type": "integer"
+    },
+    "last_refusal": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "last_refusal_at": {
+      "type": "string"
+    }
+  }
+}

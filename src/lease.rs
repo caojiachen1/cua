@@ -14,7 +14,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Threading::{
@@ -39,6 +39,9 @@ pub struct Holder {
     pub expires_ms: u64,
     #[serde(default)]
     pub nonce: String,
+    /// "desktop" or "hwnd:<id>"; older lease files default to the desktop.
+    #[serde(default)]
+    pub scope: String,
 }
 
 impl Holder {
@@ -49,6 +52,7 @@ impl Holder {
             "session": self.session,
             "cmd": self.cmd,
             "since": self.since,
+            "scope": self.scope,
         })
     }
 }
@@ -183,18 +187,72 @@ fn stale(holder: &Holder) -> bool {
 
 /// Try to become the desktop controller.
 pub fn acquire(cmd: &str, ttl: Duration) -> Result<Lease, LeaseError> {
-    let path = path();
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+    let holder = new_holder(cmd, ttl, "desktop");
+    // A window-scoped holder still owns input for that window, so a desktop
+    // action (screen click, foreground key, launch) must wait for it.
+    if let Some(h) = live_scoped(None) {
+        return Err(LeaseError::Busy(h));
     }
-    let holder = Holder {
+    acquire_at(&path(), holder, None)
+}
+
+/// Window-scoped lease: two sessions may drive two different windows, but not
+/// the same window and never while a desktop-wide action holds the desktop.
+pub fn acquire_for(cmd: &str, ttl: Duration, hwnd: isize) -> Result<Lease, LeaseError> {
+    if let Some(h) = live_holder(&path()) {
+        return Err(LeaseError::Busy(h));
+    }
+    let holder = new_holder(cmd, ttl, &format!("hwnd:{hwnd}"));
+    acquire_at(&scoped_path(hwnd), holder, Some(hwnd))
+}
+
+fn new_holder(cmd: &str, ttl: Duration, scope: &str) -> Holder {
+    Holder {
         session: crate::util::session(),
         pid: std::process::id(),
         cmd: cmd.to_string(),
         since: crate::util::now_iso(),
         expires_ms: now_ms().saturating_add(ttl.as_millis() as u64),
         nonce: nonce(),
-    };
+        scope: scope.to_string(),
+    }
+}
+
+fn leases_dir() -> PathBuf {
+    path().parent().unwrap_or_else(|| Path::new(".")).join("leases")
+}
+
+fn scoped_path(hwnd: isize) -> PathBuf {
+    leases_dir().join(format!("window-{hwnd}.json"))
+}
+
+fn live_holder(path: &PathBuf) -> Option<Holder> {
+    read_holder(path).filter(|h| !stale(h))
+}
+
+/// Any live window lease other than `except`.
+fn live_scoped(except: Option<isize>) -> Option<Holder> {
+    let dir = leases_dir();
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if except
+            .map(|h| path == scoped_path(h))
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        if let Some(h) = live_holder(&path) {
+            return Some(h);
+        }
+    }
+    None
+}
+
+fn acquire_at(path: &PathBuf, holder: Holder, _hwnd: Option<isize>) -> Result<Lease, LeaseError> {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
     // create_new is the atomic test-and-set. If the file exists, either take
     // over a stale/dead holder or report it as busy. A remove/create race just
     // retries; after three rounds the current holder wins.
@@ -207,7 +265,7 @@ pub fn acquire(cmd: &str, ttl: Duration) -> Result<Lease, LeaseError> {
                     let _ = std::fs::remove_file(&path);
                     return Err(LeaseError::Io(e));
                 }
-                return Ok(Lease { path, nonce: holder.nonce, owned: true });
+                return Ok(Lease { path: path.clone(), nonce: holder.nonce, owned: true });
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 match read_holder(&path) {
@@ -294,6 +352,25 @@ mod tests {
             acquire("type", Duration::from_secs(5)).is_ok(),
             "an expired lease must not deadlock the desktop"
         );
+    }
+
+    #[test]
+    fn window_leases_allow_distinct_windows() {
+        let _env = env_lock();
+        let _tmp = TempLease::new("scoped");
+        let a = acquire_for("click", Duration::from_secs(30), 101).unwrap();
+        let b = acquire_for("type", Duration::from_secs(30), 202).unwrap();
+        match acquire_for("click", Duration::from_secs(30), 101) {
+            Err(LeaseError::Busy(h)) => assert_eq!(h.scope, "hwnd:101"),
+            _ => panic!("the same window must not be driven twice"),
+        }
+        assert!(
+            matches!(acquire("key", Duration::from_secs(30)), Err(LeaseError::Busy(_))),
+            "a desktop action must wait for window leases"
+        );
+        drop(a);
+        drop(b);
+        assert!(acquire("key", Duration::from_secs(30)).is_ok());
     }
 
     #[test]

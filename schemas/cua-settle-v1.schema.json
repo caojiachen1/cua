@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "cua-settle-v1",
+  "type": "object",
+  "required": [
+    "schema",
+    "status",
+    "revision"
+  ],
+  "properties": {
+    "schema": {
+      "const": "cua-settle-v1"
+    },
+    "status": {
+      "enum": [
+        "settled",
+        "timeout",
+        "unknown"
+      ]
+    },
+    "revision": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "changes": {
+      "type": "integer"
+    },
+    "frame_changes": {
+      "type": "integer"
+    },
+    "idle_ms": {
+      "type": "integer"
+    },
+    "elapsed_ms": {
+      "type": "integer"
+    },
+    "window": {
+      "type": "string"
+    },
+    "reason": {
+      "type": "string"
+    }
+  }
+}

@@ -3,6 +3,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const RECEIPT_SCHEMA: &str = "cua-action-receipt-v1";
@@ -112,6 +113,9 @@ pub fn compact_json(v: &serde_json::Value) -> serde_json::Value {
 /// byte-for-byte the old pretty JSON; `--brief`/`CUA_BRIEF=1` selects the
 /// compact view.
 pub fn print_json(v: &serde_json::Value) {
+    // Trajectory capture must see the full payload before --brief compacts it;
+    // a recorder that only saw the agent view would lose audit fields.
+    crate::traj::capture_output(v);
     let mut out = std::io::stdout();
     if brief_enabled() {
         let mut compacted = compact_json(v);
@@ -279,6 +283,10 @@ pub struct Receipt {
     /// verified | unverifiable
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effect: Option<String>,
+    /// Five-state outcome for agent escalation:
+    /// confirmed | partial | unverifiable | suspected_noop | refused
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
     /// machine-readable refusal code (e.g. background_unavailable)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
@@ -378,6 +386,7 @@ impl Receipt {
             actual_delivery: None,
             route: None,
             effect: None,
+            outcome: None,
             code: None,
             interrupted_by_user: false,
             suggestion: None,
@@ -680,6 +689,30 @@ pub fn clear_observation_override() {
 
 pub fn observation_override() -> Option<String> {
     OBS_OVERRIDE.lock().ok().and_then(|g| g.clone())
+}
+
+/// Per-invocation UI-tree revision (`--revision <sig>`). Every mutating action
+/// checks it against the target's current tree before delivery; a changed tree
+/// refuses with `stale_revision` instead of acting on a stale element.
+static REV_OVERRIDE: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn set_revision_override(rev: &str) {
+    let rev = rev.trim();
+    if !rev.is_empty() {
+        if let Ok(mut g) = REV_OVERRIDE.lock() {
+            *g = Some(rev.to_string());
+        }
+    }
+}
+
+pub fn clear_revision_override() {
+    if let Ok(mut g) = REV_OVERRIDE.lock() {
+        *g = None;
+    }
+}
+
+pub fn revision_override() -> Option<String> {
+    REV_OVERRIDE.lock().ok().and_then(|g| g.clone())
 }
 
 fn load_observation_by_id(id: &str, hwnd: isize) -> Option<serde_json::Value> {

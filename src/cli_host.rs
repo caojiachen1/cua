@@ -804,7 +804,16 @@ pub(crate) fn should_proxy(cmd: &crate::Cmd) -> bool {
             | crate::Cmd::Settings
             | crate::Cmd::Agent { .. }
             | crate::Cmd::SelfUpdate { .. }
-            | crate::Cmd::Doctor
+            | crate::Cmd::Doctor { .. }
+            | crate::Cmd::Msaa { .. }
+            | crate::Cmd::Mcp { .. }
+            | crate::Cmd::Bench { .. }
+            | crate::Cmd::Verify { .. }
+            | crate::Cmd::Settle { .. }
+            | crate::Cmd::Traj { .. }
+            | crate::Cmd::Schema { .. }
+            | crate::Cmd::Stream { .. }
+            | crate::Cmd::FormPlan { .. }
             | crate::Cmd::Skill { .. }
             | crate::Cmd::Perm { .. }
             | crate::Cmd::Browser { .. }

@@ -53,6 +53,10 @@ pub struct Node {
     /// [value, minimum, maximum]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub range: Option<[f64; 3]>,
+    /// MSAA role exposed through LegacyIAccessible (e.g. BUTTONDROPDOWN).
+    /// Filled only with --patterns: it costs one pattern call per node.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub patterns: Vec<String>,
 }
@@ -266,6 +270,11 @@ pub fn walk_window_opts(hwnd: HWND, opts: WalkOptions) -> Result<Tree> {
         } else {
             Vec::new()
         };
+        let role = if opts.with_patterns {
+            legacy_role(&el)
+        } else {
+            None
+        };
         sig_parts.push(format!(
             "{}|{}|{}|{:?}|{}|{}|{}|{}|{:?}",
             ctype,
@@ -297,6 +306,7 @@ pub fn walk_window_opts(hwnd: HWND, opts: WalkOptions) -> Result<Tree> {
             selected,
             expanded,
             range,
+            role,
             patterns,
         });
 
@@ -682,6 +692,79 @@ fn pattern_names_for(el: &UIElement, ctype: &str) -> Vec<String> {
         probe!(UIVirtualizedItemPattern, "VirtualizedItem");
     }
     v
+}
+
+/// MSAA role from LegacyIAccessible. UIA can flatten a VCL/SAL split button
+/// into a plain Button; the legacy role keeps BUTTONDROPDOWN/BUTTONMENU
+/// distinguishable, which is what the native oleacc path would provide.
+fn legacy_role(el: &UIElement) -> Option<String> {
+    let p = el.get_pattern::<UILegacyIAccessiblePattern>().ok()?;
+    let role = p.get_role().ok()?;
+    let name = match role {
+        1 => "TITLEBAR",
+        2 => "MENUBAR",
+        3 => "SCROLLBAR",
+        4 => "GRIP",
+        8 => "ALERT",
+        9 => "WINDOW",
+        10 => "CLIENT",
+        11 => "MENUPOPUP",
+        12 => "MENUITEM",
+        13 => "TOOLTIP",
+        14 => "APPLICATION",
+        15 => "DOCUMENT",
+        16 => "PANE",
+        17 => "CHART",
+        18 => "DIALOG",
+        19 => "BORDER",
+        20 => "GROUPING",
+        21 => "SEPARATOR",
+        22 => "TOOLBAR",
+        23 => "STATUSBAR",
+        24 => "TABLE",
+        25 => "COLUMNHEADER",
+        26 => "ROWHEADER",
+        27 => "COLUMN",
+        28 => "ROW",
+        29 => "CELL",
+        30 => "LINK",
+        31 => "HELPBALLOON",
+        32 => "CHARACTER",
+        33 => "LIST",
+        34 => "LISTITEM",
+        35 => "OUTLINE",
+        36 => "OUTLINEITEM",
+        37 => "PAGETAB",
+        38 => "PROPERTYPAGE",
+        39 => "INDICATOR",
+        40 => "GRAPHIC",
+        41 => "STATICTEXT",
+        42 => "TEXT",
+        43 => "PUSHBUTTON",
+        44 => "CHECKBUTTON",
+        45 => "RADIOBUTTON",
+        46 => "COMBOBOX",
+        47 => "DROPLIST",
+        48 => "PROGRESSBAR",
+        49 => "DIAL",
+        50 => "HOTKEYFIELD",
+        51 => "SLIDER",
+        52 => "SPINBUTTON",
+        53 => "DIAGRAM",
+        54 => "ANIMATION",
+        55 => "EQUATION",
+        56 => "BUTTONDROPDOWN",
+        57 => "BUTTONMENU",
+        58 => "BUTTONDROPDOWNGRID",
+        59 => "WHITESPACE",
+        60 => "PAGETABLIST",
+        61 => "CLOCK",
+        62 => "SPLITBUTTON",
+        63 => "IPADDRESS",
+        64 => "OUTLINEBUTTON",
+        _ => return None,
+    };
+    Some(name.to_string())
 }
 
 /// Bounded actionability sample for the perception router. Probing every node's

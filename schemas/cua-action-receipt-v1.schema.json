@@ -1,0 +1,127 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "cua-action-receipt-v1",
+  "type": "object",
+  "required": [
+    "schema",
+    "tool",
+    "cmd",
+    "ts",
+    "target",
+    "dispatched",
+    "status",
+    "verification",
+    "evidence"
+  ],
+  "properties": {
+    "schema": {
+      "const": "cua-action-receipt-v1"
+    },
+    "tool": {
+      "type": "string"
+    },
+    "cmd": {
+      "type": "string"
+    },
+    "ts": {
+      "type": "string"
+    },
+    "target": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "dispatched": {
+      "type": "boolean"
+    },
+    "status": {
+      "enum": [
+        "ok",
+        "refused",
+        "failed"
+      ]
+    },
+    "detail": {
+      "type": "string"
+    },
+    "elapsed_ms": {
+      "type": "integer"
+    },
+    "state_id": {
+      "type": "string"
+    },
+    "verification": {
+      "enum": [
+        "not_requested",
+        "passed",
+        "failed",
+        "unknown"
+      ]
+    },
+    "evidence": {
+      "enum": [
+        "complete",
+        "incomplete"
+      ]
+    },
+    "input_mode": {
+      "type": "string"
+    },
+    "delivery": {
+      "enum": [
+        "auto",
+        "background",
+        "foreground"
+      ]
+    },
+    "actual_delivery": {
+      "enum": [
+        "background",
+        "foreground",
+        "a11y"
+      ]
+    },
+    "route": {
+      "enum": [
+        "uia_pixel",
+        "uia",
+        "pen",
+        "post_message",
+        "send_input",
+        "none"
+      ]
+    },
+    "effect": {
+      "enum": [
+        "verified",
+        "unverifiable"
+      ]
+    },
+    "outcome": {
+      "enum": [
+        "confirmed",
+        "partial",
+        "unverifiable",
+        "suspected_noop",
+        "refused"
+      ]
+    },
+    "code": {
+      "type": "string"
+    },
+    "suggestion": {
+      "type": "string"
+    },
+    "interrupted_by_user": {
+      "type": "boolean"
+    },
+    "safety_mode": {
+      "enum": [
+        "standard",
+        "full"
+      ]
+    }
+  },
+  "additionalProperties": true
+}

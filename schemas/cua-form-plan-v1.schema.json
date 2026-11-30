@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "cua-form-plan-v1",
+  "type": "object",
+  "required": [
+    "schema",
+    "plan",
+    "unmatched"
+  ],
+  "properties": {
+    "schema": {
+      "const": "cua-form-plan-v1"
+    },
+    "window": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "revision": {
+      "type": "string"
+    },
+    "fields_total": {
+      "type": "integer"
+    },
+    "matched": {
+      "type": "integer"
+    },
+    "ambiguous": {
+      "type": "integer"
+    },
+    "plan": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "index",
+          "matched_key",
+          "score"
+        ],
+        "properties": {
+          "index": {
+            "type": "integer"
+          },
+          "type": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "matched_key": {
+            "type": "string"
+          },
+          "score": {
+            "type": "number"
+          },
+          "reason": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "unmatched": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}

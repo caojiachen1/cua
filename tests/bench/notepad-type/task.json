@@ -1,0 +1,12 @@
+{
+  "name": "notepad-type",
+  "description": "Open Notepad and type a known string; the evaluator reads the edit control back through UIA.",
+  "variants": [
+    {
+      "id": 0,
+      "setup": "setup.ps1",
+      "oracle": "oracle.ps1",
+      "evaluate": "evaluate.ps1"
+    }
+  ]
+}

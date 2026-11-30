@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "cua-bench-summary-v1",
+  "type": "object",
+  "required": [
+    "schema",
+    "task",
+    "total",
+    "passed",
+    "results"
+  ],
+  "properties": {
+    "schema": {
+      "const": "cua-bench-summary-v1"
+    },
+    "task": {
+      "type": "string"
+    },
+    "run_id": {
+      "type": "string"
+    },
+    "total": {
+      "type": "integer"
+    },
+    "passed": {
+      "type": "integer"
+    },
+    "avg_reward": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "pass_at_k": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "results": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    }
+  }
+}

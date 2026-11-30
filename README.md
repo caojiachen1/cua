@@ -135,6 +135,39 @@ opts out). Every command accepts `--observation-id <id>` to resolve `--index` ag
 immutable snapshot — a wrong id fails instead of silently re-observing. Screenshots report a
 graded `status` (`captured` / `suspected_black` / `no_pixels` / `capture_failed`).
 
+## Agent surface
+
+Everything an external agent needs is on the CLI, including the pieces that used to live in
+the caller: an MCP server, revision-aware observation, typed verification, trajectories,
+task benchmarks and machine-readable schemas.
+
+```powershell
+cua mcp                                  # stdio MCP server (17 tools, each takes full:true)
+cua mcp --config --client desktop          # print a client snippet
+cua mcp --install --client desktop         # write the client config (backs up the file)
+cua state --window W --since REV          # status:"no_change" when the tree is unchanged
+cua state --window W                      # status/revision; pass revision to actions
+cua verify --window W --json PREDICATE    # verified | failed | unknown + reason
+cua settle --window W                     # wait for tree + frames to stop changing
+cua settle --window W --rect x,y,w,h      # only hash the dirty region
+cua doctor --json                         # fixed checks[] for "can I act, and why not"
+cua traj start --name run1                # one JSON output per step, screenshots copied
+cua traj export --name run1 --format atif --out run1.json  # ATIF-v1.8 or jsonl
+cua bench run tests/bench/notepad-type    # setup -> oracle -> evaluate, reward + pass@k
+cua schema --out .\schemas                # JSON Schemas for receipts/observations/MCP
+cua schema --check --out .\schemas        # drift gate used by CI
+cua form-plan --window W --values JSON    # score fact -> field (plan only, no typing)
+cua stream --window W                     # watch-only MJPEG in a browser
+cua msaa --window W                       # native oleacc/IAccessible diagnostic tree
+```
+
+Indexed actions accept `--guard off|shadow|guard|on` (env `CUA_GUARD`). `shadow` counts what
+would be refused in `<data>\guard\metrics.json`; `guard` refuses before delivery when the
+element's name/type/rect moved; `on` adds a two-frame pixel check of the target crop. A
+`--revision` pin refuses with `code:"stale_revision"`, and every receipt carries a five-state
+`outcome` (`confirmed|partial|unverifiable|suspected_noop|refused`) instead of overloading
+`effect`.
+
 ## Resident executor
 
 `cua.exe` is the small launcher; `cua-core.exe` is the full CLI. When the resident executor
@@ -155,7 +188,7 @@ cua --brief apps
 Brief mode omits audit fields (`schema`, `tool`, `ts`, `dispatched`, `elapsed_ms`,
 `input_mode`, `delivery`, `route`, `effect`, `sig`, `observation`, normal-case
 `verification`/`evidence`/`safety_mode`), empty values and redundant false flags. It keeps
-`status`, `detail`, `state_id`, `target`, `nodes`, `screenshot`, `diff`, `code` and
+`status`, `detail`, `state_id`, `target`, `nodes`, `screenshot`, `diff`, `code`, `outcome` and
 `suggestion`; exit codes and safety behavior are unchanged. Without the flag, output is the
 full historical JSON. `cua --brief apps` lists only visible named/foreground windows; add
 `--all` to include every HWND. `cua --brief browser list` reduces the catalog to
@@ -182,11 +215,13 @@ starting it concurrently from several shells (the single-instance race is not ha
 ## Concurrency and user stop
 
 Main-session actions hold a small input lease under the data root while they run. A second
-process that tries to act gets `code: "BUSY"` (exit 2) with the holder's pid/session/cmd/since
-instead of interleaving keystrokes and clicks. Observation never takes the lease, a dead
-holder expires by pid/TTL, and Python cells hold it from their first mutation until the cell
-ends. `CUA_NO_INPUT_LEASE=1` disables the lease; child-session and sandbox actions are exempt
-because they have their own input desktops.
+process that tries to act on the same window gets `code: "BUSY"` (exit 2) with the holder's
+pid/session/cmd/since instead of interleaving keystrokes and clicks. Leases are per window
+(`control/leases/window-<hwnd>.json`), so two sessions may drive two different windows;
+desktop-wide actions still take the global lease and wait for window leases. Observation never
+takes the lease, a dead holder expires by pid/TTL, and Python cells hold it from their first
+mutation until the cell ends. `CUA_NO_INPUT_LEASE=1` disables the lease; child-session and
+sandbox actions are exempt because they have their own input desktops.
 
 Holding Esc during a real-input sequence (click, scroll, drag, type, key) stops the remaining
 steps, releases any held mouse button and marks the receipt `interrupted_by_user: true` with
@@ -196,8 +231,7 @@ steps, releases any held mouse button and marks the receipt `interrupted_by_user
 
 Windows blocks UIA and synthetic input across integrity levels without a useful error. Failed
 actions now carry `permission_context` with the target's, foreground's and cua's integrity
-level, elevation and UIAccess; `cua perm --window W` (or `--pid N`) prints the same diagnosis
-and exits 3 when it is not `ok`. `cua daemon elevate` stops the resident executor, re-launches
+level, elevation and UIAccess; `cua perm --window W` (or `--pid N`) prints the same diagnosisand exits 3 when it is not `ok`. `cua daemon elevate` stops the resident executor, re-launches
 it with `ShellExecuteExW("runas")` and waits for its new pipe advertisement; the next command
 reconnects. The agent never clicks the UAC dialog — the user approves it on the secure desktop.
 
