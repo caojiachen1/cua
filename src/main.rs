@@ -833,7 +833,7 @@ enum Cmd {
         #[arg(long)]
         continue_on_error: bool,
     },
-    /// Run one Python cell against the persistent cua control host
+    /// Run Python cells against a persistent interpreter + control host
     Python {
         /// Script to execute (default: read --code from the command line)
         file: Option<String>,
@@ -843,7 +843,16 @@ enum Cmd {
         /// Open a persistent interactive Python session instead of one cell
         #[arg(long)]
         repl: bool,
-        /// Cell timeout in milliseconds; the whole process tree is killed on expiry
+        /// One-shot cell in a fresh interpreter (the pre-session behavior)
+        #[arg(long)]
+        fresh: bool,
+        /// Show the persistent Python session (pid/cells/idle), starting nothing
+        #[arg(long)]
+        status: bool,
+        /// Stop the persistent Python session and discard its namespace
+        #[arg(long)]
+        reset: bool,
+        /// Cell timeout in milliseconds; the Python session is killed on expiry
         #[arg(long, default_value_t = 120000)]
         timeout_ms: u64,
         /// Python executable (default: --python, CUA_PYTHON, then cua settings → Python)
@@ -1629,11 +1638,14 @@ fn dispatch(cmd: Cmd) -> i32 {
             ),
             Cmd::Close { window, confirm, record } => cmd_window_op(&window, "close", record, confirm),
             Cmd::Batch { file, continue_on_error } => cmd_batch(&file, continue_on_error),
-            Cmd::Python { file, code, repl, timeout_ms, python, max_width } => {
+            Cmd::Python { file, code, repl, fresh, status, reset, timeout_ms, python, max_width } => {
                 python_cell::run(python_cell::Args {
                     file,
                     code,
                     repl,
+                    fresh,
+                    status,
+                    reset,
                     timeout_ms,
                     python,
                     max_width,

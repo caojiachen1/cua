@@ -43,6 +43,29 @@ def _host() -> HostClient:
     return _client
 
 
+def _begin_cell() -> None:
+    # A cell owns one host connection. Closing the previous one releases the
+    # desktop input lease and the host's single pipe instance, so a new cell
+    # (or another agent) can take over.
+    global _client, _last
+    if _client is not None:
+        try:
+            _client.close()
+        finally:
+            _client = None
+    _last = None
+    _reset_events()
+
+
+def _end_cell() -> None:
+    global _client
+    if _client is not None:
+        try:
+            _client.close()
+        finally:
+            _client = None
+
+
 def _default_width() -> int:
     try:
         return int(os.environ.get("CUA_PYTHON_MAX_WIDTH", "1280"))

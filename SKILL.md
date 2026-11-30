@@ -265,12 +265,16 @@ Batch steps may be objects. A completed step can publish JSON for the next arg:
 array-index lookup is supported; unknown paths, objects and null error out, and no
 expression is evaluated. Legacy argv arrays still work.
 
-For multi-step desktop work, prefer one Python cell over a long batch: the control host
-stays resident, so observe/click/type inside the cell are local pipe calls.
+For multi-step desktop work, prefer one Python cell over a long batch: both the control host
+and the Python interpreter stay resident, so observe/click/type inside and across cells are
+local pipe calls.
 
 ```powershell
 cua python -c "import cua; o=cua.observe(window='Notepad'); cua.click(index=6, observation_id=o['observation_id']); cua.type('hi')"
 cua python .\task.py --timeout-ms 60000
+cua python --status      # pid / cells / idle; starts nothing
+cua python --reset       # stop the worker, discard its namespace
+cua python --fresh -c "..."  # one-shot interpreter, no shared state
 ```
 
 `cua` is preloaded. `observe` returns `observation_id`/`shot_id`, `nodes`, and a downscaled
@@ -279,8 +283,10 @@ When `window`/`hwnd` is explicit, index actions use that window's latest observa
 `observation_id` pins one. The SDK mirrors the CLI: `get_value`/`set_value`, `toggle`,
 `select`/`select_add`/`select_remove`, `expand`/`collapse`, `set_range`/`get_range`, `hover`,
 `minimize`/`maximize`/`restore`, `resize`, `close(confirm=True)`. Use `cua.activate(...)`
-before real typing/key input; `background=True` keeps focus untouched. A cell has a fresh
-namespace; the host persists across cells. A timeout kills the Python tree, not the host.
+before real typing/key input; `background=True` keeps focus untouched. Variables and imports
+persist across cells in one session. A timeout kills the worker and the next cell starts from
+a clean namespace; an exception keeps the partial bindings. Each cell closes its host
+connection at cell end, which releases the desktop input lease.
 
 By default the cell uses the embeddable Python beside `cua.exe`. `cua settings` → `Python`
 can switch to the first `python.exe` on PATH or a chosen directory; `--python` and

@@ -120,7 +120,7 @@ fn read_message_timeout(handle: HANDLE, buffer: &mut [u8], timeout: Duration) ->
     }
 }
 
-fn write_message(handle: HANDLE, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_message(handle: HANDLE, bytes: &[u8]) -> Result<()> {
     let mut written = 0u32;
     unsafe {
         WriteFile(handle, Some(bytes), Some(&mut written), None)

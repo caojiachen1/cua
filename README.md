@@ -185,18 +185,29 @@ steps, releases any held mouse button and marks the receipt `interrupted_by_user
 
 ## Python cells
 
-`cua python` runs one Python cell against a persistent local control host. The cell gets a
-fresh Python process and namespace on every call; variables do not leak between cells. The
-host stays alive, so many actions inside one cell are local named-pipe calls instead of one
-full CLI process per action.
+`cua python` runs Python cells against two resident processes: the Rust control host and a
+Python worker that keeps one interpreter namespace alive across calls. Variables, imports and
+open handles survive between cells, so an agent can explore in one call and act in the next
+without paying interpreter startup. `--fresh` keeps the one-shot behavior (a new interpreter
+per call); `--reset` stops the worker and discards the namespace; `--status` shows its pid,
+cell count and idle time.
 
 ```powershell
 cua python -c "import cua; o=cua.observe(window='Notepad'); print(o['nodes'][:3])"
 cua python .\script.py --timeout-ms 60000
+cua python --status
+cua python --reset
+cua python --fresh -c "print('isolated')"             # one-shot interpreter
 cua python --repl                                     # interactive session, same SDK
 cua host status                                       # inspect the resident host
 cua host stop
 ```
+
+A cell opens one host connection and closes it when the cell ends: that boundary releases the
+desktop input lease and the host's single pipe instance. An exception keeps the partial
+bindings for the next cell; a cell timeout kills the Python worker, so the next cell starts
+from a clean namespace. The worker exits after 30 idle minutes (`CUA_PYTHON_IDLE_MIN`, `0`
+disables).
 
 The SDK is preinstalled on `PYTHONPATH`; a cell does not need to install packages. A Python 3
 runtime ships next to the binary (`python\python.exe`) and is the default. `cua settings` →
@@ -232,8 +243,8 @@ so a shell that captures the cell output returns normally.
 
 A cell runs with the current user's permissions. Treat `cua python` as an opt-in power tool:
 review the script before running it, keep the timeout (default 120 s) and the output envelope
-(`stdout`/`stderr`/`events`/`images`/`error`). A timeout kills the whole Python process tree;
-the host is unaffected.
+(`stdout`/`stderr`/`events`/`images`/`error`). A timeout kills the Python worker (and any
+processes it spawned), not the control host; the next cell starts with a fresh namespace.
 
 ## Child-session Edge (independent profile)
 
