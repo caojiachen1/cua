@@ -15,7 +15,7 @@ pub fn set_brief(enabled: bool) {
     BRIEF.store(enabled, Ordering::Relaxed);
 }
 
-fn env_truthy(name: &str) -> bool {
+pub fn env_truthy(name: &str) -> bool {
     std::env::var(name)
         .ok()
         .map(|v| {
@@ -282,6 +282,9 @@ pub struct Receipt {
     /// machine-readable refusal code (e.g. background_unavailable)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
+    /// true when the user physically held Esc and the input sequence stopped
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub interrupted_by_user: bool,
     /// concrete next step for a refusal
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suggestion: Option<String>,
@@ -296,6 +299,10 @@ fn verification_default() -> String {
 
 fn evidence_default() -> String {
     "complete".into()
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 pub struct ActionMeta {
@@ -368,6 +375,7 @@ impl Receipt {
             route: None,
             effect: None,
             code: None,
+            interrupted_by_user: false,
             suggestion: None,
             safety_mode: Some(if load_config().full_mode {
                 "full".into()

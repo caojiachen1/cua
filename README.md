@@ -170,6 +170,19 @@ The executor has no idle timeout and is not auto-started at login; run `cua daem
 once per session or after `cua daemon stop`. `daemon start` reuses a live host; avoid
 starting it concurrently from several shells (the single-instance race is not hardened yet).
 
+## Concurrency and user stop
+
+Main-session actions hold a small input lease under the data root while they run. A second
+process that tries to act gets `code: "BUSY"` (exit 2) with the holder's pid/session/cmd/since
+instead of interleaving keystrokes and clicks. Observation never takes the lease, a dead
+holder expires by pid/TTL, and Python cells hold it from their first mutation until the cell
+ends. `CUA_NO_INPUT_LEASE=1` disables the lease; child-session and sandbox actions are exempt
+because they have their own input desktops.
+
+Holding Esc during a real-input sequence (click, scroll, drag, type, key) stops the remaining
+steps, releases any held mouse button and marks the receipt `interrupted_by_user: true` with
+`code: "interrupted_by_user"` (exit 1). Message-level `--background` input is not interrupted.
+
 ## Python cells
 
 `cua python` runs one Python cell against a persistent local control host. The cell gets a

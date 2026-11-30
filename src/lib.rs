@@ -6,6 +6,7 @@ pub mod action;
 pub mod capture;
 pub mod capture_wgc;
 pub mod input;
+pub mod lease;
 pub mod perception;
 pub mod uia;
 pub mod util;

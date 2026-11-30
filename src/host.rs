@@ -334,6 +334,9 @@ struct HostState {
 struct Host {
     token: String,
     state: HostState,
+    /// Desktop input lease for the current Python cell. A cell takes it on its
+    /// first mutating op and releases it when the cell's connection closes.
+    lease: Option<crate::lease::Lease>,
 }
 
 /// Ops that change focus, text, selection, window state or inject input.
@@ -378,8 +381,11 @@ fn serve(pipe: Option<String>, token: Option<String>) -> Result<i32> {
     };
     write_info(&info)?;
     let mut buffer = vec![0u8; MAX_MESSAGE];
-    let mut host = Host { token, state: HostState::default() };
+    let mut host = Host { token, state: HostState::default(), lease: None };
     loop {
+        // A fresh connection is a fresh cell: no lease may survive from the
+        // previous client even if its disconnect path was skipped.
+        host.lease = None;
         let connected = unsafe { ConnectNamedPipe(handle, None) };
         if connected.is_err() {
             let err = unsafe { GetLastError() };
@@ -403,7 +409,16 @@ fn serve(pipe: Option<String>, token: Option<String>) -> Result<i32> {
             } else {
                 match host.handle(&request) {
                     Ok(v) => v,
-                    Err(e) => json!({"ok": false, "code": 1, "error": e.to_string()}),
+                    Err(e) => {
+                        let mut v = json!({"ok": false, "code": 1, "error": e.to_string()});
+                        // A physical Esc during a real-input action is a user
+                        // stop, not a host failure: make it machine-readable.
+                        if crate::input::take_user_interrupted() {
+                            v["code"] = json!("interrupted_by_user");
+                            v["interrupted_by_user"] = json!(true);
+                        }
+                        v
+                    }
                 }
             };
             host.audit(&request, &response);
@@ -415,6 +430,9 @@ fn serve(pipe: Option<String>, token: Option<String>) -> Result<i32> {
                 return Ok(0);
             }
         }
+        // The Python process closed the pipe: the cell ended, so does its
+        // hold on the desktop.
+        host.lease = None;
         let _ = unsafe { DisconnectNamedPipe(handle) };
     }
     close(handle);
@@ -423,6 +441,7 @@ fn serve(pipe: Option<String>, token: Option<String>) -> Result<i32> {
 
 impl Host {
     fn handle(&mut self, request: &Value) -> Result<Value> {
+        crate::input::reset_user_interrupt();
         let op = request.get("op").and_then(Value::as_str).unwrap_or("ping");
         // The resident host is the Python SDK's actuator. It bypasses
         // `cua`'s CLI dispatch, so without this every SDK click ran with no
@@ -430,6 +449,30 @@ impl Host {
         // it with the same short tail the CLI uses; reads never light it.
         let control = is_control_op(op);
         if control {
+            if crate::lease::applies() {
+                match self.lease.as_mut() {
+                    Some(lease) => lease.touch(crate::lease::CELL_TTL),
+                    None => match crate::lease::acquire(op, crate::lease::CELL_TTL) {
+                        Ok(lease) => self.lease = Some(lease),
+                        Err(crate::lease::LeaseError::Busy(holder)) => {
+                            return Ok(json!({
+                                "ok": false,
+                                "code": "BUSY",
+                                "error": format!(
+                                    "desktop input is busy: '{}' (pid {}, session {}, since {})",
+                                    holder.cmd, holder.pid, holder.session, holder.since
+                                ),
+                                "holder": holder.describe(),
+                            }));
+                        }
+                        Err(crate::lease::LeaseError::Io(e)) => {
+                            return Err(anyhow!(
+                                "input lease unavailable: {e}; set CUA_NO_INPUT_LEASE=1 to bypass"
+                            ));
+                        }
+                    },
+                }
+            }
             crate::control::begin("控制", op);
         }
         let result = (|| -> Result<Value> {

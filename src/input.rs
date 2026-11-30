@@ -1,8 +1,9 @@
 // input.rs — SendInput mouse/keyboard, text entry, key chords, and event strategy.
 use anyhow::{anyhow, bail, Result};
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    MapVirtualKeyW, SendInput, VkKeyScanW, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+    GetAsyncKeyState, MapVirtualKeyW, SendInput, VkKeyScanW, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
     KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
     MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
     MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
@@ -25,6 +26,49 @@ impl MouseFlags {
     pub const UP_R: u32 = MOUSEEVENTF_RIGHTUP.0;
     pub const DOWN_M: u32 = MOUSEEVENTF_MIDDLEDOWN.0;
     pub const UP_M: u32 = MOUSEEVENTF_MIDDLEUP.0;
+}
+
+// ---------------- user interrupt ----------------
+
+/// Latched when a real-input sequence stops because the user holds Esc. The
+/// CLI consumes it when it builds the action receipt; the resident Python host
+/// reports it on the response object. Background (message-level) input is not
+/// governed by this: it never takes the user's keyboard or pointer.
+static USER_INTERRUPT: AtomicBool = AtomicBool::new(false);
+
+/// Physical Esc state. `SendInput` updates the same async state, so every
+/// check runs before cua injects a key of its own.
+pub fn escape_down() -> bool {
+    unsafe { (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16) & 0x8000 != 0 }
+}
+
+/// Clear the latch at command start: the resident executor and the Python host
+/// both reuse one process, so a previous interrupt must not leak forward.
+pub fn reset_user_interrupt() {
+    USER_INTERRUPT.store(false, Ordering::SeqCst);
+}
+
+/// Consume the latch; true when the command was stopped by the user.
+pub fn take_user_interrupted() -> bool {
+    USER_INTERRUPT.swap(false, Ordering::SeqCst)
+}
+
+fn interrupted() -> bool {
+    if USER_INTERRUPT.load(Ordering::SeqCst) {
+        return true;
+    }
+    if escape_down() {
+        USER_INTERRUPT.store(true, Ordering::SeqCst);
+        return true;
+    }
+    false
+}
+
+fn check_escape() -> Result<()> {
+    if interrupted() {
+        bail!("interrupted by user (Esc)");
+    }
+    Ok(())
 }
 
 /// Which mouse button a click presses. UIA patterns only have left semantics,
@@ -182,12 +226,19 @@ fn send_inputs(inputs: &[INPUT], what: &str) -> Result<()> {
 }
 
 pub fn click(x: i32, y: i32, btn: ClickBtn, double: bool) -> Result<()> {
+    // Esc before the pointer even moves: nothing was dispatched.
+    check_escape()?;
     move_to(x, y)?;
     std::thread::sleep(std::time::Duration::from_millis(30));
+    // Esc during the settle delay: the cursor moved, but no button went down.
+    check_escape()?;
     let (down_flag, up_flag, data) = btn.mouse();
     let times = if double { 2 } else { 1 };
     for i in 0..times {
+        // Between the two clicks of a double-click: stop without a held button.
+        check_escape()?;
         send_inputs(&[mouse_input(down_flag, 0, 0, data)], "button down")?;
+        // A down without its up would leave the physical button held.
         std::thread::sleep(std::time::Duration::from_millis(25));
         send_inputs(&[mouse_input(up_flag, 0, 0, data)], "button up")?;
         if i + 1 < times {
@@ -212,11 +263,12 @@ fn wheel_events(dx: i32, dy: i32) -> Vec<(bool, u32)> {
 }
 
 pub fn scroll(x: i32, y: i32, dx: i32, dy: i32) -> Result<()> {
+    check_escape()?;
     move_to(x, y)?;
     std::thread::sleep(std::time::Duration::from_millis(30));
-    let mut inputs = Vec::new();
+    let mut events = Vec::new();
     for (horizontal, data) in wheel_events(dx, dy) {
-        inputs.push(INPUT {
+        events.push(INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
                 mi: MOUSEINPUT {
@@ -230,15 +282,24 @@ pub fn scroll(x: i32, y: i32, dx: i32, dy: i32) -> Result<()> {
             },
         });
     }
-    if inputs.is_empty() {
+    if events.is_empty() {
         bail!("scroll needs a non-zero dx or dy");
     }
-    send_inputs(&inputs, "scroll")
+    // A large wheel count was previously one unbreakable batch. Three notches
+    // per batch keeps the gesture smooth while giving Esc a chance to stop a
+    // runaway scroll between batches.
+    for chunk in events.chunks(3) {
+        check_escape()?;
+        send_inputs(chunk, "scroll")?;
+    }
+    Ok(())
 }
 
 pub fn drag(x1: i32, y1: i32, x2: i32, y2: i32) -> Result<()> {
+    check_escape()?;
     move_to(x1, y1)?;
     std::thread::sleep(std::time::Duration::from_millis(80));
+    check_escape()?;
     send_inputs(&[mouse_input(MouseFlags::DOWN_L, 0, 0, 0)], "drag button down")?;
     let finish = |why: Option<anyhow::Error>| -> Result<()> {
         // A failed step must not leave the physical button held down.
@@ -251,6 +312,10 @@ pub fn drag(x1: i32, y1: i32, x2: i32, y2: i32) -> Result<()> {
     std::thread::sleep(std::time::Duration::from_millis(80));
     let steps = 24;
     for i in 1..=steps {
+        if interrupted() {
+            // Release the button first, then report the stop.
+            return finish(Some(anyhow!("interrupted by user (Esc)")));
+        }
         let t = i as f32 / steps as f32;
         let x = (x1 as f32 + (x2 - x1) as f32 * t) as i32;
         let y = (y1 as f32 + (y2 - y1) as f32 * t) as i32;
@@ -447,6 +512,9 @@ pub fn parse_combo(spec: &str) -> Result<KeyCombo> {
 }
 
 pub fn press_combo(combo: &KeyCombo) -> Result<()> {
+    // Esc before any key goes down: nothing was dispatched. (A combo whose
+    // own key is Esc is unaffected: the check runs before it is injected.)
+    check_escape()?;
     let mut down: Vec<INPUT> = Vec::new();
     let mut up: Vec<INPUT> = Vec::new();
     for m in &combo.modifiers {
@@ -471,6 +539,11 @@ pub fn type_text(text: &str) -> Result<()> {
     // KEYEVENTF_UNICODE per UTF-16 unit; newlines become Enter presses (Safer than CRLF injection)
     let mut events = 0usize;
     for ch in text.chars() {
+        // Every character is a complete down/up pair, so stopping here never
+        // leaves a key held; the text simply ends early.
+        if interrupted() {
+            bail!("interrupted by user (Esc)");
+        }
         if ch == '\n' {
             let combo = parse_combo("enter")?;
             press_combo(&combo)?;
@@ -808,5 +881,14 @@ mod tests {
         assert!(is_extended_vk(VK_HOME.0 as u16));
         assert!(is_extended_vk(VK_INSERT.0 as u16));
         assert!(!is_extended_vk(VK_SPACE.0 as u16));
+    }
+
+    #[test]
+    fn interrupt_latch_is_consumed_once() {
+        reset_user_interrupt();
+        assert!(!take_user_interrupted());
+        USER_INTERRUPT.store(true, Ordering::SeqCst);
+        assert!(take_user_interrupted());
+        assert!(!take_user_interrupted(), "a consumed interrupt must not leak");
     }
 }

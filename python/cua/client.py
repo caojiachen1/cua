@@ -24,9 +24,10 @@ PING_TIMEOUT = 2.0
 
 
 class CuaError(RuntimeError):
-    def __init__(self, message: str, code: int = 1):
+    def __init__(self, message: str, code: int | str = 1):
         super().__init__(message)
         self.code = code
+        self.interrupted_by_user = False
 
 
 class _Info:
@@ -196,7 +197,17 @@ class HostClient:
             _write(handle, raw)
             data = json.loads(_read(handle, self._buffer, self.call_timeout).decode("utf-8"))
         if not data.get("ok"):
-            raise CuaError(str(data.get("error") or "cua host error"), int(data.get("code") or 1))
+            raw_code = data.get("code")
+            if isinstance(raw_code, str):
+                code: int | str = raw_code
+            else:
+                try:
+                    code = int(raw_code or 1)
+                except (TypeError, ValueError):
+                    code = 1
+            error = CuaError(str(data.get("error") or "cua host error"), code)
+            error.interrupted_by_user = bool(data.get("interrupted_by_user"))
+            raise error
         return data
 
     def ping(self) -> bool:

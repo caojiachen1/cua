@@ -483,6 +483,15 @@ same hidden desktop.
   restores the list without confirmation. Full mode warns on stderr for every command and
   `cua check` reports `safety.mode: "full"`.
 - Windows-logo key refused. `close` and `alt+f4` need `--confirm`.
+- Desktop input is leased: one cua process (or one Python cell) owns the keyboard/pointer
+  at a time. A conflicting action returns `status:"refused"`, `code:"BUSY"` with the
+  holder (pid/session/cmd/since) and exit 2 — wait, or use `cua child`/`cua sandbox` for
+  parallel work. Observation never takes the lease; a dead holder expires automatically.
+  `CUA_NO_INPUT_LEASE=1` bypasses the lease for deliberate parallel probing.
+- Holding Esc stops a real-input sequence (click/scroll/drag/type/key) between steps;
+  held mouse buttons are released and the receipt carries `interrupted_by_user: true`,
+  `code: "interrupted_by_user"`, exit 1. Stop the task and ask before retrying. Background
+  (message-level) input is not interrupted.
 - Coordinate actions need a fresh shot_id. Policy can be tuned in
   `%LOCALAPPDATA%\cua\config.json` (`deny_processes`, `require_shot_id_for_coords`).
 - Pointer preview: every mutating desktop command draws a click-through fake cursor at the

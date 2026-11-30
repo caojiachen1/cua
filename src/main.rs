@@ -18,6 +18,7 @@ mod capture_wgc;
 mod edge;
 mod host;
 mod input;
+mod lease;
 mod ocr;
 mod perception;
 mod pointer;
@@ -1435,6 +1436,9 @@ pub(crate) fn run_cli_argv(argv: &[String]) -> i32 {
 }
 
 fn dispatch(cmd: Cmd) -> i32 {
+    // The resident executor reuses one process for many commands: an Esc that
+    // stopped the previous action must not mark this one.
+    input::reset_user_interrupt();
     // A real user click while the main-session control overlay is live leaves
     // a marker. It is a latch, not a one-shot: every following command is
     // refused until the 30 s TTL expires or the user presses the pill's
@@ -1878,6 +1882,9 @@ where
     let cfg = util::load_config();
     let mut report: Option<ActionReport> = None;
     let mut refusal: Option<ActionRefusal> = None;
+    // Held until this action finishes; Drop releases the desktop for the next
+    // session. Declared here so the guard outlives the `f` call below.
+    let mut _lease_guard: Option<lease::Lease> = None;
     let (target, outcome) = match target_of() {
         Err(e) => (Value::Null, ActionOutcome::failed(format!("{e}"))),
         Ok(t) => {
@@ -1885,21 +1892,53 @@ where
             if let Err(reason) = pre(&cfg, &t) {
                 (tj, ActionOutcome::refused(reason))
             } else {
-                match f(&t) {
-                    Ok(result) => {
-                        let r = result.into();
-                        let outcome = ActionOutcome::ok(r.detail.clone(), r.state_id.clone());
-                        report = Some(r);
-                        (tj, outcome)
+                let mut lease_error: Option<ActionRefusal> = None;
+                if lease::applies() {
+                    match lease::acquire(&req.cmd, lease::ACTION_TTL) {
+                        Ok(guard) => _lease_guard = Some(guard),
+                        Err(lease::LeaseError::Busy(h)) => {
+                            lease_error = Some(
+                                ActionRefusal::new(
+                                    "BUSY",
+                                    format!(
+                                        "desktop input is busy: '{}' (pid {}, session {}, since {})",
+                                        h.cmd, h.pid, h.session, h.since
+                                    ),
+                                )
+                                .with_suggestion(
+                                    "another cua session is driving the desktop; wait for it, or use cua child/sandbox for parallel work",
+                                ),
+                            );
+                        }
+                        Err(lease::LeaseError::Io(e)) => {
+                            lease_error = Some(ActionRefusal::new(
+                                "lease_unavailable",
+                                format!("input lease unavailable: {e}; set CUA_NO_INPUT_LEASE=1 to bypass"),
+                            ));
+                        }
                     }
-                    Err(e) => match e.downcast_ref::<ActionRefusal>() {
-                        Some(r) => {
-                            let outcome = ActionOutcome::refused(r.detail.clone());
-                            refusal = Some(r.clone());
+                }
+                if let Some(r) = lease_error {
+                    let outcome = ActionOutcome::refused(r.detail.clone());
+                    refusal = Some(r);
+                    (tj, outcome)
+                } else {
+                    match f(&t) {
+                        Ok(result) => {
+                            let r = result.into();
+                            let outcome = ActionOutcome::ok(r.detail.clone(), r.state_id.clone());
+                            report = Some(r);
                             (tj, outcome)
                         }
-                        None => (tj, ActionOutcome::failed(format!("{e:#}"))),
-                    },
+                        Err(e) => match e.downcast_ref::<ActionRefusal>() {
+                            Some(r) => {
+                                let outcome = ActionOutcome::refused(r.detail.clone());
+                                refusal = Some(r.clone());
+                                (tj, outcome)
+                            }
+                            None => (tj, ActionOutcome::failed(format!("{e:#}"))),
+                        },
+                    }
                 }
             }
         }
@@ -1936,6 +1975,14 @@ where
         .and_then(|r| r.suggestion.clone())
         .or_else(|| report.as_ref().and_then(|r| r.suggestion.clone()));
     outcome.apply(&mut receipt);
+    // A physical Esc during a real-input sequence stops the remaining steps.
+    // The status stays failed (part of the gesture may have landed), but the
+    // flag and code tell the caller this was the user, not a broken target.
+    if input::take_user_interrupted() {
+        receipt.interrupted_by_user = true;
+        receipt.code = Some("interrupted_by_user".into());
+        receipt.suggestion = Some("user pressed Esc — stop and ask before retrying".into());
+    }
     // A refused/failed action should tell the caller what to do next. The prefixes
     // are cua's own stable wording, so this is mapping rather than guessing.
     if receipt.status != "ok" && receipt.suggestion.is_none() {
