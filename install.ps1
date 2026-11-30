@@ -15,11 +15,16 @@ $zipPath = Join-Path $root "dist\cua-$version-win64.zip"
 # A resident host, preview overlay, perception service or browser daemon locks
 # one of the installed binaries on Windows; stop them before replacing them.
 if (Test-Path "$root\bin\cua.exe") {
-    & "$root\bin\cua.exe" daemon stop 2>$null | Out-Null
-    & "$root\bin\cua.exe" host stop 2>$null | Out-Null
-    & "$root\bin\cua.exe" preview stop 2>$null | Out-Null
-    & "$root\bin\cua.exe" perception serve --stop 2>$null | Out-Null
-    & "$root\bin\cua.exe" browser stop 2>$null | Out-Null
+    # Native stderr becomes a terminating error under $ErrorActionPreference =
+    # "Stop" (full mode warns on every command), so relax it for the stops.
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "SilentlyContinue"
+    & "$root\bin\cua.exe" daemon stop 2>&1 | Out-Null
+    & "$root\bin\cua.exe" host stop 2>&1 | Out-Null
+    & "$root\bin\cua.exe" preview stop 2>&1 | Out-Null
+    & "$root\bin\cua.exe" perception serve --stop 2>&1 | Out-Null
+    & "$root\bin\cua.exe" browser stop 2>&1 | Out-Null
+    $ErrorActionPreference = $prevEap
 }
 
 $usePrebuilt = (-not $ForceBuild) -and (Test-Path $zipPath)
@@ -131,8 +136,12 @@ Write-Host "== [4/6] install browser extension" -ForegroundColor Cyan
 # copy in bin\ so the host manifest points at the binary that stays installed.
 $installedCua = Join-Path $root "bin\cua.exe"
 if (Test-Path $installedCua) {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
     & $installedCua browser install | Out-Host
-    if ($LASTEXITCODE -ne 0) {
+    $browserExit = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
+    if ($browserExit -ne 0) {
         Write-Host "   warning: cua browser install failed; run it again after the install" -ForegroundColor Yellow
     }
 } else {
@@ -155,7 +164,13 @@ if ($userPath -notlike "*$root\bin*") {
 }
 
 Write-Host "== [6/6] smoke test" -ForegroundColor Cyan
-$ver = & "$root\bin\cua.exe" check | ConvertFrom-Json
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+$checkRaw = & "$root\bin\cua.exe" check
+$checkExit = $LASTEXITCODE
+$ErrorActionPreference = $prevEap
+if ($checkExit -ne 0) { throw "cua check failed (exit $checkExit)" }
+$ver = $checkRaw | ConvertFrom-Json
 if ($ver.uia -ne "ok") { throw "UIA unavailable: $($ver | ConvertTo-Json -Compress)" }
 Write-Host ("   cua {0} ok — UIA ok, screen {1}x{2}" -f $ver.version, $ver.screen.primary[0], $ver.screen.primary[1]) -ForegroundColor Green
 
