@@ -32,7 +32,7 @@ use windows::Win32::Graphics::Gdi::{
     GetTextExtentPoint32W, HALFTONE, SetDIBitsToDevice,
     HBRUSH, HDC, HFONT, HGDIOBJ, HBITMAP, InvalidateRect, IntersectClipRect,
     MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, OUT_DEFAULT_PRECIS,
-    PAINTSTRUCT, SRCCOPY, SaveDC, RestoreDC, PS_SOLID,
+    PAINTSTRUCT, SRCCOPY, SaveDC, RestoreDC, PS_SOLID, Polygon,
     SelectObject, SetBkMode, SetStretchBltMode, SetTextColor, StretchDIBits, TRANSPARENT,
     ScreenToClient, UpdateWindow, SetWindowRgn,
 };
@@ -3440,7 +3440,7 @@ impl ViewerApp {
                     self.draw_shield(memdc, content);
                 }
             } else {
-                let (src_x, src_y, src_w, src_h) =
+                let (src_x, src_y, _, _) =
                     source_region(&frame, self.app_mode, self.app_focus.as_ref());
                 let mut bmi = BITMAPINFO::default();
                 bmi.bmiHeader = BITMAPINFOHEADER {
@@ -3503,18 +3503,11 @@ impl ViewerApp {
                 if saved != 0 {
                     let _ = unsafe { RestoreDC(memdc, saved) };
                 }
-                self.draw_pointer(
-                    memdc,
-                    fit,
-                    src_x,
-                    src_y,
-                    src_w as u16,
-                    src_h as u16,
-                    frame.width(),
-                    frame.height(),
-                    clip,
-                );
+                // Control input is local: the remote pointer is delayed and
+                // can be hidden or fully transparent, which left the surface
+                // with no cursor at all. Always paint the local arrow instead.
                 self.draw_agent_cursor(memdc, fit, &frame, src_x, src_y, clip);
+                self.draw_local_cursor(memdc, clip);
                 if self.app_mode && self.shield {
                     self.draw_shield(memdc, fit);
                 }
@@ -4984,7 +4977,20 @@ impl ViewerApp {
 
     fn on_mouse_move(&mut self, x: i32, y: i32) {
         let was_over_titlebar = self.mouse_over_titlebar();
+        let previous_local = self.mouse_local;
         self.mouse_local = Some((x, y));
+        // The controlling surface hides the system cursor; keep the custom
+        // arrow's old and new cells dirty so it never leaves a trail.
+        if !self.args.read_only {
+            if let Some((old_x, old_y)) = previous_local {
+                if let Some(rect) = self.local_cursor_rect_at(old_x, old_y) {
+                    let _ = unsafe { InvalidateRect(self.hwnd, Some(&rect), false) };
+                }
+            }
+            if let Some(rect) = self.local_cursor_rect_at(x, y) {
+                let _ = unsafe { InvalidateRect(self.hwnd, Some(&rect), false) };
+            }
+        }
         if was_over_titlebar != self.mouse_over_titlebar() {
             let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
         }
@@ -5271,6 +5277,7 @@ impl ViewerApp {
         }
     }
 
+    #[allow(dead_code)]
     fn ensure_pointer_cache(
         &mut self,
         hdc: HDC,
@@ -5318,6 +5325,7 @@ impl ViewerApp {
         true
     }
 
+    #[allow(dead_code)]
     fn draw_pointer(
         &mut self,
         hdc: HDC,
@@ -5329,21 +5337,21 @@ impl ViewerApp {
         source_w: u16,
         source_h: u16,
         clip: RECT,
-    ) {
+    ) -> bool {
         // Observation uses the local Windows pointer. Drawing the delayed
         // remote pointer on top of it produces two cursors and makes the
         // window feel as if it has grabbed the mouse.
-        if !self.mouse_inside || self.mouse_over_titlebar() {
+        if !self.mouse_inside || self.mouse_over_titlebar() || self.settings_open {
             self.cursor_rect = None;
-            return;
+            return false;
         }
         if self.args.read_only {
             self.cursor_rect = None;
-            return;
+            return false;
         }
         if !self.pointer_visible || self.app_mode && self.app_focus.is_none() {
             self.cursor_rect = None;
-            return;
+            return false;
         }
         let pointer_x = i32::from(self.pointer_x);
         let pointer_y = i32::from(self.pointer_y);
@@ -5353,7 +5361,7 @@ impl ViewerApp {
             || pointer_y >= src_y + i32::from(src_h)
         {
             self.cursor_rect = None;
-            return;
+            return false;
         }
 
         let scale_x = (dst.right - dst.left) as f32 / f32::from(source_w.max(1));
@@ -5362,10 +5370,20 @@ impl ViewerApp {
         let local_y = (pointer_y - src_y) as f32;
         let scale = scale_x.min(scale_y);
         let pointer = self.pointer_bitmap.clone();
+        // A hidden remote cursor can still publish a fully transparent
+        // bitmap. Treat it as absent so the local fallback below is used
+        // instead of painting nothing over the control surface.
+        if pointer
+            .as_ref()
+            .is_none_or(|pointer| pointer.bitmap_data.chunks_exact(4).all(|px| px[3] == 0))
+        {
+            self.cursor_rect = None;
+            return false;
+        }
 
         let (x, y, width, height) = if let Some(pointer) = pointer.as_ref() {
             if !self.ensure_pointer_cache(hdc, pointer) {
-                return;
+                return false;
             }
             (
                 (dst.left as f32 + local_x * scale_x - pointer.hotspot_x as f32 * scale)
@@ -5392,7 +5410,7 @@ impl ViewerApp {
             bottom: y + height,
         };
         if !intersects(rect, clip) {
-            return;
+            return false;
         }
         unsafe {
             let saved = SaveDC(hdc);
@@ -5426,6 +5444,92 @@ impl ViewerApp {
             }
         }
         self.cursor_rect = Some(rect);
+        true
+    }
+
+    /// Bounding box of the custom arrow for damage tracking. The viewer hides
+    /// the system cursor over the remote surface; without this fallback a
+    /// session that never publishes a remote pointer bitmap has no cursor at
+    /// all.
+    fn local_cursor_rect_at(&self, x: i32, y: i32) -> Option<RECT> {
+        if self.args.read_only
+            || !self.mouse_inside
+            || self.mouse_over_titlebar()
+            || self.settings_open
+            || self.app_mode && self.shield
+        {
+            return None;
+        }
+        let content = self.content_rect()?;
+        if x < content.left || x >= content.right || y < content.top || y >= content.bottom {
+            return None;
+        }
+        let unit = self.s(1).max(1);
+        let pad = unit.max(2);
+        let rect = RECT {
+            left: x - pad,
+            top: y - pad,
+            right: x + unit * 12 + pad,
+            bottom: y + unit * 19 + pad,
+        };
+        let clipped = intersect(rect, content);
+        (clipped.right > clipped.left && clipped.bottom > clipped.top).then_some(clipped)
+    }
+
+    fn draw_local_cursor(&mut self, hdc: HDC, clip: RECT) -> bool {
+        if self.args.read_only
+            || !self.mouse_inside
+            || self.mouse_over_titlebar()
+            || self.settings_open
+            || self.app_mode && self.shield
+        {
+            return false;
+        }
+        let mut point = POINT::default();
+        if unsafe { GetCursorPos(&mut point) }.is_err() {
+            return false;
+        }
+        if !unsafe { ScreenToClient(self.hwnd, &mut point) }.as_bool() {
+            return false;
+        }
+        let Some(rect) = self.local_cursor_rect_at(point.x, point.y) else {
+            return false;
+        };
+        if !intersects(rect, clip) {
+            return false;
+        }
+        let unit = self.s(1).max(1);
+        let x = point.x;
+        let y = point.y;
+        // Classic arrow: hotspot at the top-left, white fill with a black
+        // outline so it stays visible over both light and dark remote content.
+        let points = [
+            POINT { x, y },
+            POINT { x, y: y + unit * 18 },
+            POINT { x: x + unit * 4, y: y + unit * 12 },
+            POINT { x: x + unit * 7, y: y + unit * 19 },
+            POINT { x: x + unit * 9, y: y + unit * 18 },
+            POINT { x: x + unit * 6, y: y + unit * 11 },
+            POINT { x: x + unit * 11, y: y + unit * 11 },
+        ];
+        unsafe {
+            let saved = SaveDC(hdc);
+            let _ = IntersectClipRect(hdc, clip.left, clip.top, clip.right, clip.bottom);
+            let brush = CreateSolidBrush(rgb(255, 255, 255));
+            let pen = CreatePen(PS_SOLID, unit.max(1), rgb(0, 0, 0));
+            let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
+            let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+            let _ = Polygon(hdc, &points);
+            let _ = SelectObject(hdc, old_pen);
+            let _ = SelectObject(hdc, old_brush);
+            let _ = DeleteObject(HGDIOBJ(pen.0));
+            let _ = DeleteObject(HGDIOBJ(brush.0));
+            if saved != 0 {
+                let _ = RestoreDC(hdc, saved);
+            }
+        }
+        self.cursor_rect = Some(rect);
+        true
     }
 
     fn draw_agent_cursor(
@@ -5999,17 +6103,20 @@ unsafe extern "system" fn wndproc(
                     let _ = unsafe { ScreenToClient(hwnd, &mut point) };
                     let mut client = RECT::default();
                     let _ = unsafe { GetClientRect(hwnd, &mut client) };
-                    let (header, footer, settings_open, read_only) =
-                        app.map_or((0, 0, false, false), |app| {
+                    let (header, footer, settings_open, read_only, has_surface) =
+                        app.map_or((0, 0, false, false, false), |app| {
                             (
                                 app.header_height(),
                                 app.footer_height(),
                                 app.settings_open,
                                 app.args.read_only,
+                                app.frame.is_some()
+                                    || app.app_mode
+                                        && (app.wgc_frame.is_some() || app.wgc_error.is_some()),
                             )
                         });
                     let over_chrome = point.y < header || point.y >= client.bottom - footer;
-                    let cursor = if settings_open || over_chrome || read_only {
+                    let cursor = if settings_open || over_chrome || read_only || !has_surface {
                         unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default()
                     } else {
                         HCURSOR(ptr::null_mut())
