@@ -25,11 +25,17 @@ if (-not $SkipBuild) {
     # A resident host, preview overlay, perception service or browser daemon
     # locks one of the old binaries on Windows.
     if (Test-Path "$root\bin\cua.exe") {
-        & "$root\bin\cua.exe" daemon stop 2>$null | Out-Null
-        & "$root\bin\cua.exe" host stop 2>$null | Out-Null
-        & "$root\bin\cua.exe" preview stop 2>$null | Out-Null
-        & "$root\bin\cua.exe" perception serve --stop 2>$null | Out-Null
-        & "$root\bin\cua.exe" browser stop 2>$null | Out-Null
+        # Native stderr becomes a terminating error under $ErrorActionPreference
+        # = "Stop" (the CLI warns about full mode on every command), so the
+        # stop sequence runs with the preference relaxed.
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "SilentlyContinue"
+        & "$root\bin\cua.exe" daemon stop 2>&1 | Out-Null
+        & "$root\bin\cua.exe" host stop 2>&1 | Out-Null
+        & "$root\bin\cua.exe" preview stop 2>&1 | Out-Null
+        & "$root\bin\cua.exe" perception serve --stop 2>&1 | Out-Null
+        & "$root\bin\cua.exe" browser stop 2>&1 | Out-Null
+        $ErrorActionPreference = $prevEap
     }
     $features = @()
     if ($Cuda) { $features += "cuda" }
