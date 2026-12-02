@@ -41,4 +41,32 @@ if (failed) {
   console.error(`${failed} extension script(s) do not parse — fix before shipping.`);
   process.exit(1);
 }
-console.log('extension scripts: all parse');
+
+// Tool names are dispatcher map keys: a second registration of the same name
+// silently replaces the first, so the tool the docs describe may not be the
+// one that runs. Keep every name unique and catch it at check time.
+const registrations = [];
+for (const file of walk(extDir).filter((p) => p.endsWith('.js'))) {
+  const text = readFileSync(file, 'utf8')
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/^\s*\/\/.*$/gm, '');
+  const re = /\b(?:R|dispatcher\.register)\(\s*['"]([a-zA-Z0-9_.]+)['"]/g;
+  for (const m of text.matchAll(re)) registrations.push({ name: m[1], file });
+}
+const byName = new Map();
+for (const r of registrations) {
+  if (byName.has(r.name)) {
+    failed++;
+    console.error(
+      `FAIL duplicate tool registration "${r.name}": ${relative(root, byName.get(r.name))} and ${relative(root, r.file)}`
+    );
+  } else {
+    byName.set(r.name, r.file);
+  }
+}
+
+if (failed) {
+  console.error(`${failed} extension check(s) failed — fix before shipping.`);
+  process.exit(1);
+}
+console.log(`extension scripts: all parse; ${byName.size} tool names unique`);

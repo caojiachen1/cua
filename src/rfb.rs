@@ -1,14 +1,17 @@
 // rfb.rs — minimal RFB (VNC) protocol server in pure Rust.
-// Reference behavior: TightVNC server (RFB 3.8 handshake, None auth, Raw
-// encoding, client-driven framebuffer updates, pointer/key injection via
+// Reference behavior: TightVNC server (RFB 3.8 handshake, VNC Authentication,
+// Raw encoding, client-driven framebuffer updates, pointer/key injection via
 // SendInput into the *current* session).
 //
 // Runs as `cua rfb-server --port 5901` inside whichever session should be
 // watched: GDI capture is session-local, so the routing flag plays no role.
 
 use anyhow::{bail, Context, Result};
+use des::cipher::{Block, BlockCipherEncrypt, KeyInit};
+use des::Des;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, VkKeyScanW, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
     KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
@@ -24,17 +27,18 @@ use windows::Win32::Foundation::HWND;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub fn cmd_rfb_server(port: u16) -> Result<i32> {
+    let password = load_or_create_password()?;
     // The server is started through Task Scheduler in the child session.  A
     // console-subsystem exe launched that way gets a visible console window on
     // the child desktop; detach it so the watched desktop stays clean.
     let _ = unsafe { windows::Win32::System::Console::FreeConsole() };
     let listener = TcpListener::bind(("127.0.0.1", port))
         .with_context(|| format!("bind 127.0.0.1:{port}"))?;
-    log_line(&format!("listening 127.0.0.1:{port}"));
+    log_line(&format!("listening 127.0.0.1:{port} (VNC authentication)"));
     for stream in listener.incoming() {
         match stream {
             Ok(s) => {
-                if let Err(e) = serve_client(s) {
+                if let Err(e) = serve_client(s, &password) {
                     eprintln!("rfb client ended: {e:#}");
                 }
             }
@@ -44,8 +48,8 @@ pub fn cmd_rfb_server(port: u16) -> Result<i32> {
     Ok(0)
 }
 
-/// 一个客户端一条连接：握手 → ServerInit → 消息循环。
-fn serve_client(mut stream: TcpStream) -> Result<()> {
+/// One client: version exchange → VNC Authentication → ServerInit → messages.
+fn serve_client(mut stream: TcpStream, password: &[u8; 8]) -> Result<()> {
     stream.set_nodelay(true).ok();
 
     // ---- 版本交换 ----
@@ -58,16 +62,31 @@ fn serve_client(mut stream: TcpStream) -> Result<()> {
         .and_then(|m| m.trim().parse().ok())
         .unwrap_or(8);
 
-    // ---- 安全握手：仅 None(type=1)。3.3 服务器直接发 u32；3.7+ 发列表 ----
+    // ---- 安全握手：仅 VNC Authentication（type=2）----
+    // RFB 3.3 sends the chosen type as u32; 3.7+ send a list and wait for the
+    // client's one-byte choice. 3.8 adds SecurityResult; 3.7 does not.
     if minor < 7 {
-        stream.write_all(&1u32.to_be_bytes())?;
+        stream.write_all(&2u32.to_be_bytes())?;
     } else {
-        stream.write_all(&[1u8, 1u8])?; // 1 种类型：None
+        stream.write_all(&[1u8, 2u8])?;
         let mut chosen = [0u8; 1];
         stream.read_exact(&mut chosen).context("security choice")?;
-        if minor >= 8 {
-            stream.write_all(&0u32.to_be_bytes())?; // SecurityResult: OK
+        if chosen[0] != 2 {
+            bail!("client chose unsupported security type {}", chosen[0]);
         }
+    }
+    let mut challenge = [0u8; 16];
+    getrandom::getrandom(&mut challenge).context("challenge RNG")?;
+    stream.write_all(&challenge)?;
+    let mut response = [0u8; 16];
+    stream.read_exact(&mut response).context("auth response")?;
+    let ok = response == vnc_response(password, &challenge);
+    // RFB 3.7 is the one version without SecurityResult; 3.3 and 3.8 have it.
+    if minor != 7 {
+        stream.write_all(&(if ok { 0u32 } else { 1u32 }).to_be_bytes())?;
+    }
+    if !ok {
+        bail!("VNC authentication failed");
     }
 
     // ---- ClientInit ----
@@ -383,6 +402,68 @@ pub fn maybe_rfb(raw: &[String]) -> Option<i32> {
     }
 }
 
+fn password_path() -> PathBuf {
+    crate::util::default_config_dir().join("rfb-password")
+}
+
+/// 8-byte VNC password shared with the local viewer. Generated once and kept
+/// in the per-user config directory; never sent over the socket.
+fn load_or_create_password() -> Result<[u8; 8]> {
+    let path = password_path();
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        if let Ok(bytes) = hex::decode(text.trim()) {
+            if bytes.len() >= 8 {
+                let mut out = [0u8; 8];
+                out.copy_from_slice(&bytes[..8]);
+                return Ok(out);
+            }
+        }
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    }
+    let mut bytes = [0u8; 8];
+    getrandom::getrandom(&mut bytes).context("password RNG")?;
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        Ok(mut f) => {
+            f.write_all(hex::encode(bytes).as_bytes())?;
+            Ok(bytes)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let text = std::fs::read_to_string(&path).context("read rfb password")?;
+            let bytes = hex::decode(text.trim()).context("rfb password is not hex")?;
+            if bytes.len() < 8 {
+                bail!("rfb password file is too short");
+            }
+            let mut out = [0u8; 8];
+            out.copy_from_slice(&bytes[..8]);
+            Ok(out)
+        }
+        Err(e) => Err(e).with_context(|| format!("create {}", path.display())),
+    }
+}
+
+/// VNC Authentication: DES-ECB(challenge) with the password as key, each key
+/// byte bit-reversed (the RFB 3.8 quirk every VNC implementation carries).
+fn vnc_response(password: &[u8; 8], challenge: &[u8; 16]) -> [u8; 16] {
+    let mut key = [0u8; 8];
+    for i in 0..8 {
+        key[i] = password[i].reverse_bits();
+    }
+    let cipher = Des::new_from_slice(&key).expect("DES key is 8 bytes");
+    let mut out = *challenge;
+    for block in out.chunks_exact_mut(8) {
+        let mut b = Block::<Des>::clone_from_slice(block);
+        cipher.encrypt_block(&mut b);
+        block.copy_from_slice(&b);
+    }
+    out
+}
+
 fn log_line(m: &str) {
     let dir = crate::util::ensure_data_dir();
     let _ = std::fs::OpenOptions::new()
@@ -396,4 +477,21 @@ fn log_line(m: &str) {
 ", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0), m).as_bytes(),
             )
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vnc_response_matches_des_ecb_vector() {
+        // DES ECB: key 133457799BBCDFF1, plaintext 0123456789ABCDEF
+        // -> 85E813540F0AB405. VNC bit-reverses each password byte, so this
+        // password produces that key.
+        let password = [0xC8, 0x2C, 0xEA, 0x9E, 0xD9, 0x3D, 0xFB, 0x8F];
+        let mut challenge = [0u8; 16];
+        challenge[..8].copy_from_slice(&[0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF]);
+        let response = vnc_response(&password, &challenge);
+        assert_eq!(&response[..8], &[0x85, 0xE8, 0x13, 0x54, 0x0F, 0x0A, 0xB4, 0x05]);
+    }
 }

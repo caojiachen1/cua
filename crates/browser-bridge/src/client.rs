@@ -66,12 +66,17 @@ pub fn health(port: u16, ms: u64) -> Option<Value> {
     rt().block_on(health_async(port, ms))
 }
 
-/// Whether the daemon on `port` was started with `token`. `None` means nothing
-/// answered (or the daemon is too old to publish a token id).
+/// Whether the daemon on `port` was started with `token` (either role).
+/// `None` means nothing answered (or the daemon is too old to publish a token id).
 pub fn token_matches(port: u16, token: &str) -> Option<bool> {
     let h = health(port, 600)?;
     let id = h.get("token_id").and_then(|v| v.as_str())?;
-    Some(id == crate::token_id(token))
+    let own = crate::token_id(token);
+    if id == own {
+        return Some(true);
+    }
+    let agent_id = h.get("agent_token_id").and_then(|v| v.as_str());
+    Some(agent_id == Some(own.as_str()))
 }
 
 /// One JSON-RPC round trip on a fresh connection, blocking.
@@ -176,8 +181,9 @@ pub fn ensure(port: u16, launch: &crate::Launch) -> Result<(), CallError> {
         if crate::config::read().get("no_autostart").and_then(|v| v.as_bool()) == Some(true) {
             return Err(CallError::NoDaemon);
         }
-        let (token, _) = crate::config::token_and_port().map_err(|e| CallError::Closed(e))?;
-        launch.spawn(port, &token);
+        let (ext_token, agent_token, _) =
+            crate::config::tokens_and_port().map_err(|e| CallError::Closed(e))?;
+        launch.spawn(port, &ext_token, &agent_token);
         if crate::wait_daemon(port).await {
             Ok(())
         } else {

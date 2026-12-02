@@ -119,25 +119,48 @@ pub fn random_token() -> Option<String> {
 }
 
 /// Token and port, generating and persisting a token on first use.
+///
+/// This is the **extension** token: it is handed to the browser extension and
+/// only authenticates the `cua-auth.*` (reverse-RPC) role. Agents use
+/// [`agent_token`] instead, so a leaked agent credential cannot impersonate the
+/// extension and intercept tool calls.
 pub fn token_and_port() -> Result<(String, u16), String> {
+    tokens_and_port().map(|(ext, _, port)| (ext, port))
+}
+
+/// Both role tokens and the port, generating either on first use.
+pub fn tokens_and_port() -> Result<(String, String, u16), String> {
     let mut cfg = read().as_object().cloned().unwrap_or_default();
-    let token = match cfg.get("token").and_then(|v| v.as_str()) {
-        Some(t) if t.len() >= 32 => t.to_string(),
-        _ => {
-            let t = random_token()
-                .ok_or("OS CSPRNG unavailable — refusing to generate a predictable token")?;
-            cfg.insert("token".into(), json!(t));
-            write(&cfg);
-            t
+    let mut generated = false;
+    let mut ensure = |key: &str| -> Result<String, String> {
+        match cfg.get(key).and_then(|v| v.as_str()) {
+            Some(t) if t.len() >= 32 => Ok(t.to_string()),
+            _ => {
+                let t = random_token()
+                    .ok_or("OS CSPRNG unavailable — refusing to generate a predictable token")?;
+                cfg.insert(key.into(), json!(t));
+                generated = true;
+                Ok(t)
+            }
         }
     };
+    let ext = ensure("token")?;
+    let agent = ensure("agent_token")?;
+    if generated {
+        write(&cfg);
+    }
     let port = cfg
         .get("port")
         .and_then(|v| v.as_u64())
         .filter(|n| *n > 0 && *n < 65536)
         .map(|n| n as u16)
         .unwrap_or(DEFAULT_PORT);
-    Ok((token, port))
+    Ok((ext, agent, port))
+}
+
+/// The agent-role token. Never handed to the extension or a web page.
+pub fn agent_token() -> Result<String, String> {
+    tokens_and_port().map(|(_, agent, _)| agent)
 }
 
 #[cfg(test)]

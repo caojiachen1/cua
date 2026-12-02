@@ -1,12 +1,15 @@
 //! Minimal RFB 3.8 client for the `cua rfb-server` running inside the child
 //! session. The protocol is deliberately the same subset the old
-//! `RfbClientControl` used: None authentication, Raw encoding, full
+//! `RfbClientControl` used: VNC Authentication, Raw encoding, full
 //! framebuffer requests at ~15 fps. It exists so the viewer keeps a usable
 //! fallback when RDP routing/flag state is inconvenient; the RDP path stays
 //! the primary, lower-latency renderer.
 
+use des::cipher::{Block, BlockCipherEncrypt, KeyInit};
+use des::Des;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -299,6 +302,42 @@ fn connect_once(
     }
 }
 
+fn password_path() -> PathBuf {
+    let base = std::env::var("LOCALAPPDATA")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| ".".into());
+    PathBuf::from(base).join("cua").join("rfb-password")
+}
+
+fn load_password() -> Result<[u8; 8]> {
+    let path = password_path();
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| format!("read {}", path.display()))?;
+    let bytes = hex::decode(text.trim()).context("rfb password is not hex")?;
+    if bytes.len() < 8 {
+        bail!("rfb password file is too short");
+    }
+    let mut out = [0u8; 8];
+    out.copy_from_slice(&bytes[..8]);
+    Ok(out)
+}
+
+/// VNC Authentication: DES-ECB(challenge), password bytes bit-reversed.
+fn vnc_response(password: &[u8; 8], challenge: &[u8; 16]) -> [u8; 16] {
+    let mut key = [0u8; 8];
+    for i in 0..8 {
+        key[i] = password[i].reverse_bits();
+    }
+    let cipher = Des::new_from_slice(&key).expect("DES key is 8 bytes");
+    let mut out = *challenge;
+    for block in out.chunks_exact_mut(8) {
+        let mut b = Block::<Des>::clone_from_slice(block);
+        cipher.encrypt_block(&mut b);
+        block.copy_from_slice(&b);
+    }
+    out
+}
+
 fn handshake(socket: &mut TcpStream) -> Result<(u16, u16)> {
     let mut banner = [0u8; 12];
     socket.read_exact(&mut banner).context("read RFB banner")?;
@@ -314,14 +353,19 @@ fn handshake(socket: &mut TcpStream) -> Result<(u16, u16)> {
     }
     let mut types = vec![0u8; count[0] as usize];
     socket.read_exact(&mut types)?;
-    if !types.contains(&1) {
-        bail!("server offers no None authentication");
+    if !types.contains(&2) {
+        bail!("server offers no VNC authentication");
     }
-    socket.write_all(&[1])?;
+    socket.write_all(&[2])?;
+    let mut challenge = [0u8; 16];
+    socket.read_exact(&mut challenge)
+        .context("read VNC challenge")?;
+    let password = load_password()?;
+    socket.write_all(&vnc_response(&password, &challenge))?;
     let mut result = [0u8; 4];
     socket.read_exact(&mut result)?;
     if u32::from_be_bytes(result) != 0 {
-        bail!("RFB security handshake failed");
+        bail!("VNC authentication failed");
     }
     socket.write_all(&[1])?; // shared session
 

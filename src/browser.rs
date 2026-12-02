@@ -68,6 +68,17 @@ pub fn token() -> Result<String> {
         .map_err(|e| anyhow::anyhow!(e))
 }
 
+/// The agent-role token used for tool calls. Separate from [`token`] so a
+/// leaked agent credential cannot open the extension's reverse-RPC channel.
+pub fn agent_token() -> Result<String> {
+    if let Ok(t) = std::env::var("CUA_BROWSER_AGENT_TOKEN") {
+        if t.len() >= 32 {
+            return Ok(t);
+        }
+    }
+    bcfg::agent_token().map_err(|e| anyhow::anyhow!(e))
+}
+
 fn timeout() -> Duration {
     let ms = std::env::var("CUA_BROWSER_TIMEOUT_MS")
         .ok()
@@ -166,7 +177,7 @@ fn search_roots() -> Vec<PathBuf> {
 /// Run one daemon-side method (`browser.pair`, `meta.browsers`, a tool, ...) and
 /// return its result object.
 pub fn call_json(method: &str, params: &serde_json::Value) -> Result<serde_json::Value> {
-    let token = token()?;
+    let token = agent_token()?;
     let port = port();
     let deadline = timeout();
     let ms = deadline.as_millis() as u64;
@@ -222,6 +233,7 @@ pub fn cmd_browser(rest: &[String]) -> Result<i32> {
     let mut extra_timeout: Option<u64> = None;
     let mut serve_port: Option<u16> = None;
     let mut serve_token: Option<String> = None;
+    let mut serve_agent_token: Option<String> = None;
     let mut pos: Vec<String> = Vec::new();
     let mut i = 0;
     let raw_call = rest.join(" ");
@@ -242,6 +254,10 @@ pub fn cmd_browser(rest: &[String]) -> Result<i32> {
             "--token" => {
                 i += 1;
                 serve_token = rest.get(i).cloned();
+            }
+            "--agent-token" => {
+                i += 1;
+                serve_agent_token = rest.get(i).cloned();
             }
             "--port" => {
                 i += 1;
@@ -264,7 +280,13 @@ pub fn cmd_browser(rest: &[String]) -> Result<i32> {
             Some(t) if t.len() >= 32 => t,
             _ => token()?,
         };
-        cua_browser_bridge::serve(serve_port.unwrap_or_else(port), token);
+        let agent_token = match serve_agent_token
+            .or_else(|| std::env::var("CUA_BROWSER_AGENT_TOKEN").ok())
+        {
+            Some(t) if t.len() >= 32 => t,
+            _ => bcfg::agent_token().map_err(|e| anyhow::anyhow!(e))?,
+        };
+        cua_browser_bridge::serve(serve_port.unwrap_or_else(port), token, agent_token);
     }
 
     if cmd == "install" {
@@ -279,6 +301,7 @@ pub fn cmd_browser(rest: &[String]) -> Result<i32> {
 
     // The extension is optional for the next few commands, mandatory after.
     let token = token()?;
+    let agent_token = agent_token()?;
     let port = port();
     let ms = extra_timeout.unwrap_or_else(|| timeout().as_millis() as u64);
 
@@ -357,15 +380,13 @@ pub fn cmd_browser(rest: &[String]) -> Result<i32> {
     // human-scale UIA tree exist.
     if cmd == "reload" {
         let slot_arg = slot.as_deref();
-        let _ = client::call(port, &token, "tool.extension.reload", &serde_json::Value::Null, slot_arg, ms);
+        let _ = client::call(port, &agent_token, "tool.extension.reload", &serde_json::Value::Null, slot_arg, ms);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        let mut back = false;
         while std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(400));
             if let Some(h) = client::health(port, 800) {
                 let ok = h.get("extension").and_then(|v| v.as_bool()).unwrap_or(false);
                 if ok {
-                    back = true;
                     let r = Receipt::new("browser").ok(
                         serde_json::json!({ "call": "reload", "slot": slot_arg }),
                         "extension reloaded and reconnected",
@@ -377,7 +398,7 @@ pub fn cmd_browser(rest: &[String]) -> Result<i32> {
         }
         let r = Receipt::new("browser").fail(
             serde_json::json!({ "call": "reload", "slot": slot_arg }),
-            if back { "reload sent" } else { "extension did not reconnect within 20s" },
+            "extension did not reconnect within 20s after reload",
         );
         r.print();
         return Ok(1);
@@ -395,10 +416,10 @@ pub fn cmd_browser(rest: &[String]) -> Result<i32> {
         None => serde_json::Value::Null,
     };
 
-    let mut res = client::call(port, &token, &method, &params, slot.as_deref(), ms);
+    let mut res = client::call(port, &agent_token, &method, &params, slot.as_deref(), ms);
     if let Err(client::CallError::NoDaemon) = res {
         if client::ensure(port, &launch()).is_ok() {
-            res = client::call(port, &token, &method, &params, slot.as_deref(), ms);
+            res = client::call(port, &agent_token, &method, &params, slot.as_deref(), ms);
         }
     }
 

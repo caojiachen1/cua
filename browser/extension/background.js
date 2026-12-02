@@ -95,7 +95,10 @@ link.handler = async (msg) => {
 chrome.runtime.onInstalled.addListener(async () => {
   const st = await chrome.storage.local.get([STORAGE_KEYS.token]);
   if (!st[STORAGE_KEYS.token]) {
-    await chrome.storage.local.set({ [STORAGE_KEYS.token]: randomHex(32) });
+    await chrome.storage.local.set({
+      [STORAGE_KEYS.token]: randomHex(32),
+      [STORAGE_KEYS.tokenSource]: 'random',
+    });
   }
 });
 
@@ -114,19 +117,19 @@ chrome.alarms.create('cua-keepalive', { periodInMinutes: 0.5 });
 // for the current token/port (it also ensures the daemon runs). The host is
 // the source of truth; when the host isn't installed the manual token flow
 // from the popup keeps working unchanged.
-let nativePairInFlight = false;
+let nativePairInFlight = null;
+let nativeTokenTrusted = false;
 async function nativePair() {
-  if (nativePairInFlight) return;
-  nativePairInFlight = true;
-  try {
-    await nativePairInner();
-  } finally {
-    nativePairInFlight = false;
-  }
+  if (nativeTokenTrusted) return true;
+  if (nativePairInFlight) return nativePairInFlight;
+  nativePairInFlight = nativePairInner().finally(() => {
+    nativePairInFlight = null;
+  });
+  return nativePairInFlight;
 }
 
 async function nativePairInner() {
-  if (typeof chrome.runtime.connectNative !== 'function') return; // no nativeMessaging permission
+  if (typeof chrome.runtime.connectNative !== 'function') return false; // no nativeMessaging permission
   const port = chrome.runtime.connectNative('com.cua.browser');
   try {
     const reply = await new Promise((resolve, reject) => {
@@ -136,18 +139,28 @@ async function nativePairInner() {
       port.postMessage({ op: 'pair' });
     });
     if (reply?.ok && typeof reply.token === 'string' && reply.token.length >= 32) {
-      const st = await chrome.storage.local.get([STORAGE_KEYS.token, STORAGE_KEYS.port]);
-      if (st[STORAGE_KEYS.token] !== reply.token || st[STORAGE_KEYS.port] !== (reply.port || 8765)) {
+      const st = await chrome.storage.local.get([STORAGE_KEYS.token, STORAGE_KEYS.port, STORAGE_KEYS.tokenSource]);
+      const nextPort = reply.port || 8765;
+      if (
+        st[STORAGE_KEYS.token] !== reply.token ||
+        st[STORAGE_KEYS.port] !== nextPort ||
+        st[STORAGE_KEYS.tokenSource] !== 'native'
+      ) {
         await chrome.storage.local.set({
           [STORAGE_KEYS.token]: reply.token,
-          [STORAGE_KEYS.port]: reply.port || 8765,
+          [STORAGE_KEYS.port]: nextPort,
+          [STORAGE_KEYS.tokenSource]: 'native',
         });
         audit.log({ action: 'native.pair', note: 'token/port synced from native host' });
         link.restart(); // reconnect with the paired credentials
       }
+      nativeTokenTrusted = true;
+      return true;
     }
+    return false;
   } catch (e) {
     audit.log({ action: 'native.pair', note: String(e?.message || e).slice(0, 80) });
+    return false;
   } finally {
     try { port.disconnect(); } catch {}
   }
@@ -347,37 +360,54 @@ chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
 // Web-page channel: manifest externally_connectable admits http://localhost/* and
 // http://127.0.0.1/* pages only, and every message must carry the same token the
 // daemon uses — so a page served from any local port can drive CUA without the CLI.
-// Shared by the web-page channel (externally_connectable) and the
-// content-script channel. Credentials always come from the daemon for a
-// single-use nonce, never from the page itself.
+// Pairing additionally requires that the token came from the native-messaging
+// host; a page can echo it, but cannot mint it.
 async function applyLaunchPair(msg, sender, origin) {
-      const st = await chrome.storage.local.get([STORAGE_KEYS.enabled]);
-      if (st[STORAGE_KEYS.enabled] === false) return { ok: false, error: 'CUA disabled' };
-      const okShape =
-        BROWSER_NAME_RE.test(msg.name || '') &&
-        /^[0-9a-f]{32,128}$/i.test(msg.token || '') &&
-        Number.isInteger(msg.port) && msg.port > 0 && msg.port < 65536 &&
-        /^[0-9a-f]{32,128}$/i.test(msg.nonce || '');
-      if (!okShape) return { ok: false, error: 'bad pair payload shape' };
-      const patch = {
-        [STORAGE_KEYS.browserName]: msg.name.toLowerCase(),
-        [STORAGE_KEYS.port]: msg.port,
-        // this profile is a daemon-launched agent workspace: it must stay in
-        // the background (relaxWorkspaceWindow runs once per browser start)
-        [STORAGE_KEYS.workspace]: true,
-      };
-      const st2 = await chrome.storage.local.get([STORAGE_KEYS.token]);
-      if (st2[STORAGE_KEYS.token] !== msg.token.toLowerCase()) {
-        // fresh profile: the onInstalled random token is replaced by the
-        // daemon's real one (nativePair converges on the same value anyway)
-        patch[STORAGE_KEYS.token] = msg.token.toLowerCase();
-      }
-      await chrome.storage.local.set(patch);
-      await link.restart();
-      await workspaceHygiene(sender);
-      audit.log({ action: 'pair.launch', browser: msg.name.toLowerCase(), origin });
-      return { ok: true, paired_as: msg.name.toLowerCase() };
-    }
+  const st = await chrome.storage.local.get([STORAGE_KEYS.enabled]);
+  if (st[STORAGE_KEYS.enabled] === false) return { ok: false, error: 'CUA disabled' };
+  const okShape =
+    BROWSER_NAME_RE.test(msg.name || '') &&
+    /^[0-9a-f]{32,128}$/i.test(msg.token || '') &&
+    Number.isInteger(msg.port) && msg.port > 0 && msg.port < 65536 &&
+    /^[0-9a-f]{32,128}$/i.test(msg.nonce || '');
+  if (!okShape) return { ok: false, error: 'bad pair payload shape' };
+
+  // A localhost page may point at any origin, so the token it supplies is
+  // untrusted unless it matches the token the native host already delivered.
+  await nativePair();
+  const st2 = await chrome.storage.local.get([
+    STORAGE_KEYS.token,
+    STORAGE_KEYS.tokenSource,
+    STORAGE_KEYS.port,
+  ]);
+  const expectedToken = String(st2[STORAGE_KEYS.token] || '').toLowerCase();
+  if (
+    st2[STORAGE_KEYS.tokenSource] !== 'native' ||
+    !expectedToken ||
+    expectedToken !== String(msg.token).toLowerCase()
+  ) {
+    return { ok: false, error: 'pair rejected: native-messaging token required' };
+  }
+  // The port is part of the native pairing too. Accepting a page-supplied
+  // port would let a local page point the extension at its own WebSocket and
+  // harvest the native token from the subprotocol header.
+  if (!Number.isInteger(st2[STORAGE_KEYS.port]) || msg.port !== st2[STORAGE_KEYS.port]) {
+    return { ok: false, error: 'pair rejected: daemon port must match native-messaging port' };
+  }
+
+  const patch = {
+    [STORAGE_KEYS.browserName]: msg.name.toLowerCase(),
+    [STORAGE_KEYS.port]: st2[STORAGE_KEYS.port],
+    // this profile is a daemon-launched agent workspace: it must stay in
+    // the background (relaxWorkspaceWindow runs once per browser start)
+    [STORAGE_KEYS.workspace]: true,
+  };
+  await chrome.storage.local.set(patch);
+  await link.restart();
+  await workspaceHygiene(sender);
+  audit.log({ action: 'pair.launch', browser: msg.name.toLowerCase(), origin });
+  return { ok: true, paired_as: msg.name.toLowerCase() };
+}
 
 chrome.runtime.onMessageExternal.addListener((msg, sender, sendResponse) => {
   (async () => {
@@ -388,13 +418,9 @@ chrome.runtime.onMessageExternal.addListener((msg, sender, sendResponse) => {
     if (!msg) return { ok: false, error: 'no message' };
 
     // ---- pairing for `browser.launch` instances ─────────────────────────────
-    // The daemon serves /__cua_pair?nonce=<N> (nonce single-use, 120s TTL,
-    // minted only by `browser.launch` and the workspace auto-launch). The page
-    // it renders carries the daemon's own token/port and the slot name for the
-    // freshly launched profile. The token arrives here over the SAME channel
-    // the daemon's /shutdown?token= gate already trusts: loopback + a 128-bit
-    // single-use nonce. A page without the nonce gets a 404 from the daemon,
-    // so the credentials never reach an uninvited origin.
+    // The launch page carries token/port/slot, but the token is accepted only
+    // when it equals the native-messaging token already stored. The page can
+    // name the slot; it cannot redirect the extension to another daemon.
     if (msg.type === 'CUA_PAIR_LAUNCH') return applyLaunchPair(msg, sender, origin);
 
     if (msg.type !== 'CUA_WEB_RPC') {
@@ -419,7 +445,8 @@ chrome.runtime.onMessageExternal.addListener((msg, sender, sendResponse) => {
 // Content-script channel: current Edge/Chrome builds refuse web-page ->
 // unpacked-extension messages even with externally_connectable, so
 // content/pair.js forwards only the nonce and the background fetches the
-// credentials from the daemon that minted it.
+// payload from the page's origin. applyLaunchPair still requires the token
+// delivered by native messaging, so the fetched payload cannot re-pair us.
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || msg.type !== 'CUA_PAIR_PAGE') return;
   (async () => {
@@ -568,6 +595,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
         if (typeof msg.token === 'string' && /^[0-9a-f]{16,128}$/i.test(msg.token)) {
           patch[STORAGE_KEYS.token] = msg.token.toLowerCase();
+          patch[STORAGE_KEYS.tokenSource] = 'manual';
+          nativeTokenTrusted = false;
         }
         await chrome.storage.local.set(patch);
         // cdp_revoke_origin：从批准表删键（独立于 patch —— 撤销不需要任何落盘顺序保证）

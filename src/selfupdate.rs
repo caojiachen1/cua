@@ -86,6 +86,13 @@ fn restart_daemon(bin: &Path) {
         .spawn();
 }
 
+fn pick_sha(manifest: &Value, explicit: Option<&str>) -> String {
+    explicit
+        .or_else(|| manifest["sha256"].as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
 pub fn run(
     manifest: Option<&str>,
     zip: Option<&str>,
@@ -99,11 +106,8 @@ pub fn run(
             let v: Value = serde_json::from_slice(&bytes).context("manifest is not JSON")?;
             let version = v["version"].as_str().unwrap_or("").to_string();
             let url = v["url"].as_str().unwrap_or("").to_string();
-            let sha = v["sha256"]
-                .as_str()
-                .or(sha256)
-                .unwrap_or("")
-                .to_ascii_lowercase();
+            // an explicit --sha256 is a pin: it must win over the manifest
+            let sha = pick_sha(&v, sha256);
             if version.is_empty() || url.is_empty() || sha.len() != 64 {
                 bail!("manifest needs version, url and a 64-char sha256");
             }
@@ -223,5 +227,24 @@ pub fn run(
             let _ = std::fs::remove_dir_all(&stage);
             Ok(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pick_sha;
+    use serde_json::json;
+
+    #[test]
+    fn explicit_sha_wins_over_manifest() {
+        let m = json!({"sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"});
+        assert_eq!(
+            pick_sha(&m, Some("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB")),
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        );
+        assert_eq!(
+            pick_sha(&m, None),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
     }
 }

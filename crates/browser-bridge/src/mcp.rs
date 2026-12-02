@@ -78,7 +78,7 @@ fn dispatch(
 }
 
 fn connect(launch: &Launch) -> Result<(u16, String), RpcError> {
-    let (token, port) = crate::config::token_and_port().map_err(|e| (-32000, e))?;
+    let (_, token, port) = crate::config::tokens_and_port().map_err(|e| (-32000, e))?;
     let port = std::env::var("CUA_BROWSER_PORT")
         .ok()
         .and_then(|p| p.trim().parse::<u16>().ok())

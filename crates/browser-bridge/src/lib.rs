@@ -2,8 +2,10 @@
 //! extension. This crate is linked into `cua.exe` — there is no separate binary.
 //!
 //! The daemon is a WebSocket router on loopback: the extension dials in with
-//! `cua-auth.<token>`, agents dial in with `cua-agent.<token>`, and one JSON-RPC
-//! frame goes out and one comes back.
+//! `cua-auth.<extension-token>`, agents dial in with `cua-agent.<agent-token>`,
+//! and one JSON-RPC frame goes out and one comes back. The two roles use
+//! separate secrets: the extension token can only open the reverse-RPC channel,
+//! the agent token can only call tools, so neither can impersonate the other.
 //!
 //! ```text
 //! cua browser <tool> '<json>'  ──ws──▶  daemon  ──ws──▶  extension (CDP)
@@ -1086,8 +1088,8 @@ fn launch_browser_workspace(state: &Arc<AppState>, name: &str, params: &Value) -
 
 /// `browser.launch`: spawn a browser instance with an isolated profile and the
 /// unpacked CUA extension, pointed at the daemon's one-shot pairing page. The
-/// fresh profile's extension stores {token, port, slot name} through that page
-/// and connects under the requested name.
+/// fresh profile gets its token from the native-messaging host (registered by
+/// `cua browser install`); the page only supplies the slot name.
 fn browser_launch(state: &Arc<AppState>, msg: &Value) -> Value {
     let name = msg.pointer("/params/name").and_then(|v| v.as_str()).unwrap_or("");
     if !valid_browser_name(name) {
@@ -1098,7 +1100,7 @@ fn browser_launch(state: &Arc<AppState>, msg: &Value) -> Value {
     let mut out = launch_browser_workspace(state, name, params);
     if out.get("error").is_none() {
         if let Some(o) = out.as_object_mut() {
-            o.insert("note".to_string(), json!("the fresh profile pairs itself through the daemon's one-shot page (started minimized — it does not steal focus); wait for the name to appear (cua browsers), then target it with browser:\"<name>\" / cua --browser <name>"));
+            o.insert("note".to_string(), json!("the fresh profile pairs through the native-messaging host (run `cua browser install` first); the one-shot page only names the slot (started minimized — it does not steal focus); wait for the name to appear (cua browsers), then target it with browser:\"<name>\" / cua --browser <name>"));
         }
     }
     out
@@ -1737,7 +1739,13 @@ fn find_head_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
 }
 
-async fn handle_connection(state: Arc<AppState>, token: String, mut stream: TcpStream, addr: SocketAddr) {
+async fn handle_connection(
+    state: Arc<AppState>,
+    token: String,
+    agent_token: String,
+    mut stream: TcpStream,
+    addr: SocketAddr,
+) {
     let loopback = match addr.ip() {
         std::net::IpAddr::V4(v4) => v4.is_loopback(),
         std::net::IpAddr::V6(v6) => v6.is_loopback(),
@@ -1818,6 +1826,7 @@ async fn handle_connection(state: Arc<AppState>, token: String, mut stream: TcpS
                     "extension_build": build,
                     "agents": agents,
                     "token_id": token_id(&token),
+                    "agent_token_id": token_id(&agent_token),
                     "user_browser": route.user_slot,
                     "auto_open_user_browser": route.auto_open_user,
                     "agent_slot": route.slot,
@@ -1853,7 +1862,9 @@ async fn handle_connection(state: Arc<AppState>, token: String, mut stream: TcpS
             match claim {
                 Some(name) => {
                     let cfg = read_config();
-                    let tok = cfg.get("token").and_then(|v| v.as_str()).unwrap_or(&token);
+                    // The page must carry the token THIS daemon accepted, not
+                    // whatever a possibly stale config file says.
+                    let tok = token.as_str();
                     let ext_dir = cfg.get("extension_dir").and_then(|v| v.as_str()).map(String::from);
                     let ext_dir = ext_dir.unwrap_or_else(|| {
                         std::env::current_exe()
@@ -1920,7 +1931,7 @@ async fn handle_connection(state: Arc<AppState>, token: String, mut stream: TcpS
     // ---- authenticate
     let role: &'static str = match &offered {
         p if p.first().map(String::as_str) == Some(&format!("cua-auth.{token}")) => "extension",
-        p if p.first().map(String::as_str) == Some(&format!("cua-agent.{token}")) => "agent",
+        p if p.first().map(String::as_str) == Some(&format!("cua-agent.{agent_token}")) => "agent",
         p if !p.is_empty() => {
             let _ = tx.send(close(1008, "authentication failed"));
             return;
@@ -1933,17 +1944,23 @@ async fn handle_connection(state: Arc<AppState>, token: String, mut stream: TcpS
                 return;
             };
             let msg: Value = serde_json::from_str(t.as_str()).unwrap_or(Value::Null);
-            let ok = msg.get("method").and_then(|m| m.as_str()) == Some("auth")
-                && msg.pointer("/params/token").and_then(|x| x.as_str()) == Some(token.as_str());
+            let supplied = if msg.get("method").and_then(|m| m.as_str()) == Some("auth") {
+                msg.pointer("/params/token").and_then(|x| x.as_str())
+            } else {
+                None
+            };
+            let (ok, role): (bool, &'static str) = if supplied == Some(agent_token.as_str()) {
+                (true, "agent")
+            } else if supplied == Some(token.as_str()) {
+                (true, "extension")
+            } else {
+                (false, "extension")
+            };
             if !ok {
                 let _ = tx.send(close(1008, "authentication failed"));
                 return;
             }
-            if msg.pointer("/params/role").and_then(|r| r.as_str()) == Some("agent") {
-                "agent"
-            } else {
-                "extension"
-            }
+            role
         }
     };
 
@@ -2082,7 +2099,7 @@ setTimeout(() => {{ if (!done) out("30s 内没有配上：确认这个浏览器�
     )
 }
 
-pub async fn run_daemon(port: u16, token: String) {
+pub async fn run_daemon(port: u16, token: String, agent_token: String) {
     let state = Arc::new(AppState::new());
     // the daemon writes its own log (the detached process has no std handles)
     {
@@ -2109,8 +2126,9 @@ pub async fn run_daemon(port: u16, token: String) {
             std::process::exit(1);
         });
     log(&format!(
-        "listening on ws://127.0.0.1:{port}/ (token {}…)",
-        &token[..token.len().min(4)]
+        "listening on ws://127.0.0.1:{port}/ (extension token {}…, agent token {}…)",
+        token.chars().take(4).collect::<String>(),
+        agent_token.chars().take(4).collect::<String>()
     ));
     emit(&json!({"method": "event.daemon.ready", "params": {"port": port}}).to_string());
 
@@ -2171,7 +2189,8 @@ pub async fn run_daemon(port: u16, token: String) {
             Ok((stream, addr)) => {
                 let state = state.clone();
                 let token = token.clone();
-                tokio::spawn(handle_connection(state, token, stream, addr));
+                let agent_token = agent_token.clone();
+                tokio::spawn(handle_connection(state, token, agent_token, stream, addr));
             }
             Err(e) => log(&format!("accept error {e}")),
         }
@@ -2180,7 +2199,7 @@ pub async fn run_daemon(port: u16, token: String) {
 
 /// Blocking entry point for `cua browser serve`: builds a runtime, runs the
 /// daemon, never returns.
-pub fn serve(port: u16, token: String) -> ! {
+pub fn serve(port: u16, token: String, agent_token: String) -> ! {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -2188,7 +2207,7 @@ pub fn serve(port: u16, token: String) -> ! {
             eprintln!("browser: tokio runtime: {e}");
             std::process::exit(1);
         });
-    rt.block_on(run_daemon(port, token));
+    rt.block_on(run_daemon(port, token, agent_token));
     std::process::exit(0);
 }
 
@@ -2250,23 +2269,34 @@ pub async fn run_native_host(origin: &str, ext_dir: &std::path::Path, launch: &L
             let _ = out.flush();
             continue;
         }
-        // 1) ensure the config token exists (generate if fresh machine)
+        // 1) ensure both role tokens exist (generate on a fresh machine)
         let mut cfg = read_config().as_object().cloned().unwrap_or_default();
-        let token = match cfg.get("token").and_then(|v| v.as_str()) {
-            Some(t) if t.len() >= 32 => t.to_string(),
-            _ => {
-                let Some(t) = crypto_token() else {
-                    let reply = json!({"ok": false, "error": "OS CSPRNG unavailable — refusing to generate a predictable token"});
-                    let _ = out.write_all(&(reply.to_string().len() as u32).to_le_bytes());
-                    let _ = out.write_all(reply.to_string().as_bytes());
-                    let _ = out.flush();
-                    continue;
-                };
-                cfg.insert("token".into(), json!(t));
-                write_config(&cfg);
-                t
+        let mut changed = false;
+        let mut ensure = |key: &str| -> Option<String> {
+            match cfg.get(key).and_then(|v| v.as_str()) {
+                Some(t) if t.len() >= 32 => Some(t.to_string()),
+                _ => match crypto_token() {
+                    Some(t) => {
+                        cfg.insert(key.into(), json!(t));
+                        changed = true;
+                        Some(t)
+                    }
+                    None => None,
+                },
             }
         };
+        let token = ensure("token");
+        let agent_token = ensure("agent_token");
+        let (Some(token), Some(agent_token)) = (token, agent_token) else {
+            let reply = json!({"ok": false, "error": "OS CSPRNG unavailable — refusing to generate a predictable token"});
+            let _ = out.write_all(&(reply.to_string().len() as u32).to_le_bytes());
+            let _ = out.write_all(reply.to_string().as_bytes());
+            let _ = out.flush();
+            continue;
+        };
+        if changed {
+            write_config(&cfg);
+        }
         // 2) ensure the daemon is running with that token
         let port = cfg
             .get("port")
@@ -2275,7 +2305,7 @@ pub async fn run_native_host(origin: &str, ext_dir: &std::path::Path, launch: &L
             .unwrap_or(8765);
         let mut started = false;
         if health(port, 400).await.is_none() {
-            launch.spawn(port, &token);
+            launch.spawn(port, &token, &agent_token);
             started = wait_daemon(port).await;
         }
         let reply = json!({"ok": true, "token": token, "port": port, "daemon_started": started});
@@ -2554,8 +2584,8 @@ impl Launch {
     /// the caller's stdout pipe and any harness reading that pipe (head, python,
     /// an IDE) would wait for EOF forever on the first cold start. The daemon
     /// writes its own log instead of inheriting std handles.
-    pub fn spawn(&self, port: u16, token: &str) {
-        let args = format!("browser serve --port {port} --token {token}");
+    pub fn spawn(&self, port: u16, token: &str, agent_token: &str) {
+        let args = format!("browser serve --port {port} --token {token} --agent-token {agent_token}");
         if !crate::spawn_detached_process(&self.exe.display().to_string(), &args) {
             eprintln!("warning: failed to spawn the detached daemon");
         }

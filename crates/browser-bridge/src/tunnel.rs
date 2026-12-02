@@ -87,24 +87,37 @@ fn status_result() -> Value {
             "stop_reason": i.stop_reason,
             "stats": { "polls": i.polls, "commands": i.commands, "errors": i.errors },
             // the token authenticates to the REMOTE relay — never echoed in full
-            "token": if i.token.is_empty() { Value::Null } else { json!(format!("{}\u{2026}", &i.token[..i.token.len().min(4)])) },
+            "token": if i.token.is_empty() { Value::Null } else { json!(format!("{}\u{2026}", i.token.chars().take(4).collect::<String>())) },
         })
     })
 }
 
+fn validate_base(raw: &str) -> Result<String, Value> {
+    let raw = raw.trim_end_matches('/');
+    let loopback_http = raw
+        .strip_prefix("http://")
+        .map(|rest| {
+            let host = rest
+                .split(|c| c == '/' || c == ':' || c == '?')
+                .next()
+                .unwrap_or("");
+            matches!(host, "127.0.0.1" | "localhost" | "[::1]")
+        })
+        .unwrap_or(false);
+    if raw.starts_with("https://") || loopback_http {
+        Ok(raw.to_string())
+    } else {
+        Err(json!({"code": "BAD_PARAMS", "message": "tunnel.start needs an https:// base_url; plain http is allowed only for localhost/127.0.0.1/[::1]"}))
+    }
+}
+
 /// Daemon method `tunnel.start`: validate, remember, spawn the poll loop.
 pub fn start(state: &Arc<AppState>, params: &Value) -> Result<Value, Value> {
-    let base = {
-        let raw = params
-            .get("base_url")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim_end_matches('/')
-            .to_string();
-        if !(raw.starts_with("https://") || raw.starts_with("http://")) {
-            return Err(json!({"code": "BAD_PARAMS", "message": "tunnel.start needs base_url as an absolute http(s) URL, e.g. \"https://relay.example.com\""}));
+    let base = match params.get("base_url").and_then(|v| v.as_str()) {
+        Some(raw) => validate_base(raw)?,
+        None => {
+            return Err(json!({"code": "BAD_PARAMS", "message": "tunnel.start needs base_url, e.g. \"https://relay.example.com\""}));
         }
-        raw
     };
     let token = params
         .get("token")
@@ -344,6 +357,15 @@ mod tests {
         assert!(gate("cdp.call").is_err());
         assert!(gate("").is_err());
         assert!(gate("tool.snapshot").is_err(), "prefix must be stripped before the gate");
+    }
+
+    #[test]
+    fn base_url_requires_https_or_loopback() {
+        assert!(validate_base("https://relay.example.com").is_ok());
+        assert!(validate_base("http://127.0.0.1:9000").is_ok());
+        assert!(validate_base("http://localhost:9000").is_ok());
+        assert!(validate_base("http://relay.example.com").is_err());
+        assert!(validate_base("http://127.0.0.1.evil.com").is_err());
     }
 
     #[test]

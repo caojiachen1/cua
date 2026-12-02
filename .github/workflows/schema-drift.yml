@@ -13,5 +13,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build CLI
         run: cargo build --bin cua
+      - name: Test workspace
+        run: cargo test --workspace --no-fail-fast
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Check extension syntax and tool names
+        run: node scripts/check-extension.mjs
       - name: Check committed schemas
         run: cargo run --quiet -- schema --check --out schemas

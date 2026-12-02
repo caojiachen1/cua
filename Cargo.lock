@@ -2739,6 +2739,8 @@ dependencies = [
  "candle-nn",
  "clap",
  "cua-browser-bridge",
+ "des",
+ "getrandom 0.2.17",
  "gpui",
  "hex",
  "image",
@@ -2778,6 +2780,8 @@ name = "cua-rdp-viewer"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "des",
+ "hex",
  "ironrdp-blocking",
  "ironrdp-connector",
  "ironrdp-core",

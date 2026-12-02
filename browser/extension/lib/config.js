@@ -8,6 +8,7 @@ export const PROTOCOL = {
 
 export const STORAGE_KEYS = {
   token: 'cua_token',
+  tokenSource: 'cua_token_source', // 'native' | 'manual' | 'random'
   port: 'cua_port',
   enabled: 'cua_enabled',
   shieldMode: 'cua_shield_mode', // 'block' | 'border' | 'off'

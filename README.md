@@ -504,6 +504,9 @@ cua perception click-element --observation-id <id> --element-id "vision:..."
 cua perception click-element --observation-id <id> --element-id "vision:..." --background
 ```
 
+`--perception` runs the v2 pipeline. `--diff`, `--patterns`, `--raw` and `--since` are
+v1-UIA-only and are refused when combined with it; run those on a plain `cua state`.
+
 **Backend comparison (optional).** Neither candle nor ggml can load the ONNX graphs, and
 neither implements Florence-2/PP-OCR/YOLOv9, so a drop-in swap is not possible. The BART
 decoder was re-implemented on candle as a reference (`--features candle`,

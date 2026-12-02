@@ -48,6 +48,8 @@ rayon = "1.12.0"
 burn = { version = "0.22", default-features = false, features = ["std", "wgpu", "flex"] }
 burn-store = { version = "0.22", default-features = false, features = ["std"] }
 hex = "0.4.3"
+des = "0.9"
+getrandom = "0.2"
 # PaddleOCR engine (RapidOCR PP-OCRv4, ORT backend).
 paddle-ocr-rs = { git = "https://github.com/caojiachen1/paddle-ocr-rs", rev = "74c120bd5c25404dc9487781a86b28d3a9959e98" }
 # paddle-ocr-rs 0.7 expects the rc.12 ORT API; newer rc.15 pre-releases are
@@ -90,6 +92,7 @@ features = [
   "Win32_UI_Shell_Common",
   "Win32_UI_HiDpi",
   "Win32_Security",
+  "Win32_Security_Authorization",
   "Win32_System_StationsAndDesktops",
   "Win32_System_Pipes",
   "Win32_System_IO",

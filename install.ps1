@@ -47,6 +47,18 @@ if ($usePrebuilt) {
         if (Test-Path $manifest) {
             $m = Get-Content $manifest -Raw | ConvertFrom-Json
             Write-Host ("   prebuilt {0}, built {1}" -f $m.version, $m.built_at) -ForegroundColor DarkGray
+            if ($m.files) {
+                $bad = @()
+                foreach ($f in $m.files) {
+                    if ($f -is [string]) { continue } # old manifest: names only
+                    $p = Join-Path "$root\bin" $f.path
+                    if (-not (Test-Path -LiteralPath $p)) { $bad += "missing $($f.path)"; continue }
+                    $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $p).Hash.ToLowerInvariant()
+                    if ($h -ne $f.sha256) { $bad += "sha256 $($f.path)" }
+                }
+                if ($bad.Count) { throw "prebuilt manifest verification failed: $($bad -join '; ')" }
+                Write-Host ("   manifest verified ({0} files)" -f @($m.files).Count) -ForegroundColor DarkGray
+            }
         }
         if (-not (Test-Path "$root\bin\cua.exe")) { throw "archive had no cua.exe" }
         if (-not (Test-Path "$root\bin\cua-core.exe")) { throw "archive had no cua-core.exe" }

@@ -165,6 +165,7 @@ cua ocr --window <sel> [--max-lines 200]          # legacy Windows OCR; also --s
 cua state --window <sel> --perception auto --detail fast
 cua state --window <sel> --perception vision --detail fast   # occluded; no focus change
 cua state --window <sel> --perception hybrid --redact         # mask text + blur pixels
+# --perception (v2) refuses --diff/--patterns/--raw/--since; use plain `cua state` for those.
 cua perception click-element --observation-id <id> --element-id "vision:..." --background
 cua perception visualize --image shot.png --detail full --out annotated.png
 cua perception visualize --observation-id <id> --out obs.png # exact elements the agent saw

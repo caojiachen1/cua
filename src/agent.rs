@@ -11,7 +11,9 @@ use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, GetLastError, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, HLOCAL, LocalFree};
+use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows::Win32::Storage::FileSystem::{FlushFileBuffers, ReadFile, WriteFile, PIPE_ACCESS_DUPLEX};
 use windows::Win32::System::Console::FreeConsole;
 use windows::Win32::System::Pipes::{
@@ -55,6 +57,24 @@ pub fn run(data_dir: Option<String>) -> Result<i32> {
 
     let pipe_name = format!("cua-child-agent-{session_id}");
     let name = wide(&format!("\\\\.\\pipe\\{pipe_name}"));
+    // The pipe name is predictable, so the OS ACL is the real boundary:
+    // SYSTEM, Builtin Administrators, and the object owner (this user) only.
+    // Other users on the machine cannot connect even if they guess the name.
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            windows::core::w!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)"),
+            1,
+            &mut sd,
+            None,
+        )
+        .map_err(|e| anyhow!("pipe security descriptor: {e}"))?;
+    }
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.0,
+        bInheritHandle: false.into(),
+    };
     let handle = unsafe {
         CreateNamedPipeW(
             PCWSTR(name.as_ptr()),
@@ -64,9 +84,12 @@ pub fn run(data_dir: Option<String>) -> Result<i32> {
             MAX_MESSAGE as u32,
             1024 * 1024,
             0,
-            None,
+            Some(&sa),
         )
     };
+    unsafe {
+        let _ = LocalFree(HLOCAL(sd.0));
+    }
     if handle.is_invalid() {
         bail!("CreateNamedPipeW failed (0x{:08x})", unsafe { GetLastError() }.0);
     }

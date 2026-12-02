@@ -119,6 +119,15 @@ fn download_one(url: &str, dest: &Path, expected_bytes: u64, expected_sha: &str)
         if n == 0 {
             break;
         }
+        // A server that omits or lies about content-length must not be able to
+        // fill the disk: stop as soon as the body exceeds the expected size.
+        if total.saturating_add(n as u64) > expected_bytes {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp);
+            bail!(
+                "{url}: response exceeds expected {expected_bytes} bytes; refusing to install"
+            );
+        }
         file.write_all(&buf[..n])?;
         hasher.update(&buf[..n]);
         total += n as u64;

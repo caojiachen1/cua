@@ -12,8 +12,9 @@
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub struct RunOptions {
     pub task: String,
@@ -274,36 +275,83 @@ fn run_script(kind: &str, script: Option<&Path>, env: &[(&str, String)], timeout
         .arg("Bypass")
         .arg("-File")
         .arg(&path)
-        .current_dir(path.parent().unwrap_or(Path::new(".")));
+        .current_dir(path.parent().unwrap_or(Path::new(".")))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     for (k, v) in env {
         cmd.env(k, v);
     }
-    let out = match cmd.output() {
-        Ok(o) => o,
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
         Err(e) => {
             return json!({"ok": false, "error": format!("spawn pwsh: {e}"), "duration_ms": started.elapsed().as_millis() as u64});
         }
     };
-    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-    let code = out.status.code().unwrap_or(1);
+    // Drain both pipes while the child runs; otherwise a chatty script fills
+    // the pipe buffer and deadlocks before try_wait can see it exit.
+    let mut child_stdout = child.stdout.take().expect("piped stdout");
+    let mut child_stderr = child.stderr.take().expect("piped stderr");
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = child_stdout.read_to_end(&mut buf);
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = child_stderr.read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1));
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Some(s),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    crate::win::kill_process_tree(child.id());
+                    let _ = child.kill();
+                    break child.wait().ok();
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                crate::win::kill_process_tree(child.id());
+                let _ = child.kill();
+                break child.wait().ok();
+            }
+        }
+    };
+
+    let stdout = String::from_utf8_lossy(&out_reader.join().unwrap_or_default()).to_string();
+    let stderr = String::from_utf8_lossy(&err_reader.join().unwrap_or_default()).to_string();
+    let code = if timed_out {
+        -1
+    } else {
+        status.and_then(|s| s.code()).unwrap_or(1)
+    };
     let reward = if kind == "evaluate" {
         parse_reward(&stdout, code)
     } else {
         None
     };
     let mut v = json!({
-        "ok": code == 0,
+        "ok": code == 0 && !timed_out,
         "script": path.to_string_lossy(),
         "code": code,
+        "timed_out": timed_out,
+        "timeout_ms": timeout_ms,
         "duration_ms": started.elapsed().as_millis() as u64,
         "stdout": truncate(&stdout, 4000),
         "stderr": truncate(&stderr, 2000),
     });
+    if timed_out {
+        v["error"] = json!(format!("script exceeded timeout_ms={timeout_ms} and was killed"));
+    }
     if let Some(r) = reward {
         v["reward"] = json!(r);
     }
-    let _ = timeout_ms; // process timeout is enforced by the script harness itself
     v
 }
 
@@ -390,6 +438,22 @@ mod tests {
         assert_eq!(spec.variants[0].id, 7);
         assert!(spec.variants[0].setup.is_some());
         assert!(spec.variants[0].evaluate.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn script_timeout_kills_the_process() {
+        let dir = std::env::temp_dir().join(format!("cua-bench-timeout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("slow.ps1");
+        std::fs::write(&script, "Start-Sleep -Seconds 30\n").unwrap();
+        let started = Instant::now();
+        let v = run_script("setup", Some(&script), &[], 300);
+        assert_eq!(v["timed_out"], true, "{v}");
+        assert_eq!(v["ok"], false, "{v}");
+        assert_eq!(v["code"], -1, "{v}");
+        assert!(started.elapsed() < Duration::from_secs(10), "{v}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

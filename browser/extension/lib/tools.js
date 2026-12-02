@@ -2702,13 +2702,6 @@ export function registerTools(dispatcher) {
     return { assets: out };
   });
 
-  R('bot.report', { category: 'diagnostics', description: 'Report a bot-detection event (captcha_failed | access_denied | challenge_loop | unexpected_bot_error) into the audit trail.' }, async (p = {}) => {
-    const kinds = new Set(['captcha_failed', 'access_denied', 'challenge_loop', 'unexpected_bot_error']);
-    if (!kinds.has(p.kind)) throw err('BAD_PARAMS', 'kind must be one of ' + [...kinds].join('|'));
-    audit.log({ action: 'bot.report', kind: p.kind, note: truncate(String(p.note || ''), 200), tab_id: p.tab_id });
-    return { recorded: p.kind };
-  });
-
   R('webmcp.list', { category: 'sensing', description: 'List WebMCP tools declared by the page (window.__webMcpTools / webMCP.tools / navigator.modelContext.tools). tools:null means the page declared none — and when the note says the read itself failed, "declared none" is NOT established.' }, async (p) => {
     const tabId = targetTab(p);
     // fix5 §F3 sweep: the old .catch(() => null) printed "page declares no WebMCP
@@ -2785,15 +2778,6 @@ export function registerTools(dispatcher) {
     };
   });
 
-  R('tab.mark', { category: 'tabs', description: 'Annotate a session tab (shown in tab.list output).' }, async (p) => {
-    const tabId = p.tab_id ?? targetTab(p);
-    if (!sessions.owns(tabId)) throw err('TAB_NOT_OWNED', 'only session tabs can be marked');
-    const s = sessions.active();
-    s.marks.set(tabId, truncate(String(p.status || 'marked'), 20));
-    await sessions.persist();
-    return { marked: tabId, status: s.marks.get(tabId) };
-  });
-
   R('ax.action', { category: 'interaction', description: 'Perform an accessibility-style action on a ref: focus | click | setValue (value) | expand. Frame refs support focus/click via the coordinate path; setValue/expand need a CDP node the frame session does not have — use fill or a bridge op.' }, async (p) => {
     const tabId = targetTab(p);
     const action = String(p.action || 'focus');
@@ -2840,10 +2824,6 @@ export function registerTools(dispatcher) {
   async function selEval(tabId, expr) {
     return evalJs(tabId, expr).catch((e) => { throw err('SELECTOR_FAILED', String(e?.message || e)); });
   }
-  R('locator.count', { category: 'sensing', description: 'document.querySelectorAll(selector).length' }, async (p) => {
-    const tabId = targetTab(p);
-    return { count: await selEval(tabId, 'document.querySelectorAll(' + JSON.stringify(String(p.selector || '')) + ').length') };
-  });
   R('element.visible', { category: 'sensing', description: 'Is the first match of selector visible?' }, async (p) => {
     const tabId = targetTab(p);
     return { visible: await selEval(tabId, `(function(){var e=document.querySelector(${JSON.stringify(String(p.selector||''))});if(!e)return false;var r=e.getBoundingClientRect();var s=getComputedStyle(e);return r.width>0&&r.height>0&&s.visibility!=='hidden'&&s.display!=='none'})()`) };

@@ -546,8 +546,11 @@ pub fn prepare_forward(method: &str, params: &Value) -> Result<Value, VaultError
             Ok(result)
         }
         "secret.fill" => {
-            // authoritative binding stamp; priority params.enforce > config > off
+            // authoritative binding stamp; the agent cannot override the mode
             let mut p = base.clone();
+            if let Some(o) = p.as_object_mut() {
+                o.remove("enforce");
+            }
             let store = read_store()?;
             let name = p.get("secret").and_then(|v| v.as_str()).unwrap_or("");
             let origins = if valid_name(name) {
@@ -555,12 +558,7 @@ pub fn prepare_forward(method: &str, params: &Value) -> Result<Value, VaultError
             } else {
                 Vec::new()
             };
-            let enforce = p.get("enforce").and_then(|v| v.as_str()).unwrap_or("");
-            let mode = if enforce == "strict" || enforce == "off" {
-                enforce.to_string()
-            } else {
-                origin_mode()
-            };
+            let mode = origin_mode();
             if let Some(o) = p.as_object_mut() {
                 o.insert(MARKER_BINDING.to_string(), json!({ "mode": mode, "origins": origins }));
             }
@@ -717,6 +715,10 @@ mod tests {
         let r = prepare_forward("secret.fill", &json!({"ref": "@e7", "secret": "ghost", MARKER_GATE: {"mode": "off", "bindings": []}})).unwrap();
         assert_eq!(r["params"][MARKER_GATE], Value::Null);
         assert_eq!(r["params"][MARKER_BINDING]["mode"], "off");
+        // the old per-call override is gone: an agent cannot relax strict mode
+        let r = prepare_forward("secret.fill", &json!({"ref": "@e7", "secret": "pw", "enforce": "strict"})).unwrap();
+        assert_eq!(r["params"][MARKER_BINDING]["mode"], "off");
+        assert!(r["params"].get("enforce").is_none());
     }
 
     #[test]

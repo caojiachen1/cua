@@ -84,16 +84,24 @@ export function register(dispatcher) {
     });
   });
 
-  R('secret.set', { category: 'secrets', sensitive: true, risk: 'transmit', description: 'Store/overwrite a secret by name in the local vault. confirm:true required. WARNING: the value you pass here becomes part of this conversation transcript and crosses into the daemon — the safer route is to ask the user to add it themselves by editing %USERPROFILE%\.cua\secrets.json ({"name": "value"}), which never enters the conversation. Result and audit carry the name and byte count only.' }, async (p = {}) => {
+  R('secret.set', { category: 'secrets', sensitive: true, risk: 'transmit', description: 'Store/overwrite a secret by name in the local vault. confirm:true required. Optional origins:[...] binds the entry to hosts (e.g. ["github.com"]) for strict origin mode; omit to keep the existing binding, pass [] to clear it. WARNING: the value you pass here becomes part of this conversation transcript and crosses into the daemon — the safer route is to ask the user to add it themselves by editing %USERPROFILE%\.cua\secrets.json ({"name": "value"}), which never enters the conversation. Result and audit carry the name and byte count only.' }, async (p = {}) => {
     if (p.confirm !== true) {
       throw err('NEEDS_CONFIRM', 'secret.set writes a credential to disk and the value you pass lands in this transcript — prefer asking the user to add it to %USERPROFILE%\.cua\secrets.json themselves; retry with confirm:true only if they agree to hand it over here');
     }
     const name = checkedName(p.name);
     const value = typeof p.value === 'string' ? p.value : '';
     if (!value) throw err('BAD_PARAMS', 'secret.set needs {name, value} — and remember the value lands in the transcript; a human edit of the vault file is better');
-    const r = await ask('secret.set', { name, value });
-    audit.log({ action: 'secret.set', name, bytes: r.bytes ?? value.length });
-    return redact({ stored: r.name ?? name, bytes: r.bytes ?? value.length, note: 'value not returned; verify by using it in secret.fill' });
+    const payload = { name, value };
+    if (p.origins !== undefined) {
+      if (!Array.isArray(p.origins)) throw err('BAD_PARAMS', 'secret.set origins must be an array of host names');
+      payload.origins = p.origins
+        .slice(0, 32)
+        .map((o) => (typeof o === 'string' ? o.trim() : ''))
+        .filter(Boolean);
+    }
+    const r = await ask('secret.set', payload);
+    audit.log({ action: 'secret.set', name, bytes: r.bytes ?? value.length, origins: Array.isArray(payload.origins) ? payload.origins.length : undefined });
+    return redact({ stored: r.name ?? name, bytes: r.bytes ?? value.length, origins: payload.origins, note: 'value not returned; verify by using it in secret.fill' });
   });
 
   R('secret.delete', { category: 'secrets', description: 'Remove a secret by name from the local vault. Name only, never a value.' }, async (p = {}) => {
@@ -111,7 +119,7 @@ export function register(dispatcher) {
         'Fill a PASSWORD field from the vault by NAME: {"ref":"@e7","secret":"github_pw"}. The value is fetched from the local daemon at typing time, so it never appears in your arguments, results or logs. ' +
         'ORIGIN BINDING: a vault entry may be bound to hosts via secret.set with origins:[...] or by editing %USERPROFILE%\.cua\secrets.json; origin mode "strict" (secret_origin_mode in %LOCALAPPDATA%\cua\browser.json) refuses any fill whose page host does not match the binding — unbound secrets are refused entirely under strict. The default mode "off" keeps unbound secrets typeable anywhere, but every fill is audited with {name, host, field_role:"password"} so harvesting attempts show up in audit.tail. ' +
         'The {{secret:NAME}} placeholder substitutes only in fill / fill_form values and replay vars — NOT in type (it has no target field to classify, so the placeholder stays literal there). ' +
-        'Optional "enforce":"off"|"strict" overrides the configured mode for one call. ' +
+        'The origin mode is daemon-controlled and cannot be overridden by a tool parameter. ' +
         'OTP / one-time-code / CVV / card-number / private-key fields are refused permanently, with no bypass parameter. Fields whose NAME contains "secret" (e.g. client_secret) are also refused here — deliberate over-conservatism, not a bug; type those yourself.',
       timeoutMs: 25000,
     },
@@ -119,8 +127,8 @@ export function register(dispatcher) {
       if (p.value != null || p.text != null) {
         throw err('SENSITIVE_FIELD', 'secret.fill takes the secret NAME only — a value here would sit in the transcript, the audit ring and the daemon log; drop it and pass {"ref":"@eN","secret":"<name>"}');
       }
-      if (p.enforce != null && p.enforce !== 'off' && p.enforce !== 'strict') {
-        throw err('BAD_PARAMS', `enforce must be "off" or "strict" (got ${JSON.stringify(String(p.enforce).slice(0, 24))})`);
+      if (p.enforce != null) {
+        throw err('BAD_PARAMS', 'enforce is no longer accepted: secret_origin_mode is daemon-controlled (edit %LOCALAPPDATA%\cua\browser.json or use the popup)');
       }
       const name = checkedName(p.secret);
       if (typeof p.ref !== 'string' || !p.ref.startsWith('@')) {

@@ -119,8 +119,13 @@ if (Test-Path "$root\tools\vnc\tvnserver.exe") {
 @{
     version = $version
     built_at = $stamp
-    files = @(Get-ChildItem $stage -Recurse -File | ForEach-Object {
-        $_.FullName.Substring($stage.Length + 1)
+    files = @(Get-ChildItem $stage -Recurse -File | Where-Object { $_.Name -ne "manifest.json" } | ForEach-Object {
+        $rel = $_.FullName.Substring($stage.Length + 1)
+        [ordered]@{
+            path = $rel
+            bytes = $_.Length
+            sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant()
+        }
     })
 } | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $stage "manifest.json") -Encoding UTF8
 
