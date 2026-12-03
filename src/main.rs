@@ -781,6 +781,9 @@ enum Cmd {
         /// Only lines matching this regex
         #[arg(long)]
         regex: Option<String>,
+        /// OCR backend: windows (fast, no confidence) or ppocr (PP-OCRv4, confidence available)
+        #[arg(long, default_value = "windows")]
+        backend: String,
         /// Drop lines below this confidence (Windows OCR reports no confidence,
         /// so lines are kept and the field stays null)
         #[arg(long, default_value_t = 0.0)]
@@ -2319,8 +2322,8 @@ fn dispatch(cmd: Cmd) -> i32 {
             Cmd::Grounding { window, query } => cmd_grounding(&window, &query),
             Cmd::ElementAt { x, y } => cmd_element_at(x, y),
             Cmd::Cursor => cmd_cursor(),
-            Cmd::Ocr { window, screen, file, max_lines, regex, min_confidence } => {
-                cmd_ocr(window, screen, file, max_lines, regex, min_confidence)
+            Cmd::Ocr { window, screen, file, max_lines, regex, backend, min_confidence } => {
+                cmd_ocr(window, screen, file, max_lines, regex, &backend, min_confidence)
             }
             Cmd::Hover { window, index, x, y, shot_id, background, record } => {
                 cmd_hover(window, index, x, y, shot_id, background, record)
@@ -3302,6 +3305,7 @@ fn cmd_state(
     util::save_last_state_ex(&state_id, t.info.hwnd, &tree.sig, Some(t.info.rect), None);
 
     // screenshot
+    let mut frame_meta = Value::Null;
     let shot_path = if no_shot {
         None
     } else {
@@ -3320,6 +3324,14 @@ fn cmd_state(
                         sj[k] = val.clone();
                     }
                 }
+                if s.width > 0 && s.height > 0 {
+                    frame_meta = json!({
+                        "window_rect": t.info.rect,
+                        "screen_origin": [t.info.rect[0], t.info.rect[1]],
+                        "pixel_scale": t.info.rect[2] as f32 / s.width as f32,
+                        "frame_size": [s.width, s.height],
+                    });
+                }
                 Some(sj)
             }
             Err(e) => Some(json!({"error": format!("{e:#}")})),
@@ -3334,6 +3346,14 @@ fn cmd_state(
         &cache_value,
         shot_path.as_ref(),
     )?;
+    if !frame_meta.is_null() {
+        if let Ok(bytes) = std::fs::read(&obs_path) {
+            if let Ok(mut obs) = serde_json::from_slice::<Value>(&bytes) {
+                obs["frame"] = frame_meta;
+                std::fs::write(&obs_path, serde_json::to_vec(&obs)?)?;
+            }
+        }
+    }
     util::save_last_observation(t.info.hwnd, &state_id);
 
     let v = json!({
@@ -3368,7 +3388,7 @@ fn save_jpeg(shot: &capture::Shot, path: &std::path::Path, quality: u8) -> Resul
     Ok(())
 }
 
-fn crop_shot(shot: &capture::Shot, region: [f32; 4]) -> Result<capture::Shot> {
+fn crop_shot(shot: &capture::Shot, region: [f32; 4]) -> Result<(capture::Shot, [f32; 4])> {
     let x = region[0].max(0.0) as u32;
     let y = region[1].max(0.0) as u32;
     let w = (region[2] as u32).min(shot.width.saturating_sub(x));
@@ -3381,14 +3401,18 @@ fn crop_shot(shot: &capture::Shot, region: [f32; 4]) -> Result<capture::Shot> {
         let start = ((row * shot.width + x) * 4) as usize;
         rgba.extend_from_slice(&shot.rgba[start..start + (w * 4) as usize]);
     }
-    Ok(capture::Shot {
-        width: w,
-        height: h,
-        rgba,
-        rendered: shot.rendered,
-        status: shot.status,
-        source: shot.source,
-    })
+    let actual = [x as f32, y as f32, w as f32, h as f32];
+    Ok((
+        capture::Shot {
+            width: w,
+            height: h,
+            rgba,
+            rendered: shot.rendered,
+            status: shot.status,
+            source: shot.source,
+        },
+        actual,
+    ))
 }
 
 fn cmd_shot(
@@ -3406,10 +3430,14 @@ fn cmd_shot(
         let t = resolve_target(&sel)?;
         (capture::shot_window(t.hwnd, false)?, t.info.hwnd, Some(t.info.rect))
     };
-    let region = region.map(parse_region_arg).transpose()?;
-    if let Some(r) = region {
-        shot = crop_shot(&shot, r)?;
+    let requested_region = region.map(parse_region_arg).transpose()?;
+    let mut actual_region = requested_region;
+    if let Some(r) = requested_region {
+        let (cropped, actual) = crop_shot(&shot, r)?;
+        shot = cropped;
+        actual_region = Some(actual);
     }
+    let region = actual_region;
     let path = std::path::PathBuf::from(out);
     let wants_jpeg = jpeg
         || path
@@ -3418,6 +3446,9 @@ fn cmd_shot(
             .map(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"))
             .unwrap_or(false);
     if wants_jpeg {
+        if !(1..=100).contains(&quality) {
+            anyhow::bail!("--quality must be between 1 and 100");
+        }
         save_jpeg(&shot, &path, quality)?;
     } else {
         capture::save_png(&shot, &path)?;
@@ -3646,7 +3677,29 @@ fn cmd_perception(op: PerceptionOp) -> Result<i32> {
                 bail!("refusing click: observation '{}' is stale ({obs_age_ms}ms > 5000ms); re-observe the target", observation_id);
             }
             let obs = load_observation_json(&observation_id)?;
-            let elements = obs["elements"].as_array().cloned().unwrap_or_default();
+            let elements = obs["elements"].as_array().cloned().unwrap_or_else(|| {
+                // State observations store the UIA tree under `nodes`; expose
+                // the same `uia-<index>` ids that match-text returns so a
+                // matched element can be clicked without a second vocabulary.
+                obs["nodes"].as_array().map(|nodes| {
+                    nodes.iter().filter_map(|n| {
+                        let i = n["i"].as_i64()?;
+                        let rid = n["rid"].as_array()?;
+                        if rid.is_empty() {
+                            return None;
+                        }
+                        Some(json!({
+                            "element_id": format!("uia-{i}"),
+                            "type": n["type"],
+                            "text": n["name"],
+                            "rect_px": n["rect"],
+                            "uia_index": i,
+                            "uia_rid": rid,
+                            "provenance": "uia",
+                        }))
+                    }).collect()
+                }).unwrap_or_default()
+            });
             let e = elements.iter().find(|e| e["element_id"].as_str() == Some(element_id.as_str()))
                 .ok_or_else(|| anyhow!("element '{}' not found in observation '{}'", element_id, observation_id))?;
             let hwnd = obs["hwnd"].as_i64().unwrap_or(0) as isize;
@@ -3700,7 +3753,9 @@ fn cmd_perception(op: PerceptionOp) -> Result<i32> {
                     bail!("refusing visual click: frame is stale ({age_ms}ms > 5000ms); re-observe the target");
                 }
                 let rect = e["rect_px"].as_array().ok_or_else(|| anyhow!("element has no rect_px"))?;
-                let fr = obs["frame"]["window_rect"].as_array().ok_or_else(|| anyhow!("observation has no window_rect"))?;
+                let fr = obs["frame"]["window_rect"].as_array()
+                    .or_else(|| obs["window"]["rect"].as_array())
+                    .ok_or_else(|| anyhow!("observation has no window_rect"))?;
                 let cur = crate::win::window_rect(h)?;
                 let same = fr.len() >= 4
                     && cur[0] == fr[0].as_i64().unwrap_or(i64::MIN) as i32
@@ -3710,16 +3765,25 @@ fn cmd_perception(op: PerceptionOp) -> Result<i32> {
                 if !same {
                     bail!("refusing visual click: window geometry changed since the snapshot (re-observe)");
                 }
-                let origin = obs["frame"]["screen_origin"].as_array().ok_or_else(|| anyhow!("observation has no screen_origin"))?;
-                let ox = origin.first().and_then(|v| v.as_i64()).unwrap_or(0) as f32;
-                let oy = origin.get(1).and_then(|v| v.as_i64()).unwrap_or(0) as f32;
+                let origin = obs["frame"]["screen_origin"].as_array()
+                    .map(|a| [a.first().and_then(|v| v.as_i64()).unwrap_or(0) as f32, a.get(1).and_then(|v| v.as_i64()).unwrap_or(0) as f32])
+                    .or_else(|| Some([fr.first()?.as_i64()? as f32, fr.get(1)?.as_i64()? as f32]))
+                    .unwrap_or([0.0, 0.0]);
+                let ox = origin[0];
+                let oy = origin[1];
                 let x = rect.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
                 let y = rect.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
                 let w = rect.get(2).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
                 let hh = rect.get(3).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
                 // DPI-unaware windows render at their own DPI inside a larger
                 // surface; frame pixels are not window pixels for them.
-                let scale = obs["frame"]["pixel_scale"].as_f64().unwrap_or(1.0) as f32;
+                let scale = obs["frame"]["pixel_scale"].as_f64()
+                    .or_else(|| {
+                        let fw = obs["screenshot"]["width"].as_f64()?;
+                        let ww = fr.get(2)?.as_f64()?;
+                        (fw > 0.0).then_some(ww / fw)
+                    })
+                    .unwrap_or(1.0) as f32;
                 let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
                 let cx = (ox + (x + w / 2.0) * scale).round() as i32;
                 let cy = (oy + (y + hh / 2.0) * scale).round() as i32;
@@ -3858,7 +3922,52 @@ fn cmd_perception(op: PerceptionOp) -> Result<i32> {
             if query.is_empty() {
                 bail!("--contains or --regex is required");
             }
-            let elements = obs["elements"].as_array().cloned().unwrap_or_default();
+            let mut elements = obs["elements"].as_array().cloned().unwrap_or_default();
+            if elements.is_empty() {
+                // `state` observations store a UIA node tree, while perception
+                // observations store fused elements. Support both so a caller
+                // can match text from the normal state cache.
+                let origin = obs["frame"]["screen_origin"].as_array()
+                    .map(|a| [a.first().and_then(|v| v.as_i64()).unwrap_or(0) as i32, a.get(1).and_then(|v| v.as_i64()).unwrap_or(0) as i32])
+                    .or_else(|| {
+                        let a = obs["window"]["rect"].as_array()?;
+                        Some([a.first()?.as_i64()? as i32, a.get(1)?.as_i64()? as i32])
+                    })
+                    .or_else(|| {
+                        obs["hwnd"].as_i64().and_then(|h| {
+                            crate::win::snapshot_window(windows::Win32::Foundation::HWND(h as *mut _))
+                        }).map(|w| [w.rect[0], w.rect[1]])
+                    })
+                    .unwrap_or([0, 0]);
+                for node in obs["nodes"].as_array().into_iter().flatten() {
+                    let text = node["name"]
+                        .as_str()
+                        .or_else(|| node["value"].as_str())
+                        .unwrap_or("");
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let rect = node["rect"].as_array().cloned().unwrap_or_default();
+                    if rect.len() < 4 {
+                        continue;
+                    }
+                    let x = rect[0].as_f64().unwrap_or(0.0) as i32 - origin[0];
+                    let y = rect[1].as_f64().unwrap_or(0.0) as i32 - origin[1];
+                    let w = rect[2].as_f64().unwrap_or(0.0) as i32;
+                    let h = rect[3].as_f64().unwrap_or(0.0) as i32;
+                    elements.push(json!({
+                        "element_id": format!("uia-{}", node["i"].as_i64().unwrap_or(0)),
+                        "type": node["type"],
+                        "text": text,
+                        "rect_px": [x, y, w, h],
+                        "uia_index": node["i"],
+                        "uia_rid": node["rid"],
+                        "target": {"channels": ["uia"]},
+                        "provenance": "uia",
+                        "confidence": 1.0,
+                    }));
+                }
+            }
             let mut matches = Vec::new();
             let mut candidates = Vec::new();
             let limit = if all { usize::MAX } else { max.max(1) };
@@ -3942,9 +4051,19 @@ fn cmd_perception(op: PerceptionOp) -> Result<i32> {
             let scales = if scales.is_empty() { vec![1.0] } else { scales };
             let found = perception::template::find(&gray, &tpl, threshold, &scales, max_matches);
             let origin = obs["frame"]["screen_origin"].as_array()
-                .and_then(|a| Some([a.first()?.as_i64()? as i32, a.get(1)?.as_i64()? as i32]))
+                .map(|a| [a.first().and_then(|v| v.as_i64()).unwrap_or(0) as i32, a.get(1).and_then(|v| v.as_i64()).unwrap_or(0) as i32])
+                .or_else(|| {
+                    let a = obs["window"]["rect"].as_array()?;
+                    Some([a.first()?.as_i64()? as i32, a.get(1)?.as_i64()? as i32])
+                })
                 .unwrap_or([0, 0]);
-            let px_scale = obs["frame"]["pixel_scale"].as_f64().unwrap_or(1.0) as f32;
+            let px_scale = obs["frame"]["pixel_scale"].as_f64()
+                .or_else(|| {
+                    let fw = obs["screenshot"]["width"].as_f64()?;
+                    let ww = obs["window"]["rect"].as_array()?.get(2)?.as_f64()?;
+                    (fw > 0.0).then_some(ww / fw)
+                })
+                .unwrap_or(1.0) as f32;
             let matches: Vec<Value> = found.matches.iter().map(|m| json!({
                 "rect_px": m.rect.to_array(),
                 "rect_screen": [
@@ -3961,6 +4080,7 @@ fn cmd_perception(op: PerceptionOp) -> Result<i32> {
                 "observation_id": observation_id,
                 "ambiguous": found.ambiguous,
                 "best_score": found.best_score,
+                "best_seen": found.best_seen,
                 "matches": matches,
             }));
             Ok(0)
@@ -4011,11 +4131,11 @@ fn cmd_perception(op: PerceptionOp) -> Result<i32> {
                     None => (full, 0, 0),
                 };
                 let found = perception::template::find(&gray, &tpl, threshold, &[1.0], 2);
-                best_score = best_score.max(found.best_score);
+                best_score = best_score.max(found.best_seen);
                 if let Some(dir) = debug.as_deref() {
                     let line = json!({
                         "frame": frames,
-                        "best_score": found.best_score,
+                        "best_score": found.best_seen,
                         "offset": [ox, oy],
                         "match": found.matches.first().map(|m| json!({
                             "rect_px": m.rect.to_array(), "score": m.score
@@ -4046,7 +4166,14 @@ fn cmd_perception(op: PerceptionOp) -> Result<i32> {
                     prev = Some(r);
                     if streak >= confirm_frames.max(1) {
                         let origin = crate::win::window_rect(t.hwnd)?;
-                        let px_scale = crate::win::frame_scale(t.hwnd);
+                        // The watch frame is a window capture, so derive the
+                        // capture->screen factor from the actual pixels rather
+                        // than assuming a DPI convention.
+                        let px_scale = if shot.width > 0 {
+                            origin[2] as f32 / shot.width as f32
+                        } else {
+                            1.0
+                        };
                         util::print_json(&json!({
                             "schema": "cua-perception-watch-v1",
                             "window": target_json(&t), "matched": true, "frames": frames,
@@ -4079,6 +4206,7 @@ fn cmd_ocr(
     file: Option<String>,
     max_lines: usize,
     regex: Option<String>,
+    backend: &str,
     min_confidence: f32,
 ) -> Result<i32> {
     let max_lines = max_lines.clamp(1, 1000);
@@ -4105,7 +4233,31 @@ fn cmd_ocr(
         }
         (s.width, s.height, s.rgba, json!({"window": target_json(&t)}), target_json(&t))
     };
-    let mut out = ocr::recognize(width, height, &rgba)?;
+    let (mut out, backend_used, confidence_available) = match backend {
+        "windows" | "win" => (ocr::recognize(width, height, &rgba)?, "windows-ocr", false),
+        "ppocr" | "paddle" | "paddleocr" => {
+            let mut engine = perception::ocr_backend::AnyOcr::load(
+                perception::types::OcrProfile::PaddleOcr,
+            )?;
+            let lines = engine.recognize(width, height, &rgba)?;
+            let lines: Vec<Value> = lines
+                .iter()
+                .map(|l| json!({
+                    "text": l.text,
+                    "confidence": l.confidence,
+                    "rect": [l.rect.x, l.rect.y, l.rect.w, l.rect.h],
+                    "words": [],
+                }))
+                .collect();
+            let n = lines.len();
+            (
+                json!({"lines": lines, "line_count": n}),
+                engine.backend(),
+                true,
+            )
+        }
+        other => bail!("unknown OCR backend '{other}' (windows|ppocr)"),
+    };
     let mut lines = out["lines"].as_array().cloned().unwrap_or_default();
     let re = regex
         .as_deref()
@@ -4113,7 +4265,9 @@ fn cmd_ocr(
         .transpose()
         .map_err(|e| anyhow!("bad --regex: {e}"))?;
     for line in &mut lines {
-        line["confidence"] = Value::Null;
+        if !confidence_available {
+            line["confidence"] = Value::Null;
+        }
         let text = line["text"].as_str().unwrap_or("");
         let keep = re.as_ref().map(|r| r.is_match(text)).unwrap_or(true);
         if !keep {
@@ -4138,7 +4292,8 @@ fn cmd_ocr(
     out["lines"] = json!(lines);
     out["text"] = json!(text);
     out["line_count"] = json!(out["lines"].as_array().map(Vec::len).unwrap_or(0));
-    out["confidence_available"] = json!(false);
+    out["confidence_available"] = json!(confidence_available);
+    out["backend"] = json!(backend_used);
     if let Some(r) = regex {
         out["regex"] = json!(r);
     }

@@ -172,25 +172,128 @@ fn eval_assert(rule: &Value, vars: &Map<String, Value>, last: &Value) -> Result<
 
 fn eval_when(expr: &str, vars: &Map<String, Value>, last: &Value) -> Result<bool> {
     let rendered = render(expr, vars, last)?;
+    eval_rendered(&rendered)
+}
+
+/// Evaluate a rendered condition. `||` binds looser than `&&`; quotes and
+/// parentheses protect separators so a value may contain those characters.
+fn eval_rendered(expr: &str) -> Result<bool> {
+    let expr = expr.trim();
+    if expr.is_empty() {
+        return Ok(false);
+    }
+    let expr = strip_outer_parens(expr);
+    let ors = split_top(expr, "||");
+    if ors.len() > 1 {
+        for part in ors {
+            if eval_rendered(part)? {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+    let ands = split_top(expr, "&&");
+    if ands.len() > 1 {
+        for part in ands {
+            if !eval_rendered(part)? {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
     for op in ["==", "!="] {
-        if let Some(pos) = rendered.find(op) {
-            let left = rendered[..pos].trim();
-            let right = rendered[pos + op.len()..].trim();
+        if let Some(pos) = expr.find(op) {
+            let left = expr[..pos].trim();
+            let right = expr[pos + op.len()..].trim();
             let eq = left == right;
             return Ok(if op == "==" { eq } else { !eq });
         }
     }
     for op in [" contains ", " matches "] {
-        if let Some(pos) = rendered.find(op) {
-            let left = rendered[..pos].trim();
-            let right = rendered[pos + op.len()..].trim();
+        if let Some(pos) = expr.find(op) {
+            let left = expr[..pos].trim();
+            let right = expr[pos + op.len()..].trim();
             if op.trim() == "contains" {
                 return Ok(left.contains(right));
             }
             return Ok(Regex::new(right).map(|r| r.is_match(left)).unwrap_or(false));
         }
     }
-    Ok(truthy(&Value::String(rendered)))
+    Ok(truthy(&Value::String(expr.to_string())))
+}
+
+fn strip_outer_parens(mut s: &str) -> &str {
+    loop {
+        let t = s.trim();
+        if !(t.starts_with('(') && t.ends_with(')')) {
+            return t;
+        }
+        let mut depth = 0i32;
+        let mut quoted = None;
+        let mut wraps = true;
+        for (i, ch) in t.char_indices() {
+            if let Some(q) = quoted {
+                if ch == q {
+                    quoted = None;
+                }
+                continue;
+            }
+            match ch {
+                '\'' | '"' => quoted = Some(ch),
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 && i + ch.len_utf8() != t.len() {
+                        wraps = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !wraps || depth != 0 {
+            return t;
+        }
+        s = &t[1..t.len() - 1];
+    }
+}
+
+fn split_top<'a>(s: &'a str, sep: &str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut quoted = None;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < s.len() {
+        let ch = s[i..].chars().next().unwrap();
+        if let Some(q) = quoted {
+            if ch == q {
+                quoted = None;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        match ch {
+            '\'' | '"' => quoted = Some(ch),
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ => {
+                if depth == 0 && s[i..].starts_with(sep) {
+                    out.push(s[start..i].trim());
+                    i += sep.len();
+                    start = i;
+                    continue;
+                }
+            }
+        }
+        i += ch.len_utf8();
+    }
+    if out.is_empty() {
+        vec![s.trim()]
+    } else {
+        out.push(s[start..].trim());
+        out
+    }
 }
 
 fn render(template: &str, vars: &Map<String, Value>, last: &Value) -> Result<String> {
@@ -364,8 +467,13 @@ fn execute_steps(
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
+            let allowed = step.get("allow_failure").and_then(Value::as_bool) == Some(true);
+            let cont = step
+                .get("continue_on_error")
+                .and_then(Value::as_bool)
+                .unwrap_or(inherited_continue);
             events.emit(&json!({"event":"step_start","id":id,"control":branch}));
-            let (sub, ok) = execute_steps(
+            let sub_result = execute_steps(
                 &children,
                 vars,
                 last,
@@ -373,15 +481,26 @@ fn execute_steps(
                 max_steps,
                 counter,
                 events,
-                inherited_continue,
-            )?;
+                cont,
+            );
+            let (sub, ok, child_error) = match sub_result {
+                Ok((sub, ok)) => (sub, ok, None),
+                Err(e) if allowed || cont => (Vec::new(), false, Some(e.to_string())),
+                Err(e) => return Err(e),
+            };
             events.emit(&json!({"event":"step_end","id":id,"ok":ok,"control":branch}));
-            results.push(json!({
+            let mut parent = json!({
                 "id": id, "ok": ok, "control": branch, "steps": sub.len()
-            }));
+            });
+            if let Some(e) = &child_error {
+                parent["error"] = json!(e);
+            }
+            results.push(parent);
             results.extend(sub);
-            all_ok &= ok;
-            if !ok && !inherited_continue && step.get("continue_on_error").and_then(Value::as_bool) != Some(true) {
+            if !ok && !allowed {
+                all_ok = false;
+            }
+            if !ok && !allowed && !cont {
                 break;
             }
             continue;

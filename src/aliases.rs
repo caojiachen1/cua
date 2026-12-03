@@ -85,9 +85,9 @@ pub fn list() -> Value {
         rows.push(json!({"name": k, "target": v, "resolved_by": "alias"}));
     }
     for (alias, term) in [
-        ("wechat", "WeChat"), ("wecom", "WeCom"), ("qq", "QQ"),
-        ("feishu", "Feishu"), ("dingtalk", "DingTalk"), ("edge", "Microsoft Edge"),
-        ("chrome", "Google Chrome"), ("notepad", "Notepad"), ("explorer", "File Explorer"),
+        ("wechat", "微信"), ("wecom", "企业微信"), ("qq", "QQ"),
+        ("feishu", "飞书"), ("dingtalk", "钉钉"), ("edge", "Microsoft Edge"),
+        ("chrome", "Google Chrome"), ("notepad", "记事本"), ("explorer", "文件资源管理器"),
     ] {
         rows.push(json!({"name": alias, "search": term, "resolved_by": "startapps"}));
     }

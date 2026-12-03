@@ -965,19 +965,16 @@ fn dismiss_popups(confirm: bool) -> Result<i32> {
         }));
         return Ok(2);
     }
-    let script = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; \
-        $pat='^(error|warning|confirm|sign in|authentication|错误|警告|提示|确认|登录|凭据)'; \
-        @(Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -match $pat } | \
-        ForEach-Object { $t=$_.MainWindowTitle; $ok=$_.CloseMainWindow(); \
-        [pscustomobject]@{pid=$_.Id; title=$t; closed=[bool]$ok} }) | ConvertTo-Json -Compress";
-    let args = vec![
-        "powershell.exe".to_string(),
-        "-NoProfile".to_string(),
-        "-NonInteractive".to_string(),
-        "-Command".to_string(),
-        script.to_string(),
-    ];
-    exec_remote(&args)
+    let st = load_state().ok_or_else(|| anyhow!("no child session; run `cua session start`"))?;
+    if st.agent_pipe.is_empty() {
+        bail!("child agent is not ready; run `cua session status`");
+    }
+    let req = json!({"op": "dismiss_popups"});
+    let text = call_pipe(&st.agent_pipe, &serde_json::to_string(&req)?, 190_000)
+        .with_context(|| format!("child agent pipe '{}'", st.agent_pipe))?;
+    let v: Value = serde_json::from_str(&text).with_context(|| format!("bad agent response: {text}"))?;
+    print_value(&v);
+    Ok(if v["ok"].as_bool().unwrap_or(false) { 0 } else { 1 })
 }
 
 fn exec_remote(args: &[String]) -> Result<i32> {

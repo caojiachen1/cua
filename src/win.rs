@@ -309,6 +309,7 @@ pub fn resolve_window(sel: &str) -> Result<HWND> {
     }
     if let Some(rest) = sel.strip_prefix("path:") {
         let want = rest.replace('/', "\\").to_ascii_lowercase();
+        let want = want.trim_start_matches('\\');
         let cands: Vec<WinInfo> = list_windows(true)
             .into_iter()
             .filter(|w| {

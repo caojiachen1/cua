@@ -80,6 +80,9 @@ pub struct MatchSet {
     pub ambiguous: bool,
     pub best_score: f32,
     pub second_score: f32,
+    /// Highest correlation seen before threshold/min-score filtering. Useful
+    /// for watch/retry diagnostics when nothing crossed the bar.
+    pub best_seen: f32,
 }
 
 fn resize_gray(src: &Gray, nw: u32, nh: u32) -> Gray {
@@ -113,13 +116,13 @@ fn resize_gray(src: &Gray, nw: u32, nh: u32) -> Gray {
 struct Prepared {
     w: u32,
     h: u32,
-    sum: f32,
-    sum2: f32,
+    sum: f64,
+    sum2: f64,
 }
 
 fn prepare(t: &Gray) -> Prepared {
-    let sum: f32 = t.pix.iter().sum();
-    let sum2: f32 = t.pix.iter().map(|v| v * v).sum();
+    let sum: f64 = t.pix.iter().map(|v| *v as f64).sum();
+    let sum2: f64 = t.pix.iter().map(|v| (*v as f64) * (*v as f64)).sum();
     Prepared { w: t.w, h: t.h, sum, sum2 }
 }
 
@@ -127,8 +130,8 @@ fn prepare(t: &Gray) -> Prepared {
 struct Integrals {
     w: u32,
     h: u32,
-    s: f32,
-    s2: f32,
+    s: f64,
+    s2: f64,
 }
 
 fn integral(src: &Gray) -> Vec<Integrals> {
@@ -136,10 +139,10 @@ fn integral(src: &Gray) -> Vec<Integrals> {
     let h = src.h as usize;
     let mut out = vec![Integrals { w: src.w, h: src.h, s: 0.0, s2: 0.0 }; (w + 1) * (h + 1)];
     for y in 0..h {
-        let mut row_s = 0.0;
-        let mut row_s2 = 0.0;
+        let mut row_s = 0.0f64;
+        let mut row_s2 = 0.0f64;
         for x in 0..w {
-            let v = src.pix[y * w + x];
+            let v = src.pix[y * w + x] as f64;
             row_s += v;
             row_s2 += v * v;
             let up = out[y * (w + 1) + x + 1];
@@ -149,7 +152,7 @@ fn integral(src: &Gray) -> Vec<Integrals> {
     out
 }
 
-fn box_sum(integ: &[Integrals], stride: usize, w: u32, h: u32, x: usize, y: usize, tw: usize, th: usize) -> (f32, f32) {
+fn box_sum(integ: &[Integrals], stride: usize, w: u32, h: u32, x: usize, y: usize, tw: usize, th: usize) -> (f64, f64) {
     let _ = (w, h);
     let a = integ[y * stride + x];
     let b = integ[y * stride + x + tw];
@@ -159,15 +162,15 @@ fn box_sum(integ: &[Integrals], stride: usize, w: u32, h: u32, x: usize, y: usiz
 }
 
 /// Search one scale. Returns raw positions/scores.
-fn search_scale(src: &Gray, tpl: &Gray, min_score: f32) -> Vec<Match> {
+fn search_scale(src: &Gray, tpl: &Gray, min_score: f32) -> (Vec<Match>, f32) {
     if tpl.w > src.w || tpl.h > src.h {
-        return Vec::new();
+        return (Vec::new(), 0.0);
     }
     let prep = prepare(tpl);
-    let tpl_mean = prep.sum / (prep.w * prep.h) as f32;
-    let tpl_var = prep.sum2 - prep.sum * prep.sum / (prep.w * prep.h) as f32;
+    let tpl_mean = prep.sum / (prep.w * prep.h) as f64;
+    let tpl_var = (prep.sum2 - prep.sum * prep.sum / (prep.w * prep.h) as f64).max(0.0);
     if tpl_var <= 1e-4 {
-        return Vec::new();
+        return (Vec::new(), 0.0);
     }
     let integ = integral(src);
     let stride = src.w as usize + 1;
@@ -175,28 +178,30 @@ fn search_scale(src: &Gray, tpl: &Gray, min_score: f32) -> Vec<Match> {
     let th = tpl.h as usize;
     let nx = src.w as usize - tw + 1;
     let ny = src.h as usize - th + 1;
-    let mut out: Vec<Match> = (0..ny)
+    let rows: Vec<(Vec<Match>, f32)> = (0..ny)
         .into_par_iter()
-        .flat_map_iter(|y| {
+        .map(|y| {
             let mut row: Vec<Match> = Vec::new();
+            let mut seen = 0.0f32;
             for x in 0..nx {
                 let (s, s2) = box_sum(&integ, stride, src.w, src.h, x, y, tw, th);
-                let n = (tw * th) as f32;
+                let n = (tw * th) as f64;
                 let _mean = s / n;
-                let var = s2 - s * s / n;
+                let var = (s2 - s * s / n).max(0.0);
                 if var <= 1e-4 {
                     continue;
                 }
-                let mut dot = 0.0f32;
+                let mut dot = 0.0f64;
                 for ty in 0..th {
                     let so = (y + ty) * src.w as usize + x;
                     let to = ty * tw;
                     for tx in 0..tw {
-                        dot += src.pix[so + tx] * tpl.pix[to + tx];
+                        dot += src.pix[so + tx] as f64 * tpl.pix[to + tx] as f64;
                     }
                 }
                 let cov = dot - s * tpl_mean;
-                let score = cov / (var.sqrt() * tpl_var.sqrt()) as f32;
+                let score = (cov / (var.sqrt() * tpl_var.sqrt())) as f32;
+                seen = seen.max(score);
                 if score >= min_score {
                     row.push(Match {
                         rect: Rect::new(x as f32, y as f32, tw as f32, th as f32),
@@ -205,11 +210,17 @@ fn search_scale(src: &Gray, tpl: &Gray, min_score: f32) -> Vec<Match> {
                     });
                 }
             }
-            row.into_iter()
+            (row, seen)
         })
         .collect();
+    let mut out = Vec::new();
+    let mut best_seen = 0.0f32;
+    for (row, seen) in rows {
+        out.extend(row);
+        best_seen = best_seen.max(seen);
+    }
     out.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
-    out
+    (out, best_seen)
 }
 
 fn nms(mut matches: Vec<Match>, iou: f32, max: usize) -> Vec<Match> {
@@ -244,18 +255,21 @@ pub fn find(
         src.clone()
     };
     let mut candidates: Vec<Match> = Vec::new();
+    let mut best_seen = 0.0f32;
     for &scale in scales {
         let tw = ((tpl.gray.w as f32 * scale) as u32).max(1);
         let th = ((tpl.gray.h as f32 * scale) as u32).max(1);
         let ct = resize_gray(&tpl.gray, (tw as f32 / coarse).max(1.0) as u32, (th as f32 / coarse).max(1.0) as u32);
-        candidates.extend(search_scale(&csrc, &ct, threshold).into_iter().map(|mut m| {
+        let (mut ms, seen) = search_scale(&csrc, &ct, threshold);
+        best_seen = best_seen.max(seen);
+        candidates.extend(ms.into_iter().map(|mut m| {
             m.rect = Rect::new(m.rect.x * coarse, m.rect.y * coarse, m.rect.w * coarse, m.rect.h * coarse);
             m.scale = scale;
             m
         }));
     }
     if candidates.is_empty() {
-        return MatchSet::default();
+        return MatchSet { best_seen, ..MatchSet::default() };
     }
     candidates.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
     // Full-resolution refinement around the best coarse candidates.
@@ -276,7 +290,8 @@ pub fn find(
             }
         }
         let sub = Gray { w: rw, h: rh, pix: crop };
-        let mut best = search_scale(&sub, &t, threshold);
+        let (best, seen) = search_scale(&sub, &t, threshold);
+        best_seen = best_seen.max(seen);
         if let Some(mut m) = best.into_iter().next() {
             m.rect.x += rx as f32;
             m.rect.y += ry as f32;
@@ -293,6 +308,7 @@ pub fn find(
         matches,
         best_score: best,
         second_score: second,
+        best_seen,
     }
 }
 
@@ -310,6 +326,20 @@ mod tests {
             }
         }
         Gray { w, h, pix }
+    }
+
+    #[test]
+    fn score_is_bounded_for_exact_match() {
+        let src = gray_from(&[
+            "..........",
+            "..##......",
+            "..#.#.....",
+            "..###.....",
+            "..........",
+        ]);
+        let tpl = gray_from(&["##", "#.", "##"]);
+        let m = find(&src, &Template { gray: tpl }, -1.0, &[1.0], 4);
+        assert!(m.best_seen <= 1.0001, "best_seen={} matches={:?}", m.best_seen, m.matches);
     }
 
     #[test]

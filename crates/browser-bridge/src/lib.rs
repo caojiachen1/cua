@@ -1059,11 +1059,16 @@ fn launch_browser_workspace(state: &Arc<AppState>, name: &str, params: &Value) -
     let cfg = state.read_config();    // 1) browser executable: param > config > auto-detect Edge then Chrome
     let param_exe = params.get("exe").and_then(|v| v.as_str()).unwrap_or("");
     let cfg_exe = cfg.get("browser_exe").and_then(|v| v.as_str()).unwrap_or("");
-    let chosen = param_exe.to_string();
-    let chosen = if !chosen.is_empty() {
-        chosen
+    let resolve_name = |name: &str| {
+        browser_exe_candidates(name)
+            .into_iter()
+            .find(|p| std::path::Path::new(p).is_file())
+            .unwrap_or_else(|| name.to_string())
+    };
+    let chosen = if !param_exe.is_empty() {
+        resolve_name(param_exe)
     } else if !cfg_exe.is_empty() {
-        cfg_exe.to_string()
+        resolve_name(cfg_exe)
     } else {
         let mut found: Option<String> = None;
         for shortcut in [param_exe, "edge", "chrome", "brave", "opera", "vivaldi"] {

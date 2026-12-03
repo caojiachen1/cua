@@ -76,7 +76,10 @@ pub fn set(level: Option<f32>, mute: Option<bool>) -> Result<serde_json::Value> 
     let ep = endpoint()?;
     unsafe {
         if let Some(level) = level {
-            let v = (level / 100.0).clamp(0.0, 1.0);
+            if !(0.0..=100.0).contains(&level) {
+                bail!("--level must be between 0 and 100");
+            }
+            let v = level / 100.0;
             ep.SetMasterVolumeLevelScalar(v, std::ptr::null())?;
         }
         if let Some(mute) = mute {

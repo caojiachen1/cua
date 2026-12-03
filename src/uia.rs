@@ -1691,6 +1691,7 @@ pub fn set_value_element(hwnd: HWND, rid: &[i32], value: &str) -> Result<String>
     let password = el.is_password().unwrap_or(false);
     if let Ok(p) = el.get_pattern::<UIValuePattern>() {
         p.set_value(value).map_err(|e| anyhow!("set_value failed: {e}"))?;
+        let mut verified = false;
         if !password {
             let actual = read_value_with_retry(|| p.get_value().ok());
             if let Some(actual) = actual {
@@ -1701,11 +1702,18 @@ pub fn set_value_element(hwnd: HWND, rid: &[i32], value: &str) -> Result<String>
                         truncate_for_error(value)
                     );
                 }
+                verified = true;
             }
         }
+        let suffix = if password {
+            " (password field; readback skipped)"
+        } else if verified {
+            " (verified)"
+        } else {
+            " (readback unavailable)"
+        };
         return Ok(format!(
-            "set value ({len} chars) via UIA ValuePattern{}",
-            if password { " (password field; readback skipped)" } else { "" },
+            "set value ({len} chars) via UIA ValuePattern{suffix}",
             len = value.chars().count()
         ));
     }
@@ -1725,6 +1733,7 @@ pub fn set_value_element(hwnd: HWND, rid: &[i32], value: &str) -> Result<String>
     }
     if let Ok(p) = el.get_pattern::<UILegacyIAccessiblePattern>() {
         p.set_value(value).map_err(|e| anyhow!("legacy set_value failed: {e}"))?;
+        let mut verified = false;
         if !password {
             let actual = read_value_with_retry(|| p.get_value().ok());
             if let Some(actual) = actual {
@@ -1735,11 +1744,18 @@ pub fn set_value_element(hwnd: HWND, rid: &[i32], value: &str) -> Result<String>
                         truncate_for_error(value)
                     );
                 }
+                verified = true;
             }
         }
+        let suffix = if password {
+            " (password field; readback skipped)"
+        } else if verified {
+            " (verified)"
+        } else {
+            " (readback unavailable)"
+        };
         return Ok(format!(
-            "set value ({len} chars) via LegacyIAccessible{}",
-            if password { " (password field; readback skipped)" } else { "" },
+            "set value ({len} chars) via LegacyIAccessible{suffix}",
             len = value.chars().count()
         ));
     }
@@ -2224,10 +2240,7 @@ pub fn expand_element(hwnd: HWND, rid: &[i32]) -> Result<(String, String)> {
         .get_pattern::<UIExpandCollapsePattern>()
         .map_err(|_| anyhow!("element does not support UIA ExpandCollapsePattern"))?;
     p.expand().map_err(|e| anyhow!("expand failed: {e}"))?;
-    let st = expand_state(&el).unwrap_or_else(|| "?".into());
-    if st != "expanded" {
-        bail!("ACTION_FAILED: expand reported success but state is '{st}'");
-    }
+    let st = wait_expand_state(hwnd, rid, "expanded")?;
     Ok(("expanded via UIA ExpandCollapsePattern".into(), st))
 }
 
@@ -2237,7 +2250,29 @@ pub fn collapse_element(hwnd: HWND, rid: &[i32]) -> Result<(String, String)> {
         .get_pattern::<UIExpandCollapsePattern>()
         .map_err(|_| anyhow!("element does not support UIA ExpandCollapsePattern"))?;
     p.collapse().map_err(|e| anyhow!("collapse failed: {e}"))?;
-    Ok(("collapsed via UIA ExpandCollapsePattern".into(), expand_state(&el).unwrap_or_else(|| "?".into())))
+    let st = wait_expand_state(hwnd, rid, "collapsed")?;
+    Ok(("collapsed via UIA ExpandCollapsePattern".into(), st))
+}
+
+/// UIA providers often report the old ExpandCollapseState for a frame or two
+/// after the action. Re-resolve the element and poll before declaring success.
+fn wait_expand_state(hwnd: HWND, rid: &[i32], want: &str) -> Result<String> {
+    let mut last = None;
+    for attempt in 0..4 {
+        let el = find_by_rid(hwnd, rid)?;
+        let state = expand_state(&el);
+        if state.as_deref() == Some(want) {
+            return Ok(want.to_string());
+        }
+        last = state;
+        if attempt < 3 {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+        }
+    }
+    bail!(
+        "ACTION_FAILED: UIA reported success but expand state is '{}' (wanted '{want}')",
+        last.unwrap_or_else(|| "unknown".into())
+    )
 }
 
 pub fn set_range_element(hwnd: HWND, rid: &[i32], value: f64) -> Result<String> {

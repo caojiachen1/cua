@@ -174,6 +174,10 @@ fn handle_request(request: &Value, session_id: u32, session_tag: &str, data_dir:
             Ok(pid) => json!({ "ok": true, "pid": pid }),
             Err(e) => json!({ "ok": false, "error": e.to_string(), "code": 1 }),
         },
+        "dismiss_popups" => match dismiss_popups() {
+            Ok(v) => v,
+            Err(e) => json!({ "ok": false, "error": e.to_string(), "code": 1 }),
+        },
         "edge_status" => match edge_status() {
             Ok(value) => value,
             Err(e) => json!({ "ok": false, "error": e.to_string(), "code": 1 }),
@@ -206,6 +210,30 @@ fn handle_request(request: &Value, session_id: u32, session_tag: &str, data_dir:
         }
         other => json!({ "ok": false, "error": format!("unknown op: {other}"), "code": 1 }),
     }
+}
+
+fn dismiss_popups() -> Result<Value> {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+
+    let patterns = [
+        "error", "warning", "confirm", "sign in", "authentication",
+        "错误", "警告", "提示", "确认", "登录", "凭据",
+    ];
+    let mut dismissed = Vec::new();
+    for w in crate::win::list_windows(false) {
+        if w.title.is_empty() || w.desktop_area {
+            continue;
+        }
+        let title = w.title.to_ascii_lowercase();
+        if !patterns.iter().any(|p| title.contains(p)) {
+            continue;
+        }
+        let hwnd = windows::Win32::Foundation::HWND(w.hwnd as *mut _);
+        let _ = unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        dismissed.push(json!({"hwnd": w.hwnd, "pid": w.pid, "title": w.title}));
+    }
+    Ok(json!({"ok": true, "count": dismissed.len(), "dismissed": dismissed}))
 }
 
 fn open_edge() -> Result<u32> {
