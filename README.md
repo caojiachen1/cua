@@ -3,7 +3,7 @@
 Rust CLI for driving Windows desktop apps: UIA accessibility tree + screenshots, a11y-first
 actions, real `SendInput`, message-level background input, a hidden-desktop sandbox for true
 background control, a Windows Child Session backend for real input in a second session, browser
-browser control through the user's own logged-in Edge/Chrome, screen recording, and JSON
+control through the user's own logged-in Edge/Chrome, screen recording, and JSON
 action receipts with safety guards.
 
 ## Install
@@ -21,16 +21,17 @@ cd cua
 powershell -ExecutionPolicy Bypass -File install.ps1    # unpack prebuilt -> bin\ -> skills -> smoke test
 ```
 
-`install.ps1` unpacks the committed `dist\cua-<version>-win64.zip` — **no Rust
-toolchain needed**. Only pass `-ForceBuild` if you want a source build (required
-for `-Cuda`/`-Autotune`, which the prebuilt archive does not include):
+`install.ps1` uses `release\cua-<version>-win64.zip` when present; otherwise it
+downloads the matching GitHub release asset (`v<version>`) — **no Rust toolchain
+needed** for the prebuilt path. Only pass `-ForceBuild` if you want a source build
+(required for `-Cuda`/`-Autotune`, which the prebuilt archive does not include):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File install.ps1 -ForceBuild -Cuda
 ```
 
-Maintainers rebuild the archive with `package.ps1` and commit it alongside the
-code change that produced it.
+Maintainers build with `scripts/release.ps1`. The archive stays in the ignored
+`release/` folder and is uploaded to the GitHub release for the generated tag.
 
 The installed CLI is deliberately split into two files:
 

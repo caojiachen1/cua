@@ -1,16 +1,30 @@
 # install.ps1 — one-click install for cua (prebuilt binaries, else build from source)
 # Run:  powershell -ExecutionPolicy Bypass -File install.ps1 [-Cuda] [-Autotune] [-ForceBuild]
 #
-# Default path uses the committed dist\cua-<version>-win64.zip, so installing
-# needs no Rust toolchain. -ForceBuild (or a missing/corrupt archive) falls back
-# to `cargo build --release`.
+# Default path uses release\cua-<version>-win64.zip when present, otherwise the
+# matching GitHub release asset (v<version>). -ForceBuild (or a missing/corrupt
+# archive) falls back to `cargo build --release`.
 param([switch]$Cuda, [switch]$Autotune, [switch]$ForceBuild)
 $ErrorActionPreference = "Stop"
 $root = $PSScriptRoot
 if (-not $root) { $root = Split-Path -Parent $MyInvocation.MyCommand.Path }
 
 $version = (Select-String -Path (Join-Path $root "Cargo.toml") -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
-$zipPath = Join-Path $root "dist\cua-$version-win64.zip"
+$zipPath = Join-Path $root "release\cua-$version-win64.zip"
+
+if (-not $ForceBuild -and -not (Test-Path $zipPath)) {
+    $tag = "v$version"
+    $url = "https://github.com/caojiachen1/cua/releases/download/$tag/cua-$version-win64.zip"
+    $tmp = Join-Path $env:TEMP "cua-$version-win64.zip"
+    try {
+        Write-Host "== [0/6] download prebuilt release ($tag)" -ForegroundColor Cyan
+        Invoke-WebRequest -Uri $url -OutFile $tmp -UseBasicParsing
+        New-Item -ItemType Directory -Force -Path (Split-Path $zipPath -Parent) | Out-Null
+        Move-Item -LiteralPath $tmp -Destination $zipPath -Force
+    } catch {
+        Write-Host "   warning: no prebuilt release asset; falling back to a source build" -ForegroundColor Yellow
+    }
+}
 
 # A resident host, preview overlay, perception service or browser daemon locks
 # one of the installed binaries on Windows; stop them before replacing them.
@@ -36,7 +50,7 @@ if ($usePrebuilt) {
     $newer = Get-ChildItem (Join-Path $root "src") -Recurse -Include *.rs -ErrorAction SilentlyContinue |
         Where-Object { $_.LastWriteTimeUtc -gt $zipTime } | Select-Object -First 1
     if ($newer) {
-        Write-Host ("   warning: {0} is newer than the archive; run package.ps1 and commit dist\ to ship it" -f $newer.Name) -ForegroundColor Yellow
+        Write-Host ("   warning: {0} is newer than the archive; run package.ps1 to refresh release\" -f $newer.Name) -ForegroundColor Yellow
     }
     Write-Host "== [1/6] unpack prebuilt binaries ($([math]::Round((Get-Item $zipPath).Length/1MB,1)) MB)" -ForegroundColor Cyan
     Write-Host "   from $zipPath" -ForegroundColor DarkGray

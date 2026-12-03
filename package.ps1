@@ -1,12 +1,14 @@
-# package.ps1 — build the shipping binaries and pack them into dist\cua-<version>-win64.zip
+# package.ps1 — build the shipping binaries and pack them into release\cua-<version>-win64.zip
 #
-# install.ps1 consumes this archive so a fresh clone installs without a Rust
-# toolchain. Run this after any code change and commit the resulting zip:
+# install.ps1 consumes this archive (or downloads the matching GitHub release
+# asset) so a fresh clone installs without a Rust toolchain. Run this after any
+# code change:
 #
 #     powershell -ExecutionPolicy Bypass -File package.ps1
-#     git add dist/ && git commit -m "Rebuild prebuilt binaries"
 #
-# The zip is committed rather than the raw exe because cua-core.exe is ~108 MB and
+# release/ is ignored by git. Upload the resulting zip to the GitHub release for
+# the version tag; do not commit it.
+# The zip is used rather than the raw exe because cua-core.exe is ~108 MB and
 # GitHub rejects any single file over 100 MB; the deflated archive is ~62 MB.
 # cua.exe itself is a small launcher that forwards to the resident host.
 param([switch]$SkipBuild, [switch]$Cuda, [switch]$Autotune)
@@ -17,7 +19,7 @@ if (-not $root) { $root = Split-Path -Parent $MyInvocation.MyCommand.Path }
 $version = (Select-String -Path (Join-Path $root "Cargo.toml") -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
 $stamp = (Get-Date).ToUniversalTime().ToString("yyyyMMddTHHmmssZ")
 $zipName = "cua-$version-win64.zip"
-$dist = Join-Path $root "dist"
+$release = Join-Path $root "release"
 $stage = Join-Path $root "target\package-stage"
 
 if (-not $SkipBuild) {
@@ -130,12 +132,12 @@ if (Test-Path "$root\tools\vnc\tvnserver.exe") {
 } | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $stage "manifest.json") -Encoding UTF8
 
 Write-Host "== [4/4] compress" -ForegroundColor Cyan
-New-Item -ItemType Directory -Force -Path $dist | Out-Null
-$zipPath = Join-Path $dist $zipName
+New-Item -ItemType Directory -Force -Path $release | Out-Null
+$zipPath = Join-Path $release $zipName
 if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
 Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zipPath -CompressionLevel Optimal
 $mb = [math]::Round((Get-Item $zipPath).Length / 1MB, 1)
 Write-Host ""
 Write-Host ("Packed {0} ({1} MB)" -f $zipPath, $mb) -ForegroundColor Green
-Write-Host "Commit it:" -ForegroundColor Green
-Write-Host "  git add dist/$zipName && git commit -m 'Rebuild prebuilt binaries'"
+Write-Host "Upload it to the GitHub release for the version tag:" -ForegroundColor Green
+Write-Host ("  gh release upload v{0} `"{1}`" --clobber" -f $version, $zipPath)

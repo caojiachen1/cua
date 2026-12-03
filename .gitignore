@@ -10,10 +10,8 @@ obj/
 tools/*/bin/
 tools/*/obj/
 
-# Prebuilt install archive IS committed (install.ps1 consumes it): dist/*.zip
-# stays tracked on purpose. Only stray unpack/staging dirs are ignored.
-/dist/*.tmp
-/dist/*-stage/
+# GitHub release artifacts are built into this folder and uploaded manually.
+/release/
 
 # Local runtime and debug artifacts
 *.log
