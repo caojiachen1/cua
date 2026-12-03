@@ -470,10 +470,10 @@ namespace CuaSessionHost
             // 不改 Form.Cursor 属性——否则子控件会继承成拖拽光标，进画面还粘着。
             FormClosing += OnFormClosing;
             // Keep the child session awake while the host owns it. This is a
-            // per-thread request; it is released in OnFormClosing.
-            Native.SetThreadExecutionState(
-                Native.ES_CONTINUOUS | Native.ES_SYSTEM_REQUIRED);
-            _powerRequested = true;
+            // per-thread request; it is released in OnFormClosing. The API
+            // returns zero when it cannot be set, so do not claim success.
+            _powerRequested = Native.SetThreadExecutionState(
+                Native.ES_CONTINUOUS | Native.ES_SYSTEM_REQUIRED) != 0;
             UpdateButtons();
         }
 

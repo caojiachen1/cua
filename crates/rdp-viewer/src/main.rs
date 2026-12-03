@@ -6,6 +6,7 @@ mod childsession;
 mod credential_dialog;
 mod hostpipe;
 mod cursorpipe;
+mod power;
 mod quarantine;
 mod rdp;
 mod ui;

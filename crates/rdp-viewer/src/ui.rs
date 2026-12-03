@@ -413,7 +413,11 @@ pub fn run(args: Args) -> Result<()> {
     let remote_width = i32::from(args.width).max(1);
     let remote_height = i32::from(args.height).max(1);
     force_dark_menu_theme();
-    let app = Box::new(ViewerApp::new(args));
+    // The viewer owns the child session for its whole lifetime. Keep the
+    // system out of idle sleep; the guard is released when run() returns.
+    let keep_awake = crate::power::KeepAwake::acquire();
+    let power_requested = keep_awake.active();
+    let app = Box::new(ViewerApp::new(args, power_requested));
     let app_ptr = Box::into_raw(app);
 
     unsafe {
@@ -704,6 +708,7 @@ struct ViewerApp {
     windowed_rect: RECT,
     windowed_style: u32,
     started_at: Instant,
+    power_requested: bool,
     host_pipe: Option<HostPipeHandle>,
     host_cmd_rx: Option<Receiver<HostCommand>>,
     host_pipe_name: String,
@@ -952,7 +957,7 @@ impl Drop for GlowSurface {
 }
 
 impl ViewerApp {
-    fn new(args: Args) -> Self {
+    fn new(args: Args, power_requested: bool) -> Self {
         let (event_tx, event_rx) = mpsc::channel();
         let saved_credential = crate::childsession::load_saved_child_credential();
         let credential_saved = saved_credential.is_some();
@@ -1065,6 +1070,7 @@ impl ViewerApp {
             windowed_rect: RECT::default(),
             windowed_style: windowed_style().0,
             started_at: Instant::now(),
+            power_requested,
             host_pipe: None,
             host_cmd_rx: None,
             host_pipe_name,
@@ -1103,6 +1109,8 @@ impl ViewerApp {
             "scale": self.args.scale_factor,
             "viewer_visible": true,
             "viewer_shown": true,
+            "child_owned": self.owned_session.is_some(),
+            "power_request": self.power_requested,
             "viewer_mode": if self.view_mode == ViewMode::Vnc { "vnc" } else { "rdp" },
         });
         match crate::hostpipe::start(
@@ -1135,6 +1143,10 @@ impl ViewerApp {
         let mut outer = RECT::default();
         let _ = unsafe { GetWindowRect(self.hwnd, &mut outer) };
         let session_id = self.session_id.or_else(crate::childsession::child_session_id);
+        let child_owned = matches!(
+            (self.owned_session, session_id),
+            (Some(owned), Some(id)) if owned == id
+        );
         let frame = self.frame.as_ref();
         let width = frame.map(|f| f.width()).unwrap_or(self.args.width);
         let height = frame.map(|f| f.height()).unwrap_or(self.args.height);
@@ -1158,6 +1170,7 @@ impl ViewerApp {
             "host_pipe": self.host_pipe_name,
             "host_alive": true,
             "schema": "cua-session-v1",
+            "child_owned": child_owned,
             "view_only": self.args.read_only,
             "width": width,
             "height": height,
@@ -1165,6 +1178,7 @@ impl ViewerApp {
             "viewer_visible": unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() },
             "viewer_shown": self.viewer_shown,
             "viewer_maximized": unsafe { IsZoomed(self.hwnd).as_bool() },
+            "power_request": self.power_requested,
             "viewer_x": outer.left,
             "viewer_y": outer.top,
             "viewer_width": outer.right - outer.left,
