@@ -629,19 +629,22 @@ pub fn pre_spec(cmd: &crate::Cmd) -> Option<Spec> {
                 post_xy: None,
             })
         }
-        Cmd::SetValue { window, index, clear, sandbox, .. } if !*sandbox => Some(Spec {
-            phase: "pre",
-            verb: if *clear { "清空" } else { "输入" },
-            tag: "UIA",
-            detail: d(&Some(window.clone()), None, None),
-            x: None,
-            y: None,
-            click: false,
-            ok: None,
-            window_sel: Some(window.clone()),
-            index: Some(*index),
-            post_xy: None,
-        }),
+        Cmd::SetValue { window, index, locator, clear, sandbox, .. } if !*sandbox => {
+            let window = window.clone().or_else(|| locator.as_ref().map(|n| format!("locator:{n}")));
+            Some(Spec {
+                phase: "pre",
+                verb: if *clear { "清空" } else { "输入" },
+                tag: "UIA",
+                detail: d(&window, None, None),
+                x: None,
+                y: None,
+                click: false,
+                ok: None,
+                window_sel: window.clone(),
+                index: *index,
+                post_xy: None,
+            })
+        }
         Cmd::Toggle { window, index, sandbox, .. } if !*sandbox => Some(Spec { phase: "pre", verb: "切换", tag: "UIA", detail: d(&Some(window.clone()), None, None), x: None, y: None, click: false, ok: None, window_sel: Some(window.clone()), index: Some(*index), post_xy: None }),
         Cmd::Select { window, index, sandbox, .. } if !*sandbox => Some(Spec { phase: "pre", verb: "选择", tag: "UIA", detail: d(&Some(window.clone()), None, None), x: None, y: None, click: false, ok: None, window_sel: Some(window.clone()), index: Some(*index), post_xy: None }),
         Cmd::SelectAdd { window, index, sandbox, .. } if !*sandbox => Some(Spec { phase: "pre", verb: "多选", tag: "UIA", detail: d(&Some(window.clone()), None, None), x: None, y: None, click: false, ok: None, window_sel: Some(window.clone()), index: Some(*index), post_xy: None }),

@@ -848,8 +848,7 @@ pub fn load_config() -> SafetyConfig {
 }
 
 /// Raw config JSON, for keys SafetyConfig does not model (e.g. `browser_port`).
-pub fn load_config_json() -> serde_json::Value {
-    let p = config_path();
+pub fn load_config_json() -> serde_json::Value {    let p = config_path();
     std::fs::read(p)
         .ok()
         .and_then(|b| {
@@ -860,6 +859,16 @@ pub fn load_config_json() -> serde_json::Value {
             serde_json::from_slice(&b).ok()
         })
         .unwrap_or_else(|| serde_json::json!({}))
+}
+
+/// Default delivery preference for actions without an explicit --background.
+/// `background` keeps the real pointer/focus untouched; `auto` is historical.
+pub fn input_policy() -> String {
+    load_config_json()
+        .get("input_policy")
+        .and_then(|v| v.as_str())
+        .unwrap_or("auto")
+        .to_ascii_lowercase()
 }
 
 /// Config lives in the bootstrap directory, not in the movable data root:

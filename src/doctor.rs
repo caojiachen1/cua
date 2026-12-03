@@ -107,7 +107,15 @@ pub fn run() -> Result<Value> {
     // checks carry the degradations a caller may tolerate.
     let mut checks: Vec<Value> = Vec::new();
     let mut push = |id: &str, status: &str, detail: String, fix: &str| {
-        checks.push(json!({"id": id, "status": status, "detail": detail, "fix": fix}));
+        let actionable = status != "ok";
+        checks.push(json!({
+            "id": id,
+            "status": status,
+            "detail": detail,
+            "actionable": actionable,
+            "remedy": if actionable && !fix.is_empty() { fix } else { "" },
+            "fix": fix
+        }));
     };
     push(
         "core",
@@ -213,6 +221,12 @@ pub fn run() -> Result<Value> {
     );
 
     let ok = uia && capture["ok"].as_bool() == Some(true);
+    let capabilities = crate::capabilities::snapshot();
+    let actionable: Vec<Value> = capabilities
+        .iter()
+        .filter(|c| c["actionable"].as_bool() == Some(true))
+        .map(|c| json!({"id": c["id"], "status": c["status"], "remedy": c["remedy"]}))
+        .collect();
     Ok(json!({
         "schema": "cua-doctor-v1",
         "ok": ok,
@@ -230,6 +244,8 @@ pub fn run() -> Result<Value> {
         "session": session,
         "skills": skills,
         "checks": checks,
+        "capabilities": capabilities,
+        "actionable": actionable,
         "problems": problems,
     }))
 }
@@ -241,6 +257,8 @@ pub fn canonical(report: &Value) -> Value {
         "version": report["version"].clone(),
         "ok": report["ok"].clone(),
         "checks": report["checks"].clone(),
+        "capabilities": report["capabilities"].clone(),
+        "actionable": report["actionable"].clone(),
         "problems": report["problems"].clone(),
     })
 }

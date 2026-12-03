@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 
 pub const SKILL_VERSION: &str = env!("CARGO_PKG_VERSION");
 const CUA_SKILL: &str = include_str!("../SKILL.md");
+const CUA_REFERENCE: &str = include_str!("../skill/REFERENCE.md");
+const CUA_COOKBOOK: &str = include_str!("../skill/COOKBOOK.md");
 const BROWSER_SKILL: &str = include_str!("../browser/SKILL.md");
 
 pub fn default_roots() -> Vec<PathBuf> {
@@ -39,7 +41,11 @@ fn read_marker(dir: &Path) -> Option<Value> {
 }
 
 fn write_skill(dir: &Path, body: &str, dry_run: bool) -> Result<&'static str> {
-    let path = dir.join("SKILL.md");
+    write_skill_file(dir, "SKILL.md", body, dry_run)
+}
+
+fn write_skill_file(dir: &Path, name: &str, body: &str, dry_run: bool) -> Result<&'static str> {
+    let path = dir.join(name);
     let same = std::fs::read_to_string(&path)
         .map(|old| old == body)
         .unwrap_or(false);
@@ -62,6 +68,14 @@ pub fn sync(roots: &[PathBuf], dry_run: bool) -> Result<Value> {
         for (name, body) in [("cua", CUA_SKILL), ("cua-browser", BROWSER_SKILL)] {
             let dir = root.join(name);
             let state = write_skill(&dir, body, dry_run)?;
+            let layers = if name == "cua" {
+                json!({
+                    "REFERENCE.md": write_skill_file(&dir, "REFERENCE.md", CUA_REFERENCE, dry_run)?,
+                    "COOKBOOK.md": write_skill_file(&dir, "COOKBOOK.md", CUA_COOKBOOK, dry_run)?,
+                })
+            } else {
+                Value::Null
+            };
             if !dry_run {
                 let marker = json!({
                     "schema": "cua-skill-v1",
@@ -69,11 +83,15 @@ pub fn sync(roots: &[PathBuf], dry_run: bool) -> Result<Value> {
                     "version": SKILL_VERSION,
                     "installed": stamp,
                     "source": "embedded",
+                    "layers": if name == "cua" { json!(["core", "reference", "cookbook"]) } else { json!(["core"]) },
                 });
                 std::fs::create_dir_all(&dir)?;
                 std::fs::write(marker_path(&dir), serde_json::to_vec_pretty(&marker)?)?;
             }
             entry.insert(name.into(), json!(state));
+            if name == "cua" {
+                entry.insert("cua_layers".into(), layers);
+            }
         }
         entry.insert("version".into(), json!(SKILL_VERSION));
         reports.push(Value::Object(entry));
@@ -135,6 +153,8 @@ mod tests {
         let report = sync(std::slice::from_ref(&dir), false).unwrap();
         assert_eq!(report["version"], SKILL_VERSION);
         assert!(dir.join("cua").join("SKILL.md").exists());
+        assert!(dir.join("cua").join("REFERENCE.md").exists());
+        assert!(dir.join("cua").join("COOKBOOK.md").exists());
         assert!(dir.join("cua-browser").join("SKILL.md").exists());
         let marker: Value =
             serde_json::from_slice(&std::fs::read(dir.join("cua").join(".cua-skill.json")).unwrap())

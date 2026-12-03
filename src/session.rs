@@ -287,7 +287,9 @@ pub fn dispatch(op: SessionOp) -> Result<i32> {
         SessionOp::Login => cmd_credentials(true),
         SessionOp::Logout => cmd_credentials(false),
         SessionOp::Stop => cmd_stop(),
+        SessionOp::Cleanup { confirm } => cmd_cleanup(confirm),
         SessionOp::Status => cmd_status(),
+        SessionOp::DismissPopups { confirm } => dismiss_popups(confirm),
         SessionOp::View { interactive } => cmd_view(interactive),
         SessionOp::Hide => cmd_simple("hide"),
         SessionOp::Takeover => cmd_simple("takeover"),
@@ -645,17 +647,91 @@ fn headless_auto_disable_setting() -> bool {
     }
 }
 
+fn decorate_status(mut v: Value) -> Value {
+    let owned = v["child_owned"].as_bool().unwrap_or(false);
+    let child_id = v["child_session_id"].as_u64().unwrap_or(0);
+    let connected = v["connected"].as_bool().unwrap_or(false);
+    let agent_ready = v["agent_ready"].as_bool().unwrap_or(false);
+    v["owner"] = if owned {
+        json!("cua")
+    } else if child_id != 0 {
+        json!("foreign")
+    } else {
+        Value::Null
+    };
+    v["foreign_active"] = json!(!owned && child_id != 0);
+    let phase = if connected {
+        "ready"
+    } else if agent_ready {
+        "starting"
+    } else if child_id != 0 {
+        "preparing"
+    } else {
+        "not_started"
+    };
+    v["preparing"] = json!({
+        "phase": phase,
+        "started_at": v["started"].clone(),
+        "last_error": v["last_error"].clone(),
+    });
+    v["capabilities"] = json!({
+        "child_session": child_id != 0,
+        "agent": agent_ready,
+        "viewer": v["viewer_visible"].as_bool().unwrap_or(false),
+        "cursor": v["cursor"].as_bool().unwrap_or(false),
+        "interactive": !v["view_only"].as_bool().unwrap_or(false),
+        "actionable": owned && connected && agent_ready,
+    });
+    v
+}
+
+fn cmd_cleanup(confirm: bool) -> Result<i32> {
+    if !confirm {
+        bail!("ACTION_FAILED: cleanup requires --confirm");
+    }
+    let Some(st) = load_state() else {
+        print_value(&json!({
+            "schema": "cua-session-cleanup-v1", "ok": true,
+            "cleaned": false, "detail": "no session state"
+        }));
+        return Ok(0);
+    };
+    match host_call(&st, "status", json!({})) {
+        Ok(_) => bail!("ACTION_FAILED: child session is reachable; run `cua session stop` first"),
+        Err(err) => {
+            let path = state_path();
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(error_path());
+            print_value(&json!({
+                "schema": "cua-session-cleanup-v1", "ok": true, "cleaned": true,
+                "state": path, "host_pid": st.host_pid,
+                "detail": format!("host unreachable ({err}); removed stale session state"),
+            }));
+            Ok(0)
+        }
+    }
+}
+
 fn cmd_status() -> Result<i32> {
     let Some(st) = load_state() else {
         print_value(&json!({
             "ok": false,
             "schema": "cua-session-status-v1",
-            "error": "no child session; run `cua session start`"
+            "error": "no child session; run `cua session start`",
+            "error_code": "CHILD_SESSION_DISABLED",
+            "owner": Value::Null,
+            "foreign_active": false,
+            "preparing": {"phase": "not_started"},
+            "capabilities": {
+                "child_session": false, "agent": false, "viewer": false,
+                "cursor": false, "interactive": false, "actionable": false
+            }
         }));
         return Ok(1);
     };
     match host_call(&st, "status", json!({})) {
         Ok(v) => {
+            let v = decorate_status(v);
             print_value(&v);
             Ok(if v["ok"].as_bool().unwrap_or(false) { 0 } else { 1 })
         }
@@ -666,7 +742,16 @@ fn cmd_status() -> Result<i32> {
                 "host_alive": false,
                 "child_session_id": st.child_session_id,
                 "agent_pipe": st.agent_pipe,
-                "error": e.to_string()
+                "error": e.to_string(),
+                "error_code": "HOST_UNREACHABLE",
+                "owner": Value::Null,
+                "foreign_active": false,
+                "preparing": {"phase": "preparing", "last_error": e.to_string()},
+                "capabilities": {
+                    "child_session": st.child_session_id != 0,
+                    "agent": false, "viewer": false, "cursor": false,
+                    "interactive": false, "actionable": false
+                }
             }));
             Ok(1)
         }
@@ -870,6 +955,30 @@ pub fn maybe_child(raw: &[String]) -> Option<i32> {
 }
 
 
+
+fn dismiss_popups(confirm: bool) -> Result<i32> {
+    if !confirm {
+        print_value(&json!({
+            "schema": "cua-session-dismiss-popups-v1",
+            "ok": false,
+            "error": "requires --confirm",
+        }));
+        return Ok(2);
+    }
+    let script = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; \
+        $pat='^(error|warning|confirm|sign in|authentication|错误|警告|提示|确认|登录|凭据)'; \
+        @(Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -match $pat } | \
+        ForEach-Object { $t=$_.MainWindowTitle; $ok=$_.CloseMainWindow(); \
+        [pscustomobject]@{pid=$_.Id; title=$t; closed=[bool]$ok} }) | ConvertTo-Json -Compress";
+    let args = vec![
+        "powershell.exe".to_string(),
+        "-NoProfile".to_string(),
+        "-NonInteractive".to_string(),
+        "-Command".to_string(),
+        script.to_string(),
+    ];
+    exec_remote(&args)
+}
 
 fn exec_remote(args: &[String]) -> Result<i32> {
     let st = load_state().ok_or_else(|| anyhow!("no child session; run `cua session start`"))?;

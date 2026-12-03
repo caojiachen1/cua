@@ -1034,6 +1034,24 @@ fn diag_browsers_result(state: &Arc<AppState>) -> Value {
     })
 }
 
+/// Executable candidates for a Chromium family name or an explicit path.
+fn browser_exe_candidates(name: &str) -> Vec<String> {
+    if let Some(fam) = DIAG_FAMILIES.iter().find(|f| f.family.eq_ignore_ascii_case(name)) {
+        return fam
+            .exes
+            .iter()
+            .map(|(root, parts)| {
+                let mut p = diag_env_root(root);
+                for part in *parts {
+                    p.push(part);
+                }
+                p.display().to_string()
+            })
+            .collect();
+    }
+    vec![name.to_string()]
+}
+
 /// Spawn an isolated-profile browser instance that self-pairs as slot `name`.
 /// Shared by the explicit `browser.launch` method and the nameless-call
 /// workspace auto-launch. Returns the result object ({"error": …} on failure).
@@ -1048,27 +1066,19 @@ fn launch_browser_workspace(state: &Arc<AppState>, name: &str, params: &Value) -
         cfg_exe.to_string()
     } else {
         let mut found: Option<String> = None;
-        for shortcut in [param_exe, "edge", "chrome"] {
-            let base = match shortcut {
-                "edge" => vec![
-                    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe".to_string(),
-                    r"C:\Program Files\Microsoft\Edge\Application\msedge.exe".to_string(),
-                ],
-                "chrome" => vec![
-                    r"C:\Program Files\Google\Chrome\Application\chrome.exe".to_string(),
-                    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe".to_string(),
-                ],
-                "" => continue,
-                other => vec![other.to_string()],
-            };
-            if let Some(p) = base.iter().find(|p| std::path::Path::new(p.as_str()).is_file()) {
+        for shortcut in [param_exe, "edge", "chrome", "brave", "opera", "vivaldi"] {
+            if shortcut.is_empty() {
+                continue;
+            }
+            let candidates = browser_exe_candidates(shortcut);
+            if let Some(p) = candidates.iter().find(|p| std::path::Path::new(p.as_str()).is_file()) {
                 found = Some(p.clone());
                 break;
             }
         }
         match found {
             Some(p) => p,
-            None => return json!({"error": {"code": "BROWSER_EXE_NOT_FOUND", "message": "could not locate msedge.exe/chrome.exe — pass exe (\"edge\", \"chrome\" or an absolute path), or set browser_exe in ~/.cua/config.json"}}),
+            None => return json!({"error": {"code": "BROWSER_EXE_NOT_FOUND", "message": "could not locate a Chromium browser (edge/chrome/brave/opera/vivaldi) — pass exe (a name or an absolute path), or set browser_exe in ~/.cua/config.json"}}),
         }
     };
     if !std::path::Path::new(&chosen).is_file() {

@@ -15,6 +15,10 @@ description: |
 **Routing.** Desktop/OS work uses this skill. Browser-only work uses `cua-browser`
 (installed beside this skill). Mixed tasks load both. Browser tools are not duplicated here.
 
+**Layered docs.** This file is the core operating guide. Read `REFERENCE.md`
+beside it for exact command shapes/schemas, and `COOKBOOK.md` for recipes, only
+when the task needs them.
+
 ## Install / launch
 
 `install.ps1` installs the committed prebuilt binaries from

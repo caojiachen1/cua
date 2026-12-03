@@ -1,7 +1,7 @@
 // uia.rs — UI Automation tree, patterns, and element snapshots.
 // Element-index actions follow the a11y-first rule: index invoke > ValuePattern > coordinate fallback.
 use anyhow::{anyhow, bail, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 use uiautomation::controls::ControlType;
 use uiautomation::patterns::{
@@ -73,7 +73,7 @@ pub struct Tree {
     pub last_error: Option<String>,
 }
 
-fn rect_of(r: &Rect) -> [i32; 4] {
+pub(crate) fn rect_of(r: &Rect) -> [i32; 4] {
     [r.get_left(), r.get_top(), r.get_width(), r.get_height()]
 }
 
@@ -967,18 +967,18 @@ fn element_matches(el: &UIElement, rid: &[i32]) -> bool {
 /// The relocatable identity of a cached element: strong keys (automation id,
 /// name) plus context (class, type, parent attributes, sibling position) and
 /// the cached center for the point-hit fast path.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Locator {
-    name: String,
-    class: String,
-    aid: String,
-    ctype: String,
-    parent_name: String,
-    parent_class: String,
-    parent_aid: String,
-    rel: u32,
-    cx: i32,
-    cy: i32,
+    pub(crate) name: String,
+    pub(crate) class: String,
+    pub(crate) aid: String,
+    pub(crate) ctype: String,
+    pub(crate) parent_name: String,
+    pub(crate) parent_class: String,
+    pub(crate) parent_aid: String,
+    pub(crate) rel: u32,
+    pub(crate) cx: i32,
+    pub(crate) cy: i32,
 }
 
 fn rid_of_node(node: &serde_json::Value) -> Vec<i32> {
@@ -988,7 +988,7 @@ fn rid_of_node(node: &serde_json::Value) -> Vec<i32> {
         .unwrap_or_default()
 }
 
-fn locator_from_node(node: &serde_json::Value, all: &[serde_json::Value]) -> Option<Locator> {
+pub(crate) fn locator_from_node(node: &serde_json::Value, all: &[serde_json::Value]) -> Option<Locator> {
     let rect = node["rect"].as_array()?;
     if rect.len() < 4 {
         return None;
@@ -1039,6 +1039,87 @@ fn name_matches(actual: &str, want: &str) -> bool {
     n == w || (!n.is_empty() && n.contains(&w))
 }
 
+/// Save the relocatable identity of an element in the latest observation for
+/// `hwnd`. The caller must have run `state` for that window first.
+pub(crate) fn locator_for_index(hwnd: HWND, index: usize) -> Result<Locator> {
+    let cache = crate::util::load_observation_nodes(hwnd.0 as isize)
+        .ok_or_else(|| anyhow!("no cached observation for this window; run 'cua state' first"))?;
+    let arr = cache
+        .as_array()
+        .ok_or_else(|| anyhow!("corrupt element cache"))?;
+    let node = arr
+        .iter()
+        .find(|n| n.get("i").and_then(|v| v.as_u64()) == Some(index as u64))
+        .ok_or_else(|| anyhow!("index {index} is not in the latest observation"))?;
+    locator_from_node(node, arr)
+        .ok_or_else(|| anyhow!("element {index} has no usable locator payload (no rect)"))
+}
+
+/// Resolve a saved locator against the live UIA tree. Uses the cached point
+/// as a fast path, then an attribute-scored subtree scan with an ambiguity
+/// margin. It never returns a lookalike candidate silently.
+pub(crate) fn find_by_locator(hwnd: HWND, loc: &Locator) -> Result<UIElement> {
+    if loc.aid.is_empty() && loc.name.is_empty() {
+        bail!("locator has neither automation id nor name");
+    }
+    let automation = automation()?;
+    let root = window_root(&automation, hwnd)?;
+
+    if let Some(el) = point_hit_matches(&automation, loc) {
+        return Ok(el);
+    }
+
+    let cond = automation
+        .create_true_condition()
+        .map_err(|e| anyhow!("true condition: {e}"))?;
+    let candidates = root
+        .find_all(TreeScope::Subtree, &cond)
+        .map_err(|e| anyhow!("find_all: {e}"))?;
+    let mut scored: Vec<(i32, UIElement)> = Vec::new();
+    for el in candidates.into_iter().take(20000) {
+        let (name, class, aid, ctype) = attr_text(&el);
+        let strong = (!loc.aid.is_empty() && aid.eq_ignore_ascii_case(&loc.aid))
+            || (!loc.name.is_empty() && name_matches(&name, &loc.name));
+        if !strong {
+            continue;
+        }
+        if let Ok(r) = el.get_bounding_rectangle() {
+            if r.get_width() <= 0 || r.get_height() <= 0 {
+                continue; // dead providers advertise zero rects
+            }
+        }
+        let score = locator_score(loc, &name, &class, &aid, &ctype);
+        if score > 0 {
+            scored.push((score, el));
+        }
+    }
+    if scored.is_empty() {
+        bail!("no candidate matches the saved automation id/name");
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    let margin = if scored.len() > 1 {
+        scored[0].0.saturating_sub(scored[1].0)
+    } else {
+        i32::MAX // a single strong-key candidate is unique by construction
+    };
+    if margin < RELOC_MIN_MARGIN {
+        if let Ok(walker) = automation.get_control_view_walker() {
+            rerank_with_context(&walker, &mut scored, loc);
+            scored.sort_by(|a, b| b.0.cmp(&a.0));
+        }
+        if scored.len() > 1 && scored[0].0.saturating_sub(scored[1].0) < RELOC_MIN_MARGIN {
+            bail!(
+                "ambiguous: {} candidates within {} points (top scores {}, {})",
+                scored.len().min(9),
+                RELOC_MIN_MARGIN,
+                scored[0].0,
+                scored[1].0
+            );
+        }
+    }
+    Ok(scored[0].1.clone())
+}
+
 /// Re-locate a stale rid by the attributes cached at observation time and, on
 /// success, patch the cache so later actions resolve directly. Throttled so a
 /// wait loop cannot turn into a relocate storm on a huge tree.
@@ -1066,73 +1147,9 @@ fn relocate_cached(hwnd: HWND, old_rid: &[i32]) -> Result<UIElement> {
         .ok_or_else(|| anyhow!("rid not in the cached observation"))?;
     let loc = locator_from_node(&arr[pos], &arr)
         .ok_or_else(|| anyhow!("cached element has no usable locator payload (no rect)"))?;
-    if loc.aid.is_empty() && loc.name.is_empty() {
-        bail!("cached element has neither automation id nor name to relocate by");
-    }
-
-    let automation = automation()?;
-    let root = window_root(&automation, hwnd)?;
-
-    // Fast path: the element is where it was; one point hit verified against
-    // every cached strong attribute.
-    if let Some(el) = point_hit_matches(&automation, &loc) {
-        record_relocation(hwnd, old_rid, &cache, pos, &el);
-        return Ok(el);
-    }
-
-    // Full scan scored against the locator. A candidate must match at least one
-    // strong key (automation id exact, or name exact/contains) to be ranked.
-    let cond = automation
-        .create_true_condition()
-        .map_err(|e| anyhow!("true condition: {e}"))?;
-    let candidates = root
-        .find_all(TreeScope::Subtree, &cond)
-        .map_err(|e| anyhow!("find_all: {e}"))?;
-    let mut scored: Vec<(i32, UIElement)> = Vec::new();
-    for el in candidates.into_iter().take(20000) {
-        let (name, class, aid, ctype) = attr_text(&el);
-        let strong = (!loc.aid.is_empty() && aid.eq_ignore_ascii_case(&loc.aid))
-            || (!loc.name.is_empty() && name_matches(&name, &loc.name));
-        if !strong {
-            continue;
-        }
-        if let Ok(r) = el.get_bounding_rectangle() {
-            if r.get_width() <= 0 || r.get_height() <= 0 {
-                continue; // dead providers advertise zero rects
-            }
-        }
-        let score = locator_score(&loc, &name, &class, &aid, &ctype);
-        if score > 0 {
-            scored.push((score, el));
-        }
-    }
-    if scored.is_empty() {
-        bail!("no candidate matches the cached automation id/name");
-    }
-    scored.sort_by(|a, b| b.0.cmp(&a.0));
-    let margin = if scored.len() > 1 {
-        scored[0].0.saturating_sub(scored[1].0)
-    } else {
-        i32::MAX // a single strong-key candidate is unique by construction
-    };
-    if margin < RELOC_MIN_MARGIN {
-        // Tie-break with parent attributes and sibling position, then re-check.
-        if let Ok(walker) = automation.get_control_view_walker() {
-            rerank_with_context(&walker, &mut scored, &loc);
-            scored.sort_by(|a, b| b.0.cmp(&a.0));
-        }
-        if scored.len() > 1 && scored[0].0.saturating_sub(scored[1].0) < RELOC_MIN_MARGIN {
-            bail!(
-                "ambiguous: {} candidates within {} points (top scores {}, {})",
-                scored.len().min(9),
-                RELOC_MIN_MARGIN,
-                scored[0].0,
-                scored[1].0
-            );
-        }
-    }
-    record_relocation(hwnd, old_rid, &cache, pos, &scored[0].1);
-    Ok(scored[0].1.clone())
+    let el = find_by_locator(hwnd, &loc)?;
+    record_relocation(hwnd, old_rid, &cache, pos, &el);
+    Ok(el)
 }
 
 const RELOC_MIN_MARGIN: i32 = 40;
@@ -1671,10 +1688,24 @@ pub fn click_element_strict(hwnd: HWND, rid: &[i32], double: bool, btn: crate::i
 
 pub fn set_value_element(hwnd: HWND, rid: &[i32], value: &str) -> Result<String> {
     let el = find_by_rid(hwnd, rid)?;
+    let password = el.is_password().unwrap_or(false);
     if let Ok(p) = el.get_pattern::<UIValuePattern>() {
         p.set_value(value).map_err(|e| anyhow!("set_value failed: {e}"))?;
+        if !password {
+            let actual = read_value_with_retry(|| p.get_value().ok());
+            if let Some(actual) = actual {
+                if actual != value {
+                    bail!(
+                        "ACTION_FAILED: set_value reported success but the field reads '{}' (expected '{}')",
+                        truncate_for_error(&actual),
+                        truncate_for_error(value)
+                    );
+                }
+            }
+        }
         return Ok(format!(
-            "set value ({len} chars) via UIA ValuePattern",
+            "set value ({len} chars) via UIA ValuePattern{}",
+            if password { " (password field; readback skipped)" } else { "" },
             len = value.chars().count()
         ));
     }
@@ -1684,16 +1715,55 @@ pub fn set_value_element(hwnd: HWND, rid: &[i32], value: &str) -> Result<String>
             .parse()
             .map_err(|_| anyhow!("element is a RangeValue control; value must be numeric"))?;
         p.set_value(v).map_err(|e| anyhow!("range set_value failed: {e}"))?;
-        return Ok(format!("set range value {v} via UIA RangeValuePattern"));
+        let actual = read_value_with_retry(|| p.get_value().ok());
+        if let Some(actual) = actual {
+            if (actual - v).abs() > 1e-9 {
+                bail!("ACTION_FAILED: range set_value reported success but reads {actual} (expected {v})");
+            }
+        }
+        return Ok(format!("set range value {v} via UIA RangeValuePattern (verified)"));
     }
     if let Ok(p) = el.get_pattern::<UILegacyIAccessiblePattern>() {
         p.set_value(value).map_err(|e| anyhow!("legacy set_value failed: {e}"))?;
+        if !password {
+            let actual = read_value_with_retry(|| p.get_value().ok());
+            if let Some(actual) = actual {
+                if actual != value {
+                    bail!(
+                        "ACTION_FAILED: legacy set_value reported success but reads '{}' (expected '{}')",
+                        truncate_for_error(&actual),
+                        truncate_for_error(value)
+                    );
+                }
+            }
+        }
         return Ok(format!(
-            "set value ({len} chars) via LegacyIAccessible",
+            "set value ({len} chars) via LegacyIAccessible{}",
+            if password { " (password field; readback skipped)" } else { "" },
             len = value.chars().count()
         ));
     }
     bail!("element does not support UIA ValuePattern/RangeValue/Legacy value; use 'type' instead")
+}
+
+fn read_value_with_retry<T>(mut read: impl FnMut() -> Option<T>) -> Option<T> {
+    for attempt in 0..3 {
+        if let Some(v) = read() {
+            return Some(v);
+        }
+        if attempt < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+    None
+}
+
+fn truncate_for_error(s: &str) -> String {
+    let mut out: String = s.chars().take(48).collect();
+    if s.chars().count() > 48 {
+        out.push('…');
+    }
+    out
 }
 
 pub fn get_value_element(hwnd: HWND, rid: &[i32]) -> Result<String> {
@@ -2111,6 +2181,28 @@ pub fn toggle_element(hwnd: HWND, rid: &[i32]) -> Result<(String, String)> {
         }
     }
     Ok(("toggled via UIA TogglePattern".into(), after))
+}
+
+/// Idempotent toggle: leave the control in the requested state instead of
+/// blindly inverting it. Returns `(detail, state, changed)`.
+pub fn set_toggle_element(hwnd: HWND, rid: &[i32], on: bool) -> Result<(String, String, bool)> {
+    let el = find_by_rid(hwnd, rid)?;
+    let p = el
+        .get_pattern::<UITogglePattern>()
+        .map_err(|_| anyhow!("element does not support UIA TogglePattern"))?;
+    let want = if on { "on" } else { "off" };
+    let before = toggle_state(&el);
+    if before.as_deref() == Some(want) {
+        return Ok((format!("already {want}; no toggle sent"), want.into(), false));
+    }
+    p.toggle().map_err(|e| anyhow!("toggle failed: {e}"))?;
+    let after = toggle_state(&el).unwrap_or_else(|| "?".into());
+    if after != want {
+        bail!(
+            "ACTION_FAILED: toggle reported success but state is '{after}' (wanted '{want}'; control may be disabled)"
+        );
+    }
+    Ok((format!("set toggle to {want} via UIA TogglePattern"), after, true))
 }
 
 pub fn select_element(hwnd: HWND, rid: &[i32]) -> Result<(String, bool)> {

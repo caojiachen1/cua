@@ -7,8 +7,10 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThreadId, OpenProcess, TerminateProcess, PROCESS_TERMINATE,
+    GetCurrentProcess, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
+use windows::core::PWSTR;
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -28,6 +30,8 @@ pub struct WinInfo {
     pub class: String,
     pub pid: u32,
     pub process: String,
+    /// Full image path when Windows allows querying it; empty for protected processes.
+    pub exe_path: String,
     pub visible: bool,
     pub minimized: bool,
     pub maximized: bool,
@@ -234,6 +238,32 @@ unsafe extern "system" fn enum_cb(hwnd: HWND, _l: LPARAM) -> BOOL {
     BOOL(1)
 }
 
+pub(crate) fn process_image_path(pid: u32) -> String {
+    if pid == 0 {
+        return String::new();
+    }
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return String::new();
+        };
+        let mut buf = [0u16; 32768];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = windows::Win32::Foundation::CloseHandle(handle);
+        if ok {
+            String::from_utf16_lossy(&buf[..len as usize])
+        } else {
+            String::new()
+        }
+    }
+}
+
 pub fn snapshot_window(hwnd: HWND) -> Option<WinInfo> {
     unsafe {
         if !IsWindow(hwnd).as_bool() {
@@ -257,6 +287,7 @@ pub fn snapshot_window(hwnd: HWND) -> Option<WinInfo> {
             class,
             pid,
             process: process_name(pid).unwrap_or_default(),
+            exe_path: process_image_path(pid),
             visible,
             minimized: IsIconic(hwnd).as_bool(),
             maximized: IsZoomed(hwnd).as_bool(),
@@ -274,6 +305,19 @@ pub fn resolve_window(sel: &str) -> Result<HWND> {
     if let Some(rest) = sel.strip_prefix("pid:") {
         let pid: u32 = rest.parse().map_err(|_| anyhow!("bad pid '{rest}'"))?;
         let cands: Vec<WinInfo> = list_windows(true).into_iter().filter(|w| w.pid == pid).collect();
+        return pick(cands, sel);
+    }
+    if let Some(rest) = sel.strip_prefix("path:") {
+        let want = rest.replace('/', "\\").to_ascii_lowercase();
+        let cands: Vec<WinInfo> = list_windows(true)
+            .into_iter()
+            .filter(|w| {
+                !w.desktop_area
+                    && !w.exe_path.is_empty()
+                    && (w.exe_path.to_ascii_lowercase() == want
+                        || w.exe_path.to_ascii_lowercase().ends_with(&format!("\\{want}")))
+            })
+            .collect();
         return pick(cands, sel);
     }
     if let Some(rest) = sel.strip_prefix("class:") {

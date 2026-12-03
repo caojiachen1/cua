@@ -1,0 +1,141 @@
+// capabilities.rs — one registry of what this build can actually do.
+//
+// A capability is not a feature flag: status reflects runtime prerequisites
+// (child session state, browser extension, OCR/capture). `doctor` and
+// `cua capabilities` expose the same registry so a caller can decide whether
+// to retry, install/setup, or fall back without guessing from an error string.
+use serde_json::{json, Value};
+use std::path::Path;
+
+fn push(
+    out: &mut Vec<Value>,
+    id: &str,
+    status: &str,
+    detail: impl Into<String>,
+    remedy: &str,
+) {
+    let actionable = status != "ready";
+    out.push(json!({
+        "id": id,
+        "status": status,
+        "detail": detail.into(),
+        "actionable": actionable,
+        "remedy": if actionable { remedy } else { "" },
+    }));
+}
+
+fn extension_present() -> bool {
+    crate::browser::extension_dir()
+        .map(|p| Path::new(&p).exists())
+        .unwrap_or(false)
+}
+
+pub fn snapshot() -> Vec<Value> {
+    let mut out = Vec::new();
+    push(
+        &mut out,
+        "desktop.uia",
+        if crate::uia::automation().is_ok() { "ready" } else { "unavailable" },
+        "UI Automation tree inspection and element actions",
+        "run in an interactive desktop session; check `cua doctor`",
+    );
+    push(
+        &mut out,
+        "desktop.capture",
+        "ready",
+        "window/screen/region capture with WGC and helper fallback",
+        "run `cua doctor` if capture fails",
+    );
+    push(
+        &mut out,
+        "desktop.locator",
+        "ready",
+        "saved element locators survive tree/index shifts",
+        "save one with `cua locator save`",
+    );
+    push(
+        &mut out,
+        "desktop.plan",
+        "ready",
+        "declarative plan with conditions, retries, timeouts and JSONL events",
+        "run `cua plan --help`",
+    );
+    let child = crate::util::data_dir().join("session.json").is_file();
+    push(
+        &mut out,
+        "desktop.child_session",
+        if child { "ready" } else { "needs_setup" },
+        if child {
+            "child session state exists; check `cua session status`"
+        } else {
+            "no child session configured"
+        },
+        "cua session start",
+    );
+    let browser_ready = crate::browser::daemon_alive() && extension_present();
+    push(
+        &mut out,
+        "browser.bridge",
+        if browser_ready { "ready" } else if extension_present() { "needs_setup" } else { "unavailable" },
+        if browser_ready {
+            format!("daemon on port {} with extension installed", crate::browser::port())
+        } else if extension_present() {
+            "extension present, browser daemon not running".to_string()
+        } else {
+            "browser extension not installed".to_string()
+        },
+        "cua browser install",
+    );
+    push(
+        &mut out,
+        "desktop.ocr",
+        "ready",
+        "Windows OCR plus local perception backends",
+        "run `cua ocr --help`",
+    );
+    push(
+        &mut out,
+        "desktop.process",
+        "ready",
+        "process listing and guarded kill",
+        "cua process list",
+    );
+    push(
+        &mut out,
+        "desktop.volume",
+        "ready",
+        "system volume and mute control",
+        "cua volume --help",
+    );
+    push(
+        &mut out,
+        "desktop.recording",
+        "ready",
+        "JPEG frames to mp4 (falls back to HTML player without ffmpeg)",
+        "cua rec --help",
+    );
+    push(
+        &mut out,
+        "desktop.app_aliases",
+        "ready",
+        "stable app aliases and Start-menu resolution",
+        "cua apps",
+    );
+    out
+}
+
+pub fn report() -> Value {
+    let caps = snapshot();
+    let actionable: Vec<Value> = caps
+        .iter()
+        .filter(|c| c["actionable"].as_bool() == Some(true))
+        .map(|c| json!({"id": c["id"], "status": c["status"], "remedy": c["remedy"]}))
+        .collect();
+    let unavailable = caps.iter().any(|c| c["status"].as_str() == Some("unavailable"));
+    json!({
+        "schema": "cua-capabilities-v1",
+        "ok": !unavailable,
+        "capabilities": caps,
+        "actionable": actionable,
+    })
+}

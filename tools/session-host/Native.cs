@@ -46,6 +46,13 @@ namespace CuaSessionHost
         public static extern bool EnumChildWindows(
             IntPtr parentWindow, EnumChildProc callback, IntPtr parameter);
 
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern uint SetThreadExecutionState(uint flags);
+
+        public const uint ES_CONTINUOUS = 0x80000000;
+        public const uint ES_SYSTEM_REQUIRED = 0x00000001;
+        public const uint ES_DISPLAY_REQUIRED = 0x00000002;
+
         public delegate bool EnumChildProc(IntPtr window, IntPtr parameter);
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]

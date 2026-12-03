@@ -199,6 +199,7 @@ namespace CuaSessionHost
         private System.Windows.Forms.ToolStripMenuItem _modeVncItem;
         private System.Windows.Forms.ToolStripMenuItem _menuHeadless;
         private bool _readyStatus;
+        private bool _powerRequested;
         private bool _stopping;
         private bool _trayTipShown;
         private bool _isMaximized;
@@ -468,6 +469,11 @@ namespace CuaSessionHost
             // 边框热区的缩放光标在 WndProc 的 WM_SETCURSOR 里给：只改当前光标，
             // 不改 Form.Cursor 属性——否则子控件会继承成拖拽光标，进画面还粘着。
             FormClosing += OnFormClosing;
+            // Keep the child session awake while the host owns it. This is a
+            // per-thread request; it is released in OnFormClosing.
+            Native.SetThreadExecutionState(
+                Native.ES_CONTINUOUS | Native.ES_SYSTEM_REQUIRED);
+            _powerRequested = true;
             UpdateButtons();
         }
 
@@ -2941,6 +2947,11 @@ namespace CuaSessionHost
 
         private void OnFormClosing(object sender, FormClosingEventArgs e)
         {
+            if (_powerRequested)
+            {
+                Native.SetThreadExecutionState(Native.ES_CONTINUOUS);
+                _powerRequested = false;
+            }
             if (_stopping) return;
             // Closing the viewer must never kill the child session. Use the
             // settings menu or `cua session stop` to log it off.
@@ -3038,6 +3049,14 @@ namespace CuaSessionHost
                 { "credential_user", _credential != null ? _credential.UserName : "" },
                 { "startup_quarantined", _startup != null && !_startupReleased },
                 { "keep_startup", _opt.KeepStartup },
+                { "preserved_session", _opt.KeepChildSession },
+                { "child_owned", !_foreignChild && _ownedChildId.HasValue },
+                { "power_request", _powerRequested },
+                { "reconnect", new Dictionary<string, object> {
+                    { "attempts", _reconnectAttempts },
+                    { "plain_tried", _plainTried },
+                    { "at", _reconnectAt == DateTime.MinValue ? "" : _reconnectAt.ToString("o") }
+                } },
                 { "started", _started.ToString("o") },
                 { "last_error", _lastError ?? "" }
             };

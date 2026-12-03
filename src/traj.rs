@@ -221,6 +221,92 @@ pub fn export(
     }
 }
 
+/// Render a compact HTML report from a trajectory. The report is read-only and
+/// embeds only the exported step metadata; raw screenshots stay on disk.
+pub fn report(name: Option<&str>, dir: Option<&str>, out: &str) -> Result<Value> {
+    let exported = export(name, dir, "atif", None)?;
+    let steps = exported["steps"].as_array().cloned().unwrap_or_default();
+    let mut rows = String::new();
+    let mut failed = 0usize;
+    for s in &steps {
+        let obs = &s["observation"];
+        let ok = obs["ok"].as_bool().or_else(|| Some(obs["status"].as_str() == Some("ok"))).unwrap_or(false);
+        if !ok {
+            failed += 1;
+        }
+        let argv = s["argv"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" ")).unwrap_or_default();
+        let detail = obs["detail"].as_str().or_else(|| obs["error"].as_str()).unwrap_or("");
+        rows.push_str(&format!(
+            "<tr class=\"{}\"><td>{}</td><td><code>{}</code></td><td>{}</td><td>{}</td></tr>\n",
+            if ok { "ok" } else { "bad" },
+            s["index"].as_u64().unwrap_or(0),
+            html_escape(&argv),
+            if ok { "ok" } else { "failed" },
+            html_escape(detail),
+        ));
+    }
+    let title = exported["trajectory_id"].as_str().unwrap_or("run");
+    let html = format!(
+        "<!doctype html><meta charset=\"utf-8\"><title>{title}</title>\
+         <style>body{{font:14px system-ui,sans-serif;margin:24px;color:#17202a}}\
+         table{{border-collapse:collapse;width:100%}}th,td{{border-bottom:1px solid #e5e7eb;padding:6px 8px;text-align:left;vertical-align:top}}\
+         tr.bad{{background:#fff1f2}}code{{font-family:ui-monospace,monospace;font-size:12px}}</style>\
+         <h1>{title}</h1><p>steps: {steps} · failed: {failed}</p>\
+         <table><thead><tr><th>#</th><th>argv</th><th>status</th><th>detail</th></tr></thead><tbody>{rows}</tbody></table>",
+        title = html_escape(title),
+        steps = steps.len(),
+        failed = failed,
+        rows = rows,
+    );
+    std::fs::write(out, html).with_context(|| format!("write {out}"))?;
+    Ok(json!({
+        "schema": "cua-run-report-v1",
+        "ok": failed == 0,
+        "out": out,
+        "steps": steps.len(),
+        "failed": failed,
+    }))
+}
+
+/// Draft a reusable skill from a recorded trajectory. The commands are kept
+/// verbatim; the caller reviews selectors and removes environment-specific
+/// values before installing it.
+pub fn skill(name: Option<&str>, dir: Option<&str>, out: &str) -> Result<Value> {
+    let exported = export(name, dir, "atif", None)?;
+    let steps = exported["steps"].as_array().cloned().unwrap_or_default();
+    let title = exported["trajectory_id"].as_str().unwrap_or("recorded-task");
+    let mut body = format!(
+        "---\nname: {}\ndescription: |\n  Reusable desktop task recorded by cua. Review selectors before use.\n---\n\n# {}\n\n",
+        title.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "-"),
+        title
+    );
+    body.push_str("Run each step with `cua`; prefer element indices only after a fresh `cua state`.\n\n");
+    let mut commands = Vec::new();
+    for step in &steps {
+        let argv = step["argv"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" "))
+            .unwrap_or_default();
+        if argv.is_empty() {
+            continue;
+        }
+        commands.push(argv.clone());
+        body.push_str(&format!("{}. `cua {}`\n", commands.len(), argv));
+    }
+    std::fs::write(out, body).with_context(|| format!("write {out}"))?;
+    Ok(json!({
+        "schema": "cua-trajectory-skill-v1",
+        "ok": true,
+        "out": out,
+        "name": title,
+        "steps": commands.len(),
+    }))
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
 /// The argv without the executable and without a leading `--flag` pair that
 /// belongs to the global CLI. Used only to recognise `traj` itself.
 fn command_name() -> String {

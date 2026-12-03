@@ -56,7 +56,11 @@ pub enum InputMode {
 impl InputMode {
     pub fn parse(strategy: &str, background: bool) -> Result<Self> {
         match (strategy.to_ascii_lowercase().as_str(), background) {
-            ("auto", false) => Ok(InputMode::Auto),
+            ("auto", false) => Ok(if crate::util::input_policy() == "background" {
+                InputMode::Background
+            } else {
+                InputMode::Auto
+            }),
             ("auto", true) => Ok(InputMode::Background),
             ("a11y", false) => Ok(InputMode::A11y),
             ("a11y", true) => Ok(InputMode::BackgroundA11y),
@@ -67,7 +71,7 @@ impl InputMode {
     }
 
     pub fn from_background(background: bool) -> Self {
-        if background {
+        if background || crate::util::input_policy() == "background" {
             InputMode::Background
         } else {
             InputMode::Auto

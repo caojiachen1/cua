@@ -28,6 +28,23 @@ impl Gray {
     pub fn get(&self, x: u32, y: u32) -> f32 {
         self.pix[(y * self.w + x) as usize]
     }
+
+    /// Crop a source-image region; coordinates are clamped to the image.
+    pub fn crop(&self, x: u32, y: u32, w: u32, h: u32) -> Option<Gray> {
+        let x = x.min(self.w);
+        let y = y.min(self.h);
+        let w = w.min(self.w.saturating_sub(x));
+        let h = h.min(self.h.saturating_sub(y));
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let mut pix = Vec::with_capacity((w * h) as usize);
+        for yy in y..y + h {
+            let start = (yy * self.w + x) as usize;
+            pix.extend_from_slice(&self.pix[start..start + w as usize]);
+        }
+        Some(Gray { w, h, pix })
+    }
 }
 
 #[derive(Clone, Debug)]

@@ -4,7 +4,11 @@
 mod rfb;
 mod action;
 mod agent;
+mod aliases;
+mod apprisk;
 mod background;
+mod capabilities;
+mod composite;
 mod bench;
 mod browser;
 mod control;
@@ -22,12 +26,17 @@ mod guard;
 mod host;
 mod input;
 mod lease;
+mod locator;
 mod mcp;
 mod msaa;
 mod ocr;
 mod perception;
 mod perm;
+mod plan;
 mod pointer;
+mod policy;
+mod process;
+mod volume;
 mod python_cell;
 mod python_runtime;
 mod rec;
@@ -132,6 +141,18 @@ enum PerceptionOp {
         case_sensitive: bool,
         #[arg(long, default_value_t = 50)]
         max: usize,
+        /// Image-pixel region x,y,w,h; only match centers inside it
+        #[arg(long)]
+        region: Option<String>,
+        /// Drop matches below this confidence/score
+        #[arg(long, default_value_t = 0.0)]
+        min_confidence: f32,
+        /// Return every match instead of stopping at --max
+        #[arg(long)]
+        all: bool,
+        /// Write scored candidates and parameters to this directory
+        #[arg(long)]
+        debug: Option<String>,
     },
     /// Run pure-Rust template matching over an observation screenshot.
     MatchTemplate {
@@ -160,6 +181,28 @@ enum PerceptionOp {
         timeout_ms: u64,
         #[arg(long, default_value_t = 120)]
         interval_ms: u64,
+        /// Image-pixel region x,y,w,h to search inside
+        #[arg(long)]
+        region: Option<String>,
+        /// Append per-frame scores to <dir>/watch-debug.jsonl
+        #[arg(long)]
+        debug: Option<String>,
+    },
+}
+
+#[derive(clap::Subcommand, Debug)]
+enum ProcessOp {
+    /// List running processes (optional name/path substring filter)
+    List {
+        #[arg(long)]
+        filter: Option<String>,
+    },
+    /// Terminate one process; requires --confirm
+    Kill {
+        #[arg(long)]
+        pid: u32,
+        #[arg(long)]
+        confirm: bool,
     },
 }
 
@@ -245,6 +288,24 @@ enum TrajOp {
         #[arg(long)]
         out: Option<String>,
     },
+    /// Render an HTML run report from a recorded trajectory
+    Report {
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        dir: Option<String>,
+        #[arg(long)]
+        out: String,
+    },
+    /// Turn a recorded trajectory into a reusable SKILL.md draft
+    Skill {
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        dir: Option<String>,
+        #[arg(long)]
+        out: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -312,8 +373,18 @@ pub(crate) enum SessionOp {
     Logout,
     /// Stop the child session and sign it out (closes its apps).
     Stop,
+    /// Remove stale child-session state after an unreachable host (requires --confirm)
+    Cleanup {
+        #[arg(long)]
+        confirm: bool,
+    },
     /// Show host/session/agent/viewer state.
     Status,
+    /// Close visible child-session dialogs/popups (requires --confirm)
+    DismissPopups {
+        #[arg(long)]
+        confirm: bool,
+    },
     /// CuaEdge browser (independent profile): one-time sign-in in the main session,
     /// status, or delete. Not available inside the child session.
     Edge {
@@ -380,7 +451,78 @@ enum SkillOp {
 }
 
 #[derive(Subcommand)]
+enum LocatorOp {
+    /// Save the element at --index from the latest state as a stable locator
+    Save {
+        #[arg(long)]
+        window: String,
+        #[arg(long)]
+        index: usize,
+        #[arg(long)]
+        name: String,
+    },
+    /// List saved locators
+    List,
+    /// Resolve a saved locator and print its live window/element rect
+    #[command(visible_alias = "resolve")]
+    Show {
+        name: String,
+    },
+    /// Delete a saved locator
+    Delete {
+        name: String,
+    },
+    /// Click a saved locator through UIA (background via message-level if asked)
+    Click {
+        name: String,
+        #[arg(long)]
+        double: bool,
+        #[arg(long)]
+        right: bool,
+        #[arg(long)]
+        middle: bool,
+        #[arg(long)]
+        background: bool,
+    },
+    /// Set a saved locator's value through UIA
+    SetValue {
+        name: String,
+        #[arg(long, default_value = "")]
+        value: String,
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Read a saved locator's current value
+    GetValue {
+        name: String,
+    },
+    /// Toggle a saved locator; --on/--off is idempotent
+    Toggle {
+        name: String,
+        #[arg(long, conflicts_with = "off")]
+        on: bool,
+        #[arg(long, conflicts_with = "on")]
+        off: bool,
+    },
+    /// Select a saved list/tab/tree item
+    Select {
+        name: String,
+    },
+    /// Expand (or --collapse) a saved expander
+    Expand {
+        name: String,
+        #[arg(long)]
+        collapse: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum Cmd {
+    /// Save and resolve stable desktop element locators
+    Locator {
+        #[command(subcommand)]
+        op: LocatorOp,
+    },
     /// Install/sync the bundled SKILL.md into local agent runtimes
     Skill {
         #[command(subcommand)]
@@ -392,6 +534,8 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Capability registry: what this build can do now, with remedies
+    Capabilities,
     /// MCP stdio server for agent clients; `--config` prints a snippet, `--install` writes one
     Mcp {
         /// print a client configuration snippet instead of serving
@@ -520,6 +664,40 @@ enum Cmd {
         #[arg(long, help = "list Start-menu launchable apps (name + AUMID) instead of windows")]
         launchable: bool,
     },
+    /// Composite view of every visible window for one app (one PNG + view_id)
+    #[command(name = "app-view")]
+    AppView {
+        /// process:name, path:exe, pid:N, or a process/title substring
+        #[arg(long)]
+        app: String,
+        #[arg(long, default_value_t = 4)]
+        max_windows: usize,
+        #[arg(long)]
+        include_minimized: bool,
+        #[arg(long)]
+        out: Option<String>,
+    },
+    /// Process inventory and explicitly confirmed kill
+    Process {
+        #[command(subcommand)]
+        op: ProcessOp,
+    },
+    /// Default playback volume: status, set 0..100, mute/unmute
+    Volume {
+        #[arg(long)]
+        level: Option<f32>,
+        #[arg(long, conflicts_with = "unmute")]
+        mute: bool,
+        #[arg(long, conflicts_with = "mute")]
+        unmute: bool,
+    },
+    /// App alias registry (user aliases + built-in Start-menu names)
+    Aliases,
+    /// Persistent input delivery default (auto|background); explicit flags still win
+    Policy {
+        #[arg(long, value_name = "MODE")]
+        input: Option<String>,
+    },
     /// Window state: UIA tree + screenshot + state_id.
     State {
         #[arg(long)]
@@ -562,6 +740,14 @@ enum Cmd {
         window: Option<String>,
         #[arg(long, conflicts_with = "window")]
         screen: bool,
+        /// Image-pixel crop x,y,w,h (after capture; no coordinate guard for the crop)
+        #[arg(long)]
+        region: Option<String>,
+        /// Save JPEG instead of PNG (also inferred from a .jpg/.jpeg --out)
+        #[arg(long)]
+        jpeg: bool,
+        #[arg(long, default_value_t = 85)]
+        quality: u8,
         #[arg(long)]
         out: String,
     },
@@ -592,6 +778,13 @@ enum Cmd {
         file: Option<String>,
         #[arg(long, default_value_t = 200)]
         max_lines: usize,
+        /// Only lines matching this regex
+        #[arg(long)]
+        regex: Option<String>,
+        /// Drop lines below this confidence (Windows OCR reports no confidence,
+        /// so lines are kept and the field stays null)
+        #[arg(long, default_value_t = 0.0)]
+        min_confidence: f32,
     },
     /// Perception utilities: PaddleOCR (ORT), icon detection, captions, text/template lookup
     Perception {
@@ -621,6 +814,8 @@ enum Cmd {
         window: Option<String>,
         #[arg(long)]
         index: Option<usize>,
+        #[arg(long, help = "click a saved locator by name instead of a live index")]
+        locator: Option<String>,
         #[arg(long, allow_hyphen_values = true)]
         x: Option<i32>,
         #[arg(long, allow_hyphen_values = true)]
@@ -754,10 +949,12 @@ enum Cmd {
     /// Set an element value via UIA ValuePattern.
     #[command(name = "set-value")]
     SetValue {
-        #[arg(long)]
-        window: String,
-        #[arg(long)]
-        index: usize,
+        #[arg(long, required_unless_present = "locator")]
+        window: Option<String>,
+        #[arg(long, required_unless_present = "locator")]
+        index: Option<usize>,
+        #[arg(long, help = "set a saved locator by name instead of a live index")]
+        locator: Option<String>,
         #[arg(long, conflicts_with = "clear", required_unless_present = "clear")]
         value: Option<String>,
         #[arg(long, help = "set the field to an empty string")]
@@ -783,6 +980,12 @@ enum Cmd {
         window: String,
         #[arg(long)]
         index: usize,
+        /// Idempotently turn the control on
+        #[arg(long, conflicts_with = "off")]
+        on: bool,
+        /// Idempotently turn the control off
+        #[arg(long, conflicts_with = "on")]
+        off: bool,
         #[arg(long)]
         record: Option<String>,
         #[arg(long)]
@@ -979,6 +1182,9 @@ enum Cmd {
         foreground: bool,
         #[arg(long, help = "start the window minimized (still never steals focus)")]
         minimized: bool,
+        /// Allow launching a known single-instance app that is already running
+        #[arg(long)]
+        ack_existing: bool,
         #[arg(long)]
         record: Option<String>,
         #[arg(long)]
@@ -990,6 +1196,8 @@ enum Cmd {
         name: String,
         #[arg(long, help = "bring the new window to the foreground (default: open in the background)")]
         foreground: bool,
+        #[arg(long, help = "proceed even when a known single-instance app is already running")]
+        ack_existing: bool,
         #[arg(long)]
         record: Option<String>,
     },
@@ -1084,6 +1292,22 @@ enum Cmd {
         file: String,
         #[arg(long)]
         continue_on_error: bool,
+    },
+    /// Run a declarative plan: conditions, assertions, retries, timeouts and events
+    Plan {
+        #[arg(long)]
+        file: String,
+        /// append JSONL step events to this file
+        #[arg(long)]
+        events: Option<String>,
+        /// global per-step timeout in milliseconds (overrides plan.timeout_ms)
+        #[arg(long)]
+        timeout_ms: Option<u64>,
+        /// validate and print the plan without executing it
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long, default_value_t = 200)]
+        max_steps: usize,
     },
     /// Run Python cells against a persistent interpreter + control host
     Python {
@@ -1759,6 +1983,29 @@ fn dispatch(cmd: Cmd) -> i32 {
             eprintln!("warning: cua full mode is active — the application deny list is NOT enforced");
         }
         match cmd {
+            Cmd::Locator { op } => match op {
+                LocatorOp::Save { window, index, name } => locator::save(&window, index, &name),
+                LocatorOp::List => locator::list(),
+                LocatorOp::Show { name } => locator::show(&name),
+                LocatorOp::Delete { name } => locator::delete(&name),
+                LocatorOp::Click { name, double, right, middle, background } => {
+                    let btn = if right {
+                        input::ClickBtn::Right
+                    } else if middle {
+                        input::ClickBtn::Middle
+                    } else {
+                        input::ClickBtn::Left
+                    };
+                    locator::click(&name, double, btn, background)
+                }
+                LocatorOp::SetValue { name, value, clear } => locator::set_value(&name, &value, clear),
+                LocatorOp::GetValue { name } => locator::get_value(&name),
+                LocatorOp::Toggle { name, on, off } => {
+                    locator::toggle(&name, if on { Some(true) } else if off { Some(false) } else { None })
+                }
+                LocatorOp::Select { name } => locator::select(&name),
+                LocatorOp::Expand { name, collapse } => locator::expand(&name, collapse),
+            },
             Cmd::Skill { op } => match op {
                 SkillOp::Sync { dry_run, root } => {
                     let roots: Vec<std::path::PathBuf> = if root.is_empty() {
@@ -1782,6 +2029,11 @@ fn dispatch(cmd: Cmd) -> i32 {
                 } else {
                     util::print_json(&report);
                 }
+                Ok(if report["ok"].as_bool() == Some(true) { 0 } else { 1 })
+            }
+            Cmd::Capabilities => {
+                let report = capabilities::report();
+                util::print_json(&report);
                 Ok(if report["ok"].as_bool() == Some(true) { 0 } else { 1 })
             }
             Cmd::Mcp { config, install, path, client } => {
@@ -1875,6 +2127,14 @@ fn dispatch(cmd: Cmd) -> i32 {
                     )?);
                     Ok(0)
                 }
+                TrajOp::Report { name, dir, out } => {
+                    util::print_json(&traj::report(name.as_deref(), dir.as_deref(), &out)?);
+                    Ok(0)
+                }
+                TrajOp::Skill { name, dir, out } => {
+                    util::print_json(&traj::skill(name.as_deref(), dir.as_deref(), &out)?);
+                    Ok(0)
+                }
             },
             Cmd::Bench { op } => match op {
                 BenchOp::List { dir } => {
@@ -1933,6 +2193,83 @@ fn dispatch(cmd: Cmd) -> i32 {
             Cmd::Perm { window, pid } => cmd_perm(window, pid),
             Cmd::Mode { mode, confirm } => cmd_mode(mode, confirm),
             Cmd::Apps { all, launchable } => cmd_apps(all, launchable),
+            Cmd::AppView { app, max_windows, include_minimized, out } => {
+                let report = composite::build(&app, max_windows, include_minimized, out.as_deref())?;
+                util::print_json(&report);
+                Ok(0)
+            }
+            Cmd::Process { op } => match op {
+                ProcessOp::List { filter } => {
+                    let rows = process::list(filter.as_deref());
+                    util::print_json(&json!({
+                        "schema": "cua-process-list-v1",
+                        "ok": true,
+                        "count": rows.len(),
+                        "processes": rows,
+                    }));
+                    Ok(0)
+                }
+                ProcessOp::Kill { pid, confirm } => {
+                    match process::kill(pid, confirm) {
+                        Ok(report) => {
+                            util::print_json(&report);
+                            Ok(0)
+                        }
+                        Err(e) => {
+                            util::print_json(&json!({
+                                "schema": "cua-process-kill-v1",
+                                "ok": false,
+                                "pid": pid,
+                                "error": e.to_string(),
+                            }));
+                            Ok(2)
+                        }
+                    }
+                }
+            },
+            Cmd::Volume { level, mute, unmute } => {
+                let result = if level.is_none() && !mute && !unmute {
+                    volume::status()
+                } else {
+                    volume::set(level, if mute { Some(true) } else if unmute { Some(false) } else { None })
+                };
+                match result {
+                    Ok(report) => {
+                        util::print_json(&report);
+                        Ok(0)
+                    }
+                    Err(e) => {
+                        util::print_json(&json!({
+                            "schema": "cua-volume-v1",
+                            "ok": false,
+                            "error": e.to_string(),
+                        }));
+                        Ok(1)
+                    }
+                }
+            }
+            Cmd::Aliases => {
+                util::print_json(&aliases::list());
+                Ok(0)
+            }
+            Cmd::Policy { input } => {
+                let result = match input {
+                    Some(p) => policy::set_input(&p),
+                    None => Ok(policy::status()),
+                };
+                match result {
+                    Ok(v) => {
+                        util::print_json(&v);
+                        Ok(0)
+                    }
+                    Err(e) => {
+                        util::print_json(&json!({
+                            "schema": "cua-policy-v1", "ok": false, "error": e.to_string()
+                        }));
+                        Ok(1)
+                    }
+                }
+            }
             Cmd::State { window, depth, no_shot, out, diff, since, redact, patterns, raw, perception, detail, ocr_profile, deadline_ms, stream } => {
                 // The settings app's 视觉布局检测 switch supplies the default:
                 // when it is on, a plain `cua state` also runs the visual
@@ -1976,17 +2313,19 @@ fn dispatch(cmd: Cmd) -> i32 {
                 Ok(0)
             }
             Cmd::Perception { op } => cmd_perception(op),
-            Cmd::Shot { window, screen, out } => cmd_shot(window, screen, &out),
+            Cmd::Shot { window, screen, region, jpeg, quality, out } => {
+                cmd_shot(window, screen, region.as_deref(), jpeg, quality, &out)
+            }
             Cmd::Grounding { window, query } => cmd_grounding(&window, &query),
             Cmd::ElementAt { x, y } => cmd_element_at(x, y),
             Cmd::Cursor => cmd_cursor(),
-            Cmd::Ocr { window, screen, file, max_lines } => {
-                cmd_ocr(window, screen, file, max_lines)
+            Cmd::Ocr { window, screen, file, max_lines, regex, min_confidence } => {
+                cmd_ocr(window, screen, file, max_lines, regex, min_confidence)
             }
             Cmd::Hover { window, index, x, y, shot_id, background, record } => {
                 cmd_hover(window, index, x, y, shot_id, background, record)
             }
-            Cmd::Click { window, index, x, y, x_pct, y_pct, shot_id, right, middle, x1, x2, double, strategy, background, delivery, consume_shot, record, sandbox } => {
+            Cmd::Click { window, index, locator, x, y, x_pct, y_pct, shot_id, right, middle, x1, x2, double, strategy, background, delivery, consume_shot, record, sandbox } => {
                 let clicks = [right, middle, x1, x2].iter().filter(|b| **b).count();
                 if clicks > 1 {
                     bail!("--right/--middle/--x1/--x2 are mutually exclusive");
@@ -2002,6 +2341,12 @@ fn dispatch(cmd: Cmd) -> i32 {
                 } else {
                     input::ClickBtn::Left
                 };
+                if let Some(name) = locator {
+                    if index.is_some() || x.is_some() || y.is_some() || x_pct.is_some() || y_pct.is_some() {
+                        bail!("--locator cannot be combined with --index/--x/--y/--x-pct/--y-pct");
+                    }
+                    return locator::click(&name, double, btn, background);
+                }
                 cmd_click(window, index, x, y, x_pct, y_pct, shot_id, btn, double, &strategy, background, delivery, consume_shot, record, sandbox)
             }
             Cmd::Type { text, window, index, background, replace, submit, paste, verify, record, sandbox } => {
@@ -2019,16 +2364,26 @@ fn dispatch(cmd: Cmd) -> i32 {
             Cmd::DragPath { points, shot_id, start_delay, press_delay, step_delay, release_delay, record } => {
                 cmd_drag_path(&points, shot_id, start_delay, press_delay, step_delay, release_delay, record)
             }
-            Cmd::SetValue { window, index, value, clear, record, sandbox } => {
+            Cmd::SetValue { window, index, locator, value, clear, record, sandbox } => {
                 let v = if clear {
                     String::new()
                 } else {
                     value.ok_or_else(|| anyhow!("--value or --clear required"))?
                 };
+                if let Some(name) = locator {
+                    if window.is_some() || index.is_some() {
+                        bail!("--locator cannot be combined with --window/--index");
+                    }
+                    return locator::set_value(&name, &v, clear);
+                }
+                let window = window.ok_or_else(|| anyhow!("--window is required"))?;
+                let index = index.ok_or_else(|| anyhow!("--index is required"))?;
                 cmd_set_value(&window, index, &v, record, sandbox)
             }
             Cmd::GetValue { window, index, sandbox } => cmd_get_value(&window, index, sandbox),
-            Cmd::Toggle { window, index, record, sandbox } => cmd_toggle(&window, index, record, sandbox),
+            Cmd::Toggle { window, index, on, off, record, sandbox } => {
+                cmd_toggle(&window, index, if on { Some(true) } else if off { Some(false) } else { None }, record, sandbox)
+            }
             Cmd::Select { window, index, record, sandbox } => cmd_select(&window, index, record, sandbox),
             Cmd::SelectAdd { window, index, record, sandbox } => {
                 cmd_select_many(&window, index, record, sandbox, true)
@@ -2062,14 +2417,14 @@ fn dispatch(cmd: Cmd) -> i32 {
                 cmd_scroll_item(&window, index, align_top, record, sandbox)
             }
             Cmd::Clipboard { op } => cmd_clipboard(op),
-            Cmd::Launch { exe, aumid, args, cwd, no_clean_env, foreground, minimized, record, sandbox } => {
+            Cmd::Launch { exe, aumid, args, cwd, no_clean_env, foreground, minimized, ack_existing, record, sandbox } => {
                 match (exe, aumid) {
-                    (Some(exe), None) => cmd_launch(&exe, args, cwd, !no_clean_env, !foreground, minimized, record, sandbox),
-                    (None, Some(aumid)) => cmd_launch_aumid(&aumid, args, !foreground, record, sandbox),
+                    (Some(exe), None) => cmd_launch(&exe, args, cwd, !no_clean_env, !foreground, minimized, ack_existing, record, sandbox),
+                    (None, Some(aumid)) => cmd_launch_aumid(&aumid, args, !foreground, ack_existing, record, sandbox),
                     _ => bail!("pass exactly one of --exe or --aumid"),
                 }
             }
-            Cmd::Open { name, foreground, record } => cmd_open(&name, !foreground, record),
+            Cmd::Open { name, foreground, ack_existing, record } => cmd_open(&name, !foreground, ack_existing, record),
             Cmd::Activate { window, record } => cmd_window_op(&window, "activate", record, false),
             Cmd::Minimize { window, record } => cmd_window_op(&window, "minimize", record, false),
             Cmd::Maximize { window, record } => cmd_window_op(&window, "maximize", record, false),
@@ -2099,6 +2454,9 @@ fn dispatch(cmd: Cmd) -> i32 {
             ),
             Cmd::Close { window, confirm, record } => cmd_window_op(&window, "close", record, confirm),
             Cmd::Batch { file, continue_on_error } => cmd_batch(&file, continue_on_error),
+            Cmd::Plan { file, events, timeout_ms, dry_run, max_steps } => {
+                plan::run(&plan::Options { file, events, timeout_ms, dry_run, max_steps })
+            }
             Cmd::Python { file, code, repl, fresh, status, reset, timeout_ms, python, max_width } => {
                 python_cell::run(python_cell::Args {
                     file,
@@ -2197,6 +2555,7 @@ fn dispatch(cmd: Cmd) -> i32 {
 
 // ---------------- helpers ----------------
 
+#[derive(Clone)]
 pub(crate) struct Target {
     pub(crate) info: WinInfo,
     pub(crate) hwnd: windows::Win32::Foundation::HWND,
@@ -2208,7 +2567,7 @@ pub(crate) fn resolve_target(sel: &str) -> Result<Target> {
     Ok(Target { info, hwnd })
 }
 
-fn safety_gate(cfg: &SafetyConfig, t: &Target) -> Result<(), String> {
+pub(crate) fn safety_gate(cfg: &SafetyConfig, t: &Target) -> Result<(), String> {
     util::check_target_allowed(cfg, t.info.pid, t.info.hwnd)
 }
 
@@ -2320,7 +2679,7 @@ fn default_suggestion(detail: &str) -> Option<String> {
 }
 
 /// Run an action with receipt + optional recording. Returns exit code.
-fn guarded_action<F>(
+pub(crate) fn guarded_action<F>(
     cmd_name: &str,
     argv: Vec<String>,
     record: &Option<String>,
@@ -2999,23 +3358,85 @@ fn cmd_state(
     Ok(0)
 }
 
-fn cmd_shot(window: Option<String>, screen: bool, out: &str) -> Result<i32> {
-    let (shot, hwnd, geom) = if screen {
+fn save_jpeg(shot: &capture::Shot, path: &std::path::Path, quality: u8) -> Result<()> {
+    let img = image::RgbaImage::from_raw(shot.width, shot.height, shot.rgba.clone())
+        .ok_or_else(|| anyhow!("invalid RGBA frame"))?;
+    let file = std::fs::File::create(path)?;
+    let mut writer = std::io::BufWriter::new(file);
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, quality.clamp(1, 100));
+    encoder.encode_image(&image::DynamicImage::ImageRgba8(img))?;
+    Ok(())
+}
+
+fn crop_shot(shot: &capture::Shot, region: [f32; 4]) -> Result<capture::Shot> {
+    let x = region[0].max(0.0) as u32;
+    let y = region[1].max(0.0) as u32;
+    let w = (region[2] as u32).min(shot.width.saturating_sub(x));
+    let h = (region[3] as u32).min(shot.height.saturating_sub(y));
+    if w == 0 || h == 0 {
+        bail!("region is outside the captured frame ({}x{})", shot.width, shot.height);
+    }
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for row in y..y + h {
+        let start = ((row * shot.width + x) * 4) as usize;
+        rgba.extend_from_slice(&shot.rgba[start..start + (w * 4) as usize]);
+    }
+    Ok(capture::Shot {
+        width: w,
+        height: h,
+        rgba,
+        rendered: shot.rendered,
+        status: shot.status,
+        source: shot.source,
+    })
+}
+
+fn cmd_shot(
+    window: Option<String>,
+    screen: bool,
+    region: Option<&str>,
+    jpeg: bool,
+    quality: u8,
+    out: &str,
+) -> Result<i32> {
+    let (mut shot, hwnd, geom) = if screen {
         (capture::shot_screen(true)?, 0isize, None)
     } else {
         let sel = window.ok_or_else(|| anyhow!("--window or --screen required"))?;
         let t = resolve_target(&sel)?;
         (capture::shot_window(t.hwnd, false)?, t.info.hwnd, Some(t.info.rect))
     };
+    let region = region.map(parse_region_arg).transpose()?;
+    if let Some(r) = region {
+        shot = crop_shot(&shot, r)?;
+    }
     let path = std::path::PathBuf::from(out);
-    capture::save_png(&shot, &path)?;
+    let wants_jpeg = jpeg
+        || path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"))
+            .unwrap_or(false);
+    if wants_jpeg {
+        save_jpeg(&shot, &path, quality)?;
+    } else {
+        capture::save_png(&shot, &path)?;
+    }
     let state_id = util::new_state_id();
-    util::save_last_state_ex(&state_id, hwnd, "", geom, Some([shot.width, shot.height]));
+    util::save_last_state_ex(
+        &state_id,
+        hwnd,
+        "",
+        if region.is_some() { None } else { geom },
+        Some([shot.width, shot.height]),
+    );
     let v = json!({
         "state_id": state_id,
         "path": path.to_string_lossy(),
         "width": shot.width,
         "height": shot.height,
+        "format": if wants_jpeg { "jpeg" } else { "png" },
+        "region": region,
         "rendered": shot.rendered,
         "status": shot.status,
         "source": shot.source,
@@ -3139,6 +3560,48 @@ fn cmd_element_at(x: i32, y: i32) -> Result<i32> {
     });
     util::print_json(&v);
     Ok(0)
+}
+
+fn parse_region_arg(spec: &str) -> Result<[f32; 4]> {
+    let parts: Vec<f32> = spec
+        .split(',')
+        .map(|p| p.trim().parse::<f32>().map_err(|_| anyhow!("bad region '{spec}' (expected x,y,w,h)")))
+        .collect::<Result<Vec<_>>>()?;
+    if parts.len() != 4 || parts[2] <= 0.0 || parts[3] <= 0.0 {
+        bail!("bad region '{spec}' (expected x,y,w,h with positive w/h)");
+    }
+    Ok([parts[0], parts[1], parts[2], parts[3]])
+}
+
+fn element_confidence(e: &Value) -> f32 {
+    let c = &e["confidence"];
+    c["ocr"].as_f64()
+        .or_else(|| c["detector"].as_f64())
+        .or_else(|| c["uia"].as_f64())
+        .or_else(|| c["actionability"].as_f64())
+        .unwrap_or(1.0) as f32
+}
+
+fn rect_center_hits(rect: &Value, region: Option<[f32; 4]>) -> bool {
+    let Some(r) = region else { return true };
+    let Some(a) = rect.as_array() else { return false };
+    let x = a.first().and_then(Value::as_f64).unwrap_or(0.0) as f32;
+    let y = a.get(1).and_then(Value::as_f64).unwrap_or(0.0) as f32;
+    let w = a.get(2).and_then(Value::as_f64).unwrap_or(0.0) as f32;
+    let h = a.get(3).and_then(Value::as_f64).unwrap_or(0.0) as f32;
+    let cx = x + w / 2.0;
+    let cy = y + h / 2.0;
+    cx >= r[0] && cx <= r[0] + r[2] && cy >= r[1] && cy <= r[1] + r[3]
+}
+
+fn write_debug_json(dir: &str, name: &str, value: &Value) -> Result<()> {
+    let path = std::path::Path::new(dir).join(name);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&path, serde_json::to_vec_pretty(value)?)?;
+    eprintln!("debug: {}", path.display());
+    Ok(())
 }
 
 fn load_observation_json(id: &str) -> Result<Value> {
@@ -3387,8 +3850,9 @@ fn cmd_perception(op: PerceptionOp) -> Result<i32> {
             util::print_json(&summary);
             Ok(0)
         }
-        PerceptionOp::MatchText { observation_id, contains, regex, case_sensitive, max } => {
+        PerceptionOp::MatchText { observation_id, contains, regex, case_sensitive, max, region, min_confidence, all, debug } => {
             let obs = load_observation_json(&observation_id)?;
+            let region = region.as_deref().map(parse_region_arg).transpose()?;
             let mode = if regex.is_some() { perception::text::MatchMode::Regex } else { perception::text::MatchMode::Contains };
             let query = regex.clone().or(contains.clone()).unwrap_or_default();
             if query.is_empty() {
@@ -3396,12 +3860,30 @@ fn cmd_perception(op: PerceptionOp) -> Result<i32> {
             }
             let elements = obs["elements"].as_array().cloned().unwrap_or_default();
             let mut matches = Vec::new();
+            let mut candidates = Vec::new();
+            let limit = if all { usize::MAX } else { max.max(1) };
             for e in &elements {
                 let text = e["text"].as_str().or_else(|| e["caption"].as_str()).unwrap_or("");
                 if text.is_empty() {
                     continue;
                 }
-                if perception::text::compare(text, &query, mode, case_sensitive) {
+                let confidence = element_confidence(e);
+                let region_hit = rect_center_hits(&e["rect_px"], region);
+                let text_hit = perception::text::compare(text, &query, mode, case_sensitive);
+                if text_hit && region_hit {
+                    candidates.push(json!({
+                        "element_id": e["element_id"],
+                        "type": e["type"],
+                        "text": text,
+                        "rect_px": e["rect_px"],
+                        "uia_index": e["uia_index"],
+                        "uia_rid": e["uia_rid"],
+                        "channels": e["target"]["channels"],
+                        "provenance": e["provenance"],
+                        "confidence": confidence,
+                    }));
+                }
+                if text_hit && region_hit && confidence >= min_confidence {
                     matches.push(json!({
                         "element_id": e["element_id"],
                         "type": e["type"],
@@ -3411,17 +3893,39 @@ fn cmd_perception(op: PerceptionOp) -> Result<i32> {
                         "uia_rid": e["uia_rid"],
                         "channels": e["target"]["channels"],
                         "provenance": e["provenance"],
+                        "confidence": confidence,
                     }));
-                    if matches.len() >= max {
+                    if matches.len() >= limit {
                         break;
                     }
                 }
+            }
+            let best_score = matches
+                .iter()
+                .filter_map(|m| m["confidence"].as_f64())
+                .fold(0.0f64, f64::max) as f32;
+            if let Some(dir) = debug.as_deref() {
+                write_debug_json(dir, "match-debug.json", &json!({
+                    "schema": "cua-perception-match-debug-v1",
+                    "observation_id": observation_id,
+                    "query": query,
+                    "region": region,
+                    "min_confidence": min_confidence,
+                    "all": all,
+                    "max": max,
+                    "candidates": candidates,
+                    "matches": matches.clone(),
+                }))?;
             }
             util::print_json(&json!({
                 "schema": "cua-perception-match-v1",
                 "observation_id": observation_id,
                 "query": query,
                 "match_mode": if regex.is_some() { "regex" } else { "contains" },
+                "region": region,
+                "min_confidence": min_confidence,
+                "best_score": best_score,
+                "returned": matches.len(),
                 "matches": matches,
             }));
             Ok(0)
@@ -3461,21 +3965,27 @@ fn cmd_perception(op: PerceptionOp) -> Result<i32> {
             }));
             Ok(0)
         }
-        PerceptionOp::WatchTemplate { window, template, threshold, confirm_frames, timeout_ms, interval_ms } => {
+        PerceptionOp::WatchTemplate { window, template, threshold, confirm_frames, timeout_ms, interval_ms, region, debug } => {
             let mut t = resolve_target(&window)?;
+            let region = region.as_deref().map(parse_region_arg).transpose()?;
             let tpl = perception::template::Template::load(std::path::Path::new(&template))?;
             let started = std::time::Instant::now();
             let mut streak = 0usize;
             let mut prev: Option<[f32; 4]> = None;
             let mut frames = 0u64;
-            let mut last_score = 0f32;
+            let mut best_score = 0f32;
+            if let Some(dir) = debug.as_deref() {
+                std::fs::create_dir_all(dir)?;
+                let path = std::path::Path::new(dir).join("watch-debug.jsonl");
+                let _ = std::fs::write(path, b"");
+            }
             loop {
                 if started.elapsed().as_millis() as u64 > timeout_ms {
                     util::print_json(&json!({
                         "schema": "cua-perception-watch-v1",
                         "window": target_json(&t), "matched": false, "frames": frames,
                         "elapsed_ms": started.elapsed().as_millis() as u64,
-                        "reason": "timeout", "best_score": last_score,
+                        "reason": "timeout", "best_score": best_score,
                     }));
                     return Ok(1);
                 }
@@ -3492,14 +4002,44 @@ fn cmd_perception(op: PerceptionOp) -> Result<i32> {
                     }
                 };
                 frames += 1;
-                let gray = perception::template::Gray::from_rgba(shot.width, shot.height, &shot.rgba);
+                let full = perception::template::Gray::from_rgba(shot.width, shot.height, &shot.rgba);
+                let (gray, ox, oy) = match region {
+                    Some(r) => match full.crop(r[0].max(0.0) as u32, r[1].max(0.0) as u32, r[2] as u32, r[3] as u32) {
+                        Some(g) => (g, r[0] as i32, r[1] as i32),
+                        None => (full, 0, 0),
+                    },
+                    None => (full, 0, 0),
+                };
                 let found = perception::template::find(&gray, &tpl, threshold, &[1.0], 2);
+                best_score = best_score.max(found.best_score);
+                if let Some(dir) = debug.as_deref() {
+                    let line = json!({
+                        "frame": frames,
+                        "best_score": found.best_score,
+                        "offset": [ox, oy],
+                        "match": found.matches.first().map(|m| json!({
+                            "rect_px": m.rect.to_array(), "score": m.score
+                        })),
+                    });
+                    let path = std::path::Path::new(dir).join("watch-debug.jsonl");
+                    let _ = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(path)
+                        .and_then(|mut f| {
+                            use std::io::Write;
+                            writeln!(f, "{line}")
+                        });
+                }
                 let hit = found.matches.first().filter(|m| m.score >= threshold);
                 if let Some(m) = hit {
-                    last_score = m.score;
-                    let r = m.rect.to_array();
+                    let mut r = m.rect.to_array();
+                    r[0] += ox as f32;
+                    r[1] += oy as f32;
                     let same = prev.map(|p| {
-                        let pr = perception::coordinates::Rect::new(p[0], p[1], p[2], p[3]);
+                        let pr = perception::coordinates::Rect::new(
+                            p[0] - ox as f32, p[1] - oy as f32, p[2], p[3],
+                        );
                         pr.iou(&m.rect) > 0.5
                     }).unwrap_or(false);
                     if same { streak += 1; } else { streak = 1; }
@@ -3512,6 +4052,7 @@ fn cmd_perception(op: PerceptionOp) -> Result<i32> {
                             "window": target_json(&t), "matched": true, "frames": frames,
                             "streak": streak, "elapsed_ms": started.elapsed().as_millis() as u64,
                             "score": m.score,
+                            "best_score": best_score,
                             "rect_px": r,
                             "rect_screen": [
                                 origin[0] as f32 + r[0] * px_scale,
@@ -3537,6 +4078,8 @@ fn cmd_ocr(
     screen: bool,
     file: Option<String>,
     max_lines: usize,
+    regex: Option<String>,
+    min_confidence: f32,
 ) -> Result<i32> {
     let max_lines = max_lines.clamp(1, 1000);
     let (width, height, rgba, source, window_json) = if let Some(path) = file {
@@ -3562,8 +4105,45 @@ fn cmd_ocr(
         }
         (s.width, s.height, s.rgba, json!({"window": target_json(&t)}), target_json(&t))
     };
-    let out = ocr::limit_lines(ocr::recognize(width, height, &rgba)?, max_lines);
-    let mut out = out;
+    let mut out = ocr::recognize(width, height, &rgba)?;
+    let mut lines = out["lines"].as_array().cloned().unwrap_or_default();
+    let re = regex
+        .as_deref()
+        .map(regex::Regex::new)
+        .transpose()
+        .map_err(|e| anyhow!("bad --regex: {e}"))?;
+    for line in &mut lines {
+        line["confidence"] = Value::Null;
+        let text = line["text"].as_str().unwrap_or("");
+        let keep = re.as_ref().map(|r| r.is_match(text)).unwrap_or(true);
+        if !keep {
+            line["filtered"] = json!("regex");
+        }
+    }
+    lines.retain(|line| {
+        if line.get("filtered").is_some() {
+            return false;
+        }
+        let conf = line["confidence"].as_f64();
+        match conf {
+            Some(c) => c >= min_confidence as f64,
+            None => true,
+        }
+    });
+    let text = lines
+        .iter()
+        .filter_map(|l| l["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    out["lines"] = json!(lines);
+    out["text"] = json!(text);
+    out["line_count"] = json!(out["lines"].as_array().map(Vec::len).unwrap_or(0));
+    out["confidence_available"] = json!(false);
+    if let Some(r) = regex {
+        out["regex"] = json!(r);
+    }
+    out["min_confidence"] = json!(min_confidence);
+    let mut out = ocr::limit_lines(out, max_lines);
     out["schema"] = json!("cua-ocr-v1");
     out["source"] = source;
     out["window"] = window_json;
@@ -4616,8 +5196,11 @@ fn cmd_get_value(sel: &str, index: usize, sandbox: bool) -> Result<i32> {
     Ok(0)
 }
 
-fn cmd_toggle(sel: &str, index: usize, record: Option<String>, sandbox: bool) -> Result<i32> {
+fn cmd_toggle(sel: &str, index: usize, desired: Option<bool>, record: Option<String>, sandbox: bool) -> Result<i32> {
     if sandbox {
+        if desired.is_some() {
+            bail!("--on/--off applies to the active desktop; sandbox toggle uses the current state");
+        }
         let code = sandbox::cmd_toggle(sel, index)?;
         return sandbox_recorded(code, "toggle", &record);
     }
@@ -4630,7 +5213,13 @@ fn cmd_toggle(sel: &str, index: usize, record: Option<String>, sandbox: bool) ->
         |cfg, t| safety_gate(cfg, t),
         |t| {
             let rid = rid_for_index(t.info.hwnd, index)?;
-            let (d, state) = uia::toggle_element(t.hwnd, &rid)?;
+            let (d, state) = match desired {
+                Some(on) => {
+                    let (d, state, _) = uia::set_toggle_element(t.hwnd, &rid, on)?;
+                    (d, state)
+                }
+                None => uia::toggle_element(t.hwnd, &rid)?,
+            };
             Ok((format!("{d} (now {state})"), Some(util::new_state_id())))
         },
     )
@@ -4961,6 +5550,7 @@ fn cmd_clipboard(op: ClipOp) -> Result<i32> {
                         class: String::new(),
                         pid: 0,
                         process: String::new(),
+                        exe_path: String::new(),
                         visible: false,
                         minimized: false,
                         maximized: false,
@@ -5072,12 +5662,19 @@ fn cmd_launch_aumid(
     query: &str,
     args: Option<String>,
     background: bool,
+    ack_existing: bool,
     record: Option<String>,
     sandbox: bool,
 ) -> Result<i32> {
     if sandbox {
         bail!("--aumid launches through the shell in the interactive session; it is not available in the sandbox");
     }
+    let resolved = aliases::resolve(query)?;
+    let query = resolved
+        .as_ref()
+        .map(|r| r.target.strip_prefix("shell:AppsFolder\\").unwrap_or(&r.target).to_string())
+        .unwrap_or_else(|| query.to_string());
+    let query = query.as_str();
     let resolved = startapps::resolve(query)?;
     let app = &resolved["match"];
     if app.is_null() {
@@ -5103,6 +5700,25 @@ fn cmd_launch_aumid(
     }
     let aumid = app["aumid"].as_str().unwrap_or("").to_string();
     let name = app["name"].as_str().unwrap_or("").to_string();
+    if !ack_existing {
+        if let Some(risk) = apprisk::check_label(&name) {
+            let mut r = Receipt::new("launch").refused(
+                json!({"aumid": aumid, "name": name}),
+                &format!(
+                    "{} is already running (pid {}, hwnd {}, \"{}\"); a second launch usually raises the existing window. Reuse the current window or pass --ack-existing.",
+                    risk.app, risk.pid, risk.hwnd, risk.title
+                ),
+            );
+            r.code = Some("APP_SINGLETON_RISK".into());
+            r.suggestion = Some(format!(
+                "run `cua state --window {}` to use the existing window, or add --ack-existing",
+                risk.hwnd
+            ));
+            r.extra.insert("risk".into(), serde_json::to_value(&risk)?);
+            r.print();
+            return Ok(r.exit_code());
+        }
+    }
     if !aumid.contains('!') {
         let mut r = Receipt::new("launch").refused(
             json!({"aumid": aumid, "name": name}),
@@ -5131,6 +5747,7 @@ fn cmd_launch_aumid(
                     class: String::new(),
                     pid: 0,
                     process: aumid2.clone(),
+                    exe_path: String::new(),
                     visible: false,
                     minimized: false,
                     maximized: false,
@@ -5190,6 +5807,7 @@ fn cmd_launch(
     clean_env: bool,
     background: bool,
     minimized: bool,
+    ack_existing: bool,
     record: Option<String>,
     sandbox: bool,
 ) -> Result<i32> {
@@ -5206,14 +5824,12 @@ fn cmd_launch(
     let exe = exe.to_string();
     let args = args.clone();
     let cwd2 = cwd.clone();
-    guarded_action(
-        "launch",
-        argv,
-        &record,
+    guarded_action_req(
+        ActionRequest::new("launch", argv, &record, InputMode::Auto),
         || Ok(Target {
             info: WinInfo {
                 hwnd: 0, title: exe.clone(), class: String::new(), pid: 0,
-                process: exe.clone(), visible: false, minimized: false, maximized: false,
+                process: exe.clone(), exe_path: exe.clone(), visible: false, minimized: false, maximized: false,
                 foreground: false, rect: [0, 0, 0, 0], desktop_area: false,
             },
             hwnd: windows::Win32::Foundation::HWND::default(),
@@ -5229,12 +5845,21 @@ fn cmd_launch(
             if let Some(reason) = crate::edge::child_launch_guard(&t.info.process) {
                 return Err(reason);
             }
+            if !ack_existing {
+                if let Some(risk) = crate::apprisk::check(&t.info.process) {
+                    return Err(format!(
+                        "APP_SINGLETON_RISK: {} is already running (pid {}, hwnd {}); \
+                         use the existing window or pass --ack-existing to launch anyway",
+                        risk.app, risk.pid, risk.hwnd
+                    ));
+                }
+            }
             Ok(())
         },
         |_t| {
             let stripped = if clean_env { util::stripped_env_keys() } else { Vec::new() };
             let prev = crate::win::foreground_hwnd();
-            let before = if background { crate::win::top_level_hwnds() } else { std::collections::HashSet::new() };
+            let before = crate::win::top_level_hwnds();
             let pid = spawn_process_opts(&exe, args.as_deref(), None, cwd2.as_deref(), clean_env, background, minimized)?;
             let mut detail = format!("launched pid {pid}");
             if let Some(c) = &cwd {
@@ -5249,7 +5874,55 @@ fn cmd_launch(
             if background {
                 detail.push_str(&background_outcome(pid, prev, &before));
             }
-            Ok((detail, None))
+            // Structured launch metadata: the first new top-level window (or an
+            // existing window for a single-instance app), plus focus evidence.
+            let started = std::time::Instant::now();
+            let mut found: Option<WinInfo> = None;
+            while started.elapsed() < std::time::Duration::from_millis(1200) {
+                let mut fallback: Option<WinInfo> = None;
+                for h in crate::win::top_level_hwnds() {
+                    let Some(info) = crate::win::snapshot_window(windows::Win32::Foundation::HWND(h as *mut _)) else {
+                        continue;
+                    };
+                    if !info.visible || info.desktop_area {
+                        continue;
+                    }
+                    if info.pid == pid {
+                        found = Some(info);
+                        break;
+                    }
+                    if !before.contains(&h) && fallback.is_none() {
+                        fallback = Some(info);
+                    }
+                }
+                if found.is_none() {
+                    found = fallback;
+                }
+                if found.is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            let after = crate::win::foreground_hwnd();
+            let focus_unchanged = !background || after == prev;
+            let window_id = found.as_ref().map(|w| w.hwnd);
+            let report = ActionReport::new(detail, None).with_extra(
+                "launch",
+                json!({
+                    "pid": pid,
+                    "window_id": window_id,
+                    "window": found.as_ref().map(|w| serde_json::to_value(w).unwrap_or(Value::Null)),
+                    "waited_ms": started.elapsed().as_millis() as u64,
+                    "focus_guard": {
+                        "requested": if background { "background" } else { "foreground" },
+                        "foreground_before": prev.0 as isize,
+                        "foreground_after": after.0 as isize,
+                        "focus_unchanged": focus_unchanged,
+                        "focus_stolen": background && !focus_unchanged,
+                    }
+                }),
+            );
+            Ok(report)
         },
     )
 }
@@ -5354,17 +6027,39 @@ fn background_outcome(
     }
 }
 
-fn cmd_open(name: &str, background: bool, record: Option<String>) -> Result<i32> {
+fn cmd_open(name: &str, background: bool, ack_existing: bool, record: Option<String>) -> Result<i32> {
+    if !ack_existing {
+        if let Some(risk) = apprisk::check_label(name) {
+            let mut r = Receipt::new("open").refused(
+                json!({"name": name}),
+                &format!(
+                    "{} is already running (pid {}, hwnd {}, \"{}\"); a second open usually raises the existing window. Reuse the current window or pass --ack-existing.",
+                    risk.app, risk.pid, risk.hwnd, risk.title
+                ),
+            );
+            r.code = Some("APP_SINGLETON_RISK".into());
+            r.suggestion = Some(format!(
+                "run `cua state --window {}` to use the existing window, or add --ack-existing",
+                risk.hwnd
+            ));
+            r.extra.insert("risk".into(), serde_json::to_value(&risk)?);
+            r.print();
+            return Ok(r.exit_code());
+        }
+    }
     let argv = record_argv(&record);
-    let name = name.to_string();
-    guarded_action(
-        "open",
-        argv,
-        &record,
+    let resolved = aliases::resolve(name)?;
+    let resolved_by = resolved
+        .as_ref()
+        .map(|r| r.resolved_by)
+        .unwrap_or("raw");
+    let name = resolved.as_ref().map(|r| r.target.clone()).unwrap_or_else(|| name.to_string());
+    guarded_action_req(
+        ActionRequest::new("open", argv, &record, InputMode::from_background(background)),
         || Ok(Target {
             info: WinInfo {
                 hwnd: 0, title: name.clone(), class: String::new(), pid: 0,
-                process: String::new(), visible: false, minimized: false, maximized: false,
+                process: String::new(), exe_path: String::new(), visible: false, minimized: false, maximized: false,
                 foreground: false, rect: [0, 0, 0, 0], desktop_area: false,
             },
             hwnd: windows::Win32::Foundation::HWND::default(),
@@ -5401,7 +6096,8 @@ fn cmd_open(name: &str, background: bool, record: Option<String>) -> Result<i32>
                 if background {
                     detail.push_str(&background_outcome(pid, prev, &before));
                 }
-                return Ok((detail, None));
+                return Ok(ActionReport::new(detail, None)
+                    .with_extra("resolved_by", json!(resolved_by)));
             }
             let _ = t;
             use windows::core::PCWSTR;
@@ -5425,9 +6121,14 @@ fn cmd_open(name: &str, background: bool, record: Option<String>) -> Result<i32>
             let pid = unsafe { GetProcessId(sei.hProcess) };
             let _ = unsafe { windows::Win32::Foundation::CloseHandle(sei.hProcess) };
             if background {
-                return Ok((format!("opened '{name}' via ShellExecute{}", background_outcome(pid, prev, &before)), None));
+                return Ok(ActionReport::new(
+                    format!("opened '{name}' via ShellExecute{}", background_outcome(pid, prev, &before)),
+                    None,
+                )
+                .with_extra("resolved_by", json!(resolved_by)));
             }
-            Ok((format!("opened '{name}' via ShellExecute"), None))
+            Ok(ActionReport::new(format!("opened '{name}' via ShellExecute"), None)
+                .with_extra("resolved_by", json!(resolved_by)))
         },
     )
 }
