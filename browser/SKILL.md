@@ -40,7 +40,7 @@ cua browser screenshot '{}' --out shot.png   # save binary, then Read it
 cua browser --browser <slot> snapshot     # target one slot
 cua browser reload                        # reload extension after code change
 cua browser --browser <slot> reload
-cua browser install                       # re-copy extension + native host
+cua browser install                       # register native host + refresh legacy copy
 cua browser stop                          # stop the bridge daemon
 cua browser serve --port <n> --token <t>  # detached mode spawned by CLI; rarely manual
 ```
@@ -56,12 +56,14 @@ min); a timeout returns a `failed` receipt with `timed_out: true` and never kill
 
 Run `cua browser status` first.
 
-- `extension: false` → tell the user: run `cua browser install` in a terminal (copies the
-  extension to `<data_root>\browser-ext`, default `%LOCALAPPDATA%\cua\browser-ext`, and
+- `extension: false` → tell the user: run `cua browser install` in a terminal (records the
+  checkout `browser/extension` as `extension_dir`, refreshes an existing legacy
+  `<data_root>\browser-ext` copy, default `%LOCALAPPDATA%\cua\browser-ext`, and
   registers native-messaging auto-pairing for Edge/Chrome/Brave/Opera/Vivaldi),
   then open `edge://extensions` (or `chrome://extensions`, `brave://extensions`,
-  `opera://extensions`, `vivaldi://extensions`) → Developer mode → Load unpacked from that
-  folder. Pairing needs no token copying; the popup shows the same token only for manual
+  `opera://extensions`, `vivaldi://extensions`) → Developer mode → Load unpacked from the
+  checkout `browser/extension` (or the legacy copy if it exists).
+  Pairing needs no token copying; the popup shows the same token only for manual
   entry. Do not call further tools until `extension: true`.
 - **The pairing token is not yours to handle.** Never ask the user to paste it into chat,
   never print `browser.json`, and never write it to a file, log, note or artifact. It must
@@ -579,7 +581,7 @@ work around a denied claim.
 Start with the core path: `session.start`, `tab.create`, `snapshot`, `click`, `fill`,
 `press_key`, `wait_for`, `read_page`, `screenshot`, `session.stop`. Add `tab.select`,
 `session.status`, `download`, `evaluate` only when the task needs them. Run
-`cua browser list` when the core path does not fit; it is the live **181-tool** authority
+`cua browser list` when the core path does not fit; it is the live **196-tool** authority
 (names, categories, descriptions, sensitive flags); the list below is only the high-frequency
 map, never a substitute.
 

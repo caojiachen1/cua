@@ -62,7 +62,7 @@ The live catalog is `cua browser list`; it is the authoritative list for the run
 
 See [INSTALL.md](INSTALL.md). Summary:
 
-1. `cua browser install` — writes the extension copy under the cua data root and registers the native-messaging host (`com.cua.browser`) for **Edge / Chrome / Brave / Opera / Vivaldi** (HKCU; one manifest lists both the checkout and installed-copy origins).
+1. `cua browser install` — records the checkout `browser/extension` as the authoritative `extension_dir`, refreshes a legacy data-root copy only if it already exists, and registers the native-messaging host (`com.cua.browser`) for **Edge / Chrome / Brave / Opera / Vivaldi** (HKCU; one manifest lists each existing origin — checkout, plus legacy when present).
 2. Load that folder as an unpacked extension once in each browser profile you want CUA in (`edge://extensions`, `chrome://extensions`, `brave://extensions`, `opera://extensions`, `vivaldi://extensions` → Developer mode → Load unpacked).
 3. Run `cua browser status` — it starts the daemon if needed.
 4. Verify: `cua browser status` → `"extension": true` **and** `"extension_build"` equal to the `BUILD` constant in `browser/extension/lib/config.js`. `extension: true` alone only proves *something* is connected — `extension_build` is what proves it is *this* code. If the key is missing entirely, the extension was never reloaded; if the value is a stale string, it is running older code. A daemon that has been up for two days quietly runs two-days-old code.
@@ -345,7 +345,7 @@ User overrides are merged **ahead of** the built-ins and win on the same `id`. T
 | Pairing token | popup (view / regenerate), or written by `cua browser install`; `%LOCALAPPDATA%\cua\browser.json` (`token`) | random 64-hex |
 | Daemon port | `CUA_BROWSER_PORT` / `%LOCALAPPDATA%\cua\browser.json` (`port`) / `cua browser serve --port` | 8765 |
 | Call deadline | `CUA_BROWSER_TIMEOUT_MS` / `cua browser --timeout <ms>` | 120000 |
-| Extension copy the browser loads | `%LOCALAPPDATA%\cua\browser-ext` (written by `cua browser install`) or the checkout copy `browser\extension` — **either** works, both origins are registered in the native-messaging manifest; override with `CUA_BROWSER_EXTENSION_DIR` / `extension_dir` | repo copy if you deleted the installed one |
+| Extension copy the browser loads | checkout `browser/extension` (authoritative) or legacy `%LOCALAPPDATA%\cua\browser-ext` (refreshed only if it already exists) — **either** works, each existing origin is registered in the native-messaging manifest; override with `CUA_BROWSER_EXTENSION_DIR` / `extension_dir` | repo copy if you deleted the legacy copy |
 | Routing (real-browser slot, workspace) | `%LOCALAPPDATA%\cua\browser.json` | see [Multi-browser slots](#multi-browser-slots) |
 | Shield mode | popup — `chrome.storage.local` key `cua_shield_mode` | border + block input (top frame + all frames) |
 | Human mode | popup / `human.set` | off |
@@ -364,7 +364,7 @@ User overrides are merged **ahead of** the built-ins and win on the same `id`. T
 | Tab group mode | `session.start {"group":"auto"\|"always"\|"never"}` | `auto` (legacy sessions restore their mode) |
 | Audit ring | `audit.tail` / `audit.list` / `audit.stats` tools — in-memory, 500 entries, `seq` mirrored into `chrome.storage.session` | ring of 500 |
 
-`cua browser` entry points: `cua browser status` (daemon + extension health, auto-starts the daemon), `cua browser list` (tool catalog), `cua browser browsers` (connected slots), `cua browser install` (extension copy + native-messaging registration), `cua browser stop`, and `cua browser <tool> '<json>'` for everything else. `cua browser serve --port <n> --token <t>` is what the CLI spawns detached as the daemon — you rarely call it yourself. For agent runs, `cua --brief browser ...` prints one compact JSON line; `cua --brief browser list` keeps only tool names/categories/sensitive flags. Full output is unchanged without the flag.
+`cua browser` entry points: `cua browser status` (daemon + extension health, auto-starts the daemon), `cua browser list` (tool catalog), `cua browser browsers` (connected slots), `cua browser install` (extension registration + native-messaging registration), `cua browser stop`, and `cua browser <tool> '<json>'` for everything else. `cua browser serve --port <n> --token <t>` is what the CLI spawns detached as the daemon — you rarely call it yourself. For agent runs, `cua --brief browser ...` prints one compact JSON line; `cua --brief browser list` keeps only tool names/categories/sensitive flags. Full output is unchanged without the flag.
 
 **The port is the daemon port, everywhere.** `CUA_BROWSER_PORT` and `browser.json`'s `port` are the only ways to move it in normal use; `cua browser serve --port` exists for the detached process the CLI starts.
 

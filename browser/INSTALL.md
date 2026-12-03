@@ -16,13 +16,13 @@ cua browser status      # "daemon": true is enough to know the binary and the co
 cua browser install
 ```
 
-That one command copies the extension to `%LOCALAPPDATA%\cua\browser-ext`, records `extension_dir` in `%LOCALAPPDATA%\cua\browser.json`, registers the native-messaging host (`com.cua.browser`) under the per-user Edge, Chrome, Brave, Opera and Vivaldi registry hives (no admin needed), and prints the folder plus the next steps and the pairing token. Run it from the cua checkout (it looks for `browser/extension` next to the binary and up to three directories above it); if the sources live elsewhere, set `CUA_BROWSER_EXTENSION_DIR` first.
+That one command records the checkout's `browser/extension` as the authoritative `extension_dir` in `%LOCALAPPDATA%\cua\browser.json`, refreshes `%LOCALAPPDATA%\cua\browser-ext` **only if that legacy copy already exists**, registers the native-messaging host (`com.cua.browser`) under the per-user Edge, Chrome, Brave, Opera and Vivaldi registry hives (no admin needed), and prints the folder, the next steps and the token id (never the token itself). Run it from the cua checkout (it looks for `browser/extension` next to the binary and up to three directories above it); if the sources live elsewhere, set `CUA_BROWSER_EXTENSION_DIR` first.
 
 Then load it (once per browser profile you want CUA in):
 
 1. Open `edge://extensions`, `chrome://extensions`, `brave://extensions`, `opera://extensions` or `vivaldi://extensions`.
 2. Enable **Developer mode** (bottom-left on Edge, top-right on Chrome).
-3. Click **Load unpacked** and select the folder that contains `manifest.json` — `%LOCALAPPDATA%\cua\browser-ext` as printed by `cua browser install`, or the checkout copy `browser\extension`. **Either works**: both origins are registered in the native-messaging manifest.
+3. Click **Load unpacked** and select the folder that contains `manifest.json` — the checkout copy `browser\extension` (the authoritative source), or the legacy `%LOCALAPPDATA%\cua\browser-ext` if it already exists and was refreshed. **Either works**: each existing origin is registered in the native-messaging manifest.
 4. Pin "CUA Browser" from the extensions menu if you want the toolbar icon.
 
 After any edit to `lib/*`, `content/*`, `background.js` or `manifest.json`, press ↻ on the extension card — the service worker and the content scripts (`content/bridge.js` all frames, `content/frameblock.js` all frames, `content/shield.js` top frame only) restart with it. `content/site-rules.json` does **not** need this: see [Site rules](#5-site-rules-json-not-code).
@@ -56,7 +56,7 @@ curl -s http://127.0.0.1:8765/health   # → {"ok":true,"extension":true,"extens
 
 To prove the extension really picked up the code you just edited (not *something* connected): `cua browser status` **or** `curl http://127.0.0.1:8765/health` (port from `CUA_BROWSER_PORT` / `%LOCALAPPDATA%\cua\browser.json`) must report `extension_build` **equal to the `BUILD` constant in `browser/extension/lib/config.js`**. `extension: true` on its own only proves *a socket is up*, never that it is *this* code. Only the **extension** needs the ↻ for an extension change; a daemon-side change (the Rust bridge) needs the daemon restarted — `cua browser stop`, then the next call starts the current `cua-core.exe` through the launcher.
 
-If `extension: false`, the popup token and the token in `browser.json` differ — re-run `cua browser install` (it re-copies the extension and rewrites the registration), or copy the token shown in the popup into `browser.json` yourself. If the daemon is not running, `cua browser status` starts it (`cua browser serve` is the detached mode it spawns).
+If `extension: false`, the popup token and the token in `browser.json` differ — re-run `cua browser install` (it re-registers the host and, if the legacy copy exists, refreshes it), or copy the token shown in the popup into `browser.json` yourself. If the daemon is not running, `cua browser status` starts it (`cua browser serve` is the detached mode it spawns).
 
 If `extension_build` is **missing from the output**, nothing has completed the WS `hello` yet: check that the extension is loaded and enabled, then look at the daemon's startup line for its start time. If it is present but **stale**, the extension was never reloaded (step 1's ↻).
 
