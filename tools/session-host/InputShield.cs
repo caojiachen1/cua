@@ -10,8 +10,8 @@ namespace CuaSessionHost
     ///
     /// 只读态：吞掉输入，把按下/双击解释成拖动/缩放/最大化手势；
     /// 接管态：按下、移动、滚轮、右键等按屏幕坐标映射后 PostMessage 给 RDP 的
-    /// 输入窗口，键盘焦点仍留在输入窗口上——设计 preview_host 的
-    /// "UI 捕获输入 → inputSink/inputSink，ActiveX 只渲染" 同构。
+    /// 输入窗口，键盘焦点仍留在输入窗口上；UI 捕获输入后由程序化通道送入子会话，
+    /// ActiveX 只负责渲染。
     /// </summary>
     internal sealed class InputShield : IDisposable
     {

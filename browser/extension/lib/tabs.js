@@ -11,7 +11,7 @@ const SESSION_KEY = 'cua_session';
 
 // marks 语义（BROWSER-PLAN §7，browser implementation）：deliverable=交付物（✅ 绿徽标）、
 // handoff=交接物（⏸ 橙徽标）——这两种标记的 tab 默认活过 session.stop；none=清除。
-// 与 browser turn 域的差异：CUA session 跨轮次，marks 生命周期 = session 生命周期，
+// 与 turn scope的差异：CUA session 跨轮次，marks 生命周期 = session 生命周期，
 // session.start 不清 marks。
 const MARKS_ALLOWED = new Set(['deliverable', 'handoff', 'none']);
 const KEPT_MARKS = new Set(['deliverable', 'handoff']);
@@ -65,6 +65,7 @@ class SessionManager {
         name: saved.name,
         ownWindowId: saved.ownWindowId ?? null,
         ownWindowWanted: saved.ownWindowWanted === true,
+        groupMode: ['auto', 'always', 'never'].includes(saved.groupMode) ? saved.groupMode : 'auto',
         paused: saved.paused === true,
         marks: new Map(Object.entries(saved.marks || {})),
       };
@@ -91,6 +92,7 @@ class SessionManager {
           name: s.name,
           ownWindowId: s.ownWindowId,
           ownWindowWanted: s.ownWindowWanted,
+          groupMode: s.groupMode || 'auto',
           paused: s.paused === true,
           marks: s.marks ? Object.fromEntries(s.marks) : {},
         },
@@ -135,11 +137,12 @@ class SessionManager {
     await chrome.tabs.remove(starter).catch(() => {});
   }
 
-  async start({ own_window = false } = {}) {
+  async start({ own_window = false, group = 'auto' } = {}) {
     await this.ready();
     if (this.session) {
-      return { session_id: this.session.id, already_active: true, group_id: this.session.groupId };
+      return { session_id: this.session.id, already_active: true, group_id: this.session.groupId, group_mode: this.session.groupMode || 'auto' };
     }
+    const groupMode = ['auto', 'always', 'never'].includes(group) ? group : 'auto';
     this.session = {
       id: `s-${randomHex(6)}`,
       groupId: null,
@@ -151,20 +154,34 @@ class SessionManager {
       marks: new Map(),
       ownWindowId: null,
       ownWindowWanted: own_window === true,
+      groupMode,
       paused: false,
     };
-    if (!own_window) await this._ensureGroup();
+    // "always" keeps the old eager group + starter tab. "auto" creates the
+    // group lazily on the first agent tab, so the user's tab strip is not
+    // touched until there is something to group. "never" never creates one.
+    if (groupMode === 'always' && own_window !== true) await this._ensureGroup();
     await this.persist();
     return {
       session_id: this.session.id,
       group_id: this.session.groupId,
-      ...(own_window ? { own_window: true, note: 'a dedicated unfocused agent window opens with the first tab.create; raise it with tab.select when the page must be visible' } : { note: 'agent tabs will be created inside the CUA tab group; no new window is opened' }),
+      group_mode: groupMode,
+      ...(own_window ? { own_window: true, note: 'a dedicated unfocused agent window opens with the first tab.create; raise it with tab.select when the page must be visible' } : {
+        note: groupMode === 'never'
+          ? 'agent tabs are ungrouped; only the favicon badge marks them'
+          : groupMode === 'auto'
+            ? 'agent-created tabs join the CUA group; claimed user tabs stay where they are with a favicon badge'
+            : 'agent tabs will be created inside the CUA tab group; claimed user tabs are moved into it',
+      }),
     };
   }
 
-  /** Add a tab to the session group; recreate the group if the user closed it. */
+  /** Add a tab to the session group; recreate the group if the user closed it.
+   *  `never` is a hard no-op; `auto` only groups agent-created tabs (claim
+   *  callers simply do not call this for claimed tabs). */
   async _addToGroup(tabId) {
     const s = this.session;
+    if (!s || (s.groupMode || 'auto') === 'never') return null;
     let alive = false;
     if (s.groupId != null) {
       try {
@@ -224,11 +241,13 @@ class SessionManager {
         const tab = (w.tabs && w.tabs[0]) || (await chrome.tabs.query({ windowId: w.id }))[0];
         s.created.add(tab.id);
         s.lastTabId = tab.id;
-        s.groupId = await chrome.tabs.group({ tabIds: [tab.id] });
-        await chrome.tabGroups.update(s.groupId, { title: GROUP_TITLES.running, color: GROUP_COLOR });
+        if ((s.groupMode || 'auto') !== 'never') {
+          s.groupId = await chrome.tabs.group({ tabIds: [tab.id] });
+          await chrome.tabGroups.update(s.groupId, { title: GROUP_TITLES.running, color: GROUP_COLOR });
+        }
         await this.persist();
         await tabRegistry.register(tab.id, { kind: 'created', sessionId: s.id, groupId: s.groupId, url: tab.url || url, title: tab.title });
-        return { tab_id: tab.id, url: tab.url || url, in_group: true, own_window: true };
+        return { tab_id: tab.id, url: tab.url || url, in_group: s.groupId != null, own_window: true };
       }
       return this._createInWindow(url, { active }, win);
     }
@@ -246,24 +265,26 @@ class SessionManager {
     const tab = await chrome.tabs.create({ url, active, windowId: win });
     s.created.add(tab.id);
     s.lastTabId = tab.id;
-    await this._addToGroup(tab.id);
+    if ((s.groupMode || 'auto') !== 'never') await this._addToGroup(tab.id);
     await this._reapStarter();
     await this.persist();
     await tabRegistry.register(tab.id, { kind: 'created', sessionId: s.id, groupId: s.groupId, url: tab.url || url, title: tab.title });
-    return { tab_id: tab.id, url: tab.url || url, in_group: true };
+    return { tab_id: tab.id, url: tab.url || url, in_group: s.groupId != null };
   }
 
-  /** Claim a user tab into the group (confirmation is handled by the caller). */
+  /** Claim a user tab. With group:"always" it moves into the CUA group; with
+   *  "auto" (default) / "never" it stays where the user put it and is tracked
+   *  by the session + favicon badge instead. */
   async attachClaimed(tabId, { kind = 'claimed' } = {}) {
     await this.ready();
     const s = await this._require();
     s.claimed.add(tabId);
     s.lastTabId = tabId;
-    await this._addToGroup(tabId);
+    if ((s.groupMode || 'auto') === 'always') await this._addToGroup(tabId);
     await this.persist();
     const t = await chrome.tabs.get(tabId).catch(() => null);
     await tabRegistry.register(tabId, { kind, sessionId: s.id, groupId: s.groupId, url: t?.url, title: t?.title });
-    return { tab_id: tabId, in_group: true };
+    return { tab_id: tabId, in_group: s.groupId != null && (s.groupMode || 'auto') === 'always' };
   }
 
   async release(tabId) {
@@ -271,9 +292,11 @@ class SessionManager {
     const s = this.session;
     if (!s || !s.claimed.has(tabId)) throw err('TAB_NOT_OWNED', `tab ${tabId} is not a claimed tab`);
     s.claimed.delete(tabId);
-    try {
-      await chrome.tabs.ungroup([tabId]);
-    } catch {}
+    if ((s.groupMode || 'auto') === 'always') {
+      try {
+        await chrome.tabs.ungroup([tabId]);
+      } catch {}
+    }
     await tabRegistry.unregister(tabId, { reason: 'released' });
     await this.persist();
     return { tab_id: tabId, released: true };
@@ -401,9 +424,11 @@ class SessionManager {
       for (const id of [...(s.spawned || [])]) await tabRegistry.markOrphaned(id, { groupId: s.groupId });
     }
     for (const tabId of [...s.claimed]) {
-      try {
-        await chrome.tabs.ungroup([tabId]);
-      } catch {}
+      if ((s.groupMode || 'auto') === 'always') {
+        try {
+          await chrome.tabs.ungroup([tabId]);
+        } catch {}
+      }
       await tabRegistry.unregister(tabId, { reason: 'claimed-released' });
     }
     for (const tabId of [...s.created]) {

@@ -3,7 +3,7 @@
 // and imported by daemon/test-locator.mjs in Node: one implementation, two
 // consumers. No chrome.* access here; nothing async; never mutates the page.
 //
-// Grammar (subset of browser's, deliberately):
+// Grammar (subset of the, deliberately):
 //   { css }                    selector base
 //   { role }                   ARIA role (explicit wins, implicit table fallback)
 //   { text }                   substring, case-insensitive, on collapsed text

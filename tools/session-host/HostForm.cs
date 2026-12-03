@@ -12,7 +12,7 @@ using System.Windows.Forms;
 namespace CuaSessionHost
 {
     /// <summary>
-    /// 观察窗宿主，按设计 PiP 的层级组织：
+    /// 观察窗宿主，按浮动预览窗的层级组织：
     ///   宿主 Form（原生 HWND / 无边框 chrome）
     ///     ├─ _bar：标题栏与按钮（WinForms 子控件）
     ///     └─ _content：视频宿主面板
@@ -161,9 +161,9 @@ namespace CuaSessionHost
         private bool _nativeSizeMove;
         /// <summary>只读显示不抢前台：下一次 Show 用 SW_SHOWNOACTIVATE 语义。</summary>
         private bool _showNoActivate;
-        /// <summary>头顶提示（设计 tipWindow/statusTip 式，分层窗口）。</summary>
+        /// <summary>头顶提示（分层窗口）。</summary>
         private TipWindow _tipWnd;
-        /// <summary>控制遮罩（设计 screenBorder 式脉动辉光）。</summary>
+        /// <summary>控制遮罩（脉动辉光）。</summary>
         private BorderGlow _glow;
         /// <summary>只看应用（画中画跟随前台应用，pan/zoom）。</summary>
         private FluentButton _appOnlyButton;
@@ -361,7 +361,7 @@ namespace CuaSessionHost
             _maximize.Click += delegate { ToggleMaximize(); };
             _close.Click += delegate { HideViewer(); };
 
-            // 实现（设计 900ms 脉动 + tipWindow 提示）：33ms 计时驱动遮罩透明度
+            // 33ms 计时驱动遮罩透明度
             // 与提示文案；app-only 模式另有 320ms 前台轮询。
             _fx = new System.Windows.Forms.Timer { Interval = 33 };
             _fx.Tick += delegate
@@ -606,13 +606,13 @@ namespace CuaSessionHost
             if (_content == null || _rdp == null) return;
             Rectangle area = _content.ClientRectangle;
             if (area.Width <= 0 || area.Height <= 0) return;
-            // 设计式去抖：拖拽/缩放循环里冻结 RDP 控件尺寸（mstscax 逐帧重排
+            // 去抖：拖拽/缩放循环里冻结 RDP 控件尺寸（mstscax 逐帧重排
             // 正是"四边拖拽不跟手"的根源），循环结束再一次性吸附到位。
             bool frozen = _inSizeMove || _nativeSizeMove;
             Rectangle video;
             if (_appOnly && _appRectValid && _opt.Width > 0 && _opt.Height > 0)
             {
-                // 实现（设计"只显示被控应用"）：pan/zoom —— 桌面按 zoom 缩放并
+                // pan/zoom —— 桌面按 zoom 缩放并
                 // 平移，让前台应用区域恰好铺满内容区。控件保持桌面纵横比，
                 // SmartSizing 下桌面铺满控件，映射无黑边；交互输入由 mstscax
                 // 自己按缩放映射，无需换算。
@@ -671,7 +671,7 @@ namespace CuaSessionHost
 
         /// <summary>
         /// 只读观察的输入屏蔽层：alpha≈1 的分层子窗口盖在 RDP 视频区上，
-        /// 鼠标/焦点从此进不了 mstscax（设计做法：输入走程序化通道，
+        /// 鼠标/焦点从此进不了 mstscax（输入走程序化通道，
         /// ActiveX 只是渲染表面）。接管时移除，画面重新接收真实输入。
         /// </summary>
         private void UpdateShield()
@@ -699,7 +699,7 @@ namespace CuaSessionHost
                     _shield = new InputShield(_content.Handle);
                     // 只读 = 屏蔽层接住手势；接管 = 屏蔽层做输入路由，把鼠标
                     // 映射后交给 RDP 的 Input Capture Window（ActiveX 不再作为
-                    // 真实命中目标，和设计 "UI 捕获 → 程序化输入" 同构）。
+                    // 真实命中目标：UI 捕获，然后程序化输入。
                     _shield.Press = delegate
                     {
                         Point p = PointToClient(Cursor.Position);
@@ -1718,7 +1718,7 @@ namespace CuaSessionHost
             }
             try
             {
-                // 只读显示不抢前台（设计 SW_SHOWNA 语义）：接管显示仍然激活
+                // 只读显示不抢前台（不激活窗口）：接管显示仍然激活
                 _showNoActivate = viewOnly;
                 // 只读观察也留任务栏按钮：只有托盘图标时用户切不回来，
                 // 屏蔽态还会被当成"程序没开"。
@@ -1805,7 +1805,7 @@ namespace CuaSessionHost
         }
 
         /// <summary>
-        /// 观察窗是普通窗口：不置顶、不悬浮在其他应用之上。设计 PiP 的宿主
+        /// 观察窗是普通窗口：不置顶、不悬浮在其他应用之上。观察窗宿主
         /// 窗口由前台应用切换/最小化自然决定 z 序，cua 这里保持同样语义。
         /// </summary>
         private void ApplyTopMost()
@@ -1861,7 +1861,7 @@ namespace CuaSessionHost
             }
             else
             {
-                // 实现（设计"被打断提示"）：agent 光标遥测仍新鲜时用户接管 =
+                // agent 光标遥测仍新鲜时用户接管 =
                 // 打断了正在进行的自动操作。
                 _interrupted = AgentCursorFresh();
                 _statusPill.SetState(
@@ -1901,7 +1901,7 @@ namespace CuaSessionHost
             catch { }
         }
 
-        // ---------------- 实现（设计）：控制遮罩 / 头顶提示 / 被打断提示 / app-only ----------------
+        // ---------------- 控制遮罩 / 头顶提示 / 被打断提示 / app-only ----------------
 
         private bool AgentCursorFresh()
         {
@@ -1910,7 +1910,7 @@ namespace CuaSessionHost
         }
 
         /// <summary>
-        /// 头顶提示（设计 tipWindow/statusTip 式）：
+        /// 头顶提示：
         /// 接管 = 用户接管/被打断提示；只读 + agent 光标遥测新鲜 = 正在控制。
         /// </summary>
         private void UpdateTip()
@@ -1937,7 +1937,7 @@ namespace CuaSessionHost
         }
 
         /// <summary>
-        /// 控制遮罩（设计 screenBorder）：agent 在控制时沿视频区
+        /// 控制遮罩：agent 在控制时沿视频区
         /// 四边画 12px 辉光，透明度按 900ms 周期 0.35↔0.65 正弦脉动。
         /// </summary>
         private void UpdateGlow()
@@ -1956,7 +1956,7 @@ namespace CuaSessionHost
                     _glow?.Dispose();
                     _glow = new BorderGlow(_content.Handle);
                 }
-                // 设计/浏览器 shield 双相位：呼吸 2.8s（透明度+亮度）、
+                // 控制遮罩/浏览器 shield 双相位：呼吸 2.8s（透明度+亮度）、
                 // 色相循环 9s（青→紫→粉→金）
                 double breatheT = (_fxPhase % 2800.0) / 2800.0;
                 double tintT = (_fxPhase % 9000.0) / 9000.0;
@@ -2044,7 +2044,7 @@ namespace CuaSessionHost
         }
 
         /// <summary>
-        /// 用户接管时通知子会话 preview 宿主收起持久 AI 光标（设计行为：
+        /// 用户接管时通知子会话 preview 宿主收起持久 AI 光标：
         /// 接管后 AI 光标让位给真实光标）。UDP 一次性送达，失败即忽略。
         /// </summary>
         private void HideSessionCursorPreview()

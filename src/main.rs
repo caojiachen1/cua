@@ -1,8 +1,6 @@
 // main.rs — cua: Windows computer-use CLI.
 // A command surface for observing and operating Windows apps, with safety
-// confirmation levels), editor (tool surface incl. batch/clipboard/grounding/verify steps),
-// editor (a11y-first, strategy auto|a11y|event, action receipts, background observation),
-// + sandbox hidden-desktop executor for true background control.
+// gates, action receipts, background capture, and a hidden-desktop executor.
 mod rfb;
 mod action;
 mod agent;
@@ -495,7 +493,7 @@ enum Cmd {
         #[arg(long)]
         restart: bool,
     },
-    /// Health & permission probe (editor check_permissions)
+    /// Health and permission probe.
     Check,
     /// Explain automation permissions: target/foreground/self integrity, elevation, UIAccess
     Perm {
@@ -753,7 +751,7 @@ enum Cmd {
         #[arg(long)]
         sandbox: bool,
     },
-    /// Set element value via UIA ValuePattern (desktop/editor set_value)
+    /// Set an element value via UIA ValuePattern.
     #[command(name = "set-value")]
     SetValue {
         #[arg(long)]
@@ -4266,7 +4264,7 @@ fn cmd_key(
         },
         |cfg, t| {
             safety_gate(cfg, t)?;
-            // desktop Always-Confirm: alt+f4 matched on the parsed combo (order/spacing-proof)
+            // Always-Confirm: alt+f4 matched on the parsed combo (order/spacing-proof)
             if input::is_alt_f4(&combo) && !confirm {
                 return Err("refused: 'alt+f4' is Always-Confirm level — pass --confirm".into());
             }

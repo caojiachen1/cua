@@ -36,7 +36,7 @@ async function realClick(tabId, target, { double = false, button = 'left', label
   await describeTarget(tabId, target); // scrollIntoView first, then re-sample
   const { box } = await describeTarget(tabId, target);
   if (!box || !Number.isFinite(box.cx)) throw err('ELEMENT_NOT_VISIBLE', 'the matched element has no visible box');
-  // fix19 parity with the coordinate click: the document that would receive
+  // fix19 compatibility with the coordinate click: the document that would receive
   // this input is asked BEFORE dispatch — a hidden one is refused in well
   // under a second instead of burning the proof budget on a dead queue.
   // background:true + confirm:true is the explicit opt-in that skips this veto

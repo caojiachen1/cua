@@ -51,6 +51,9 @@ import { settleAfterAction } from './settle.js';
 import { resolveRefBox } from './snapshot.js';
 import { gateFullCdpCall, consumeOnce } from './cdp-gate.js';
 import { evaluateInFrame as oopifEvaluate, uploadFileInFrame as oopifUpload } from './oopif.js';
+import { ensure as ensureSite, decide as decideSite, grantSession, hostOf } from './site-policy.js';
+import { request as historyConsent } from './history-consent.js';
+import { getManagedPolicy } from './managed-policy.js';
 
 // Post-action settle: evidence-based "when to look again" (lib/settle.js) —
 // request drain → navigation readiness → DOM quiet, all budget-bounded and
@@ -600,8 +603,9 @@ export function registerTools(dispatcher) {
   const R = (name, meta, fn) => dispatcher.register(name, meta, fn);
 
   // ---- session & tabs ------------------------------------------------------
-  R('session.start', { category: 'session', description: 'Start an agent session. Default: agent tabs are auto-grouped into the CUA tab group in the current window (no new window). own_window:true creates a DEDICATED UNFOCUSED agent window instead — the user is never disturbed, and visibility-dependent work (CSS hover menus, screencast) raises it with tab.select without touching the user\'s tabs. Caveat: tab.claim moves a claimed user tab into the agent window.' }, async (p = {}) => {
-    const r = await sessions.start({ own_window: p.own_window === true });
+  R('session.start', { category: 'session', description: 'Start an agent session. group:"auto" (default): agent-created tabs join the CUA group, claimed user tabs stay put with a favicon badge; "always": eager group + claimed tabs move in (old behaviour); "never": no tab group at all, only badges. own_window:true creates a DEDICATED UNFOCUSED agent window instead — the user is never disturbed, and visibility-dependent work (CSS hover menus, screencast) raises it with tab.select without touching the user\'s tabs.' }, async (p = {}) => {
+    const group = p.group === 'always' || p.group === 'never' ? p.group : 'auto';
+    const r = await sessions.start({ own_window: p.own_window === true, group });
     return redact(r);
   });
 
@@ -626,6 +630,7 @@ export function registerTools(dispatcher) {
       build: BUILD,
       session_id: s.id,
       group_id: s.groupId,
+      group_mode: s.groupMode || 'auto',
       created_tabs: [...s.created],
       claimed_tabs: [...s.claimed],
       last_tab_id: s.lastTabId,
@@ -670,6 +675,21 @@ export function registerTools(dispatcher) {
     // hidden URL and the CDP attach then refuses it as restricted).
     const r = await sessions.createTab('about:blank', { active: p.active === true, visible: p.visible === true });
     await armTab(r.tab_id);
+    // Site consent (browser implementation): a new host is approved BEFORE the real URL
+    // is driven. On a blank tab the gate opens approve/approve.html in this
+    // tab; after Allow, the normal navigation below lands on the target.
+    let site = null;
+    if (url !== 'about:blank') {
+      try {
+        site = await ensureSite(url, { tabId: r.tab_id, reason: 'tab.create' });
+      } catch (e) {
+        await chrome.tabs.remove(r.tab_id).catch(() => {});
+        sessions.active()?.created.delete(r.tab_id);
+        await sessions.touch();
+        invalidateVisibilityCache(r.tab_id);
+        throw e;
+      }
+    }
     let headers_applied = null;
     if (p.headers !== undefined) {
       await cdp.ensure(r.tab_id);
@@ -705,7 +725,7 @@ export function registerTools(dispatcher) {
     if (url !== 'about:blank' && cdp.has(r.tab_id)) {
       await cdp.detach(r.tab_id).catch(() => {});
     }
-    return { ...r, ...(url !== 'about:blank' ? { url } : {}), loaded, ...(headers_applied !== null ? { headers: headers_applied } : {}) };
+    return { ...r, ...(url !== 'about:blank' ? { url } : {}), loaded, ...(headers_applied !== null ? { headers: headers_applied } : {}), ...(site ? { site } : {}) };
   });
 
   R('tab.close', { category: 'tabs', description: 'Close a session-owned tab.' }, async (p) => {
@@ -756,7 +776,15 @@ export function registerTools(dispatcher) {
     if (!sessions.active()) await sessions.start();
     const tabId = p.tab_id;
     if (typeof tabId !== 'number') throw err('BAD_PARAMS', 'tab_id required');
-    const ok = await shield.confirm(tabId, 'CUA agent 请求接管此标签页（并入 CUA 分组并受控）', 60000);
+    const before = await chrome.tabs.get(tabId).catch(() => null);
+    const host = hostOf(before?.url || '');
+    if (host) {
+      const d = await decideSite(host);
+      if (d.decision === 'deny') {
+        throw err('SITE_BLOCKED', `站点 ${host} 在 blocklist 里（或默认策略为 deny），不能接管；先在 CUA 弹窗的「站点访问」里放行`, { host, source: d.source });
+      }
+    }
+    const ok = await shield.confirm(tabId, 'CUA agent 请求接管此标签页（允许后本会话可访问该站点）', 60000);
     if (!ok) throw err('CLAIM_DENIED', 'user denied the takeover (or tab unreachable)');
     // 三元组校验（契约 §10）：用户允许之后、真正接管之前，tab 的 title/url 必须
     // 仍然是接管决定所依据的那一个 —— tabId 被浏览器复用 / 页面改版时在此拒绝。
@@ -773,7 +801,8 @@ export function registerTools(dispatcher) {
     const r = await sessions.attachClaimed(tabId);
     invalidateVisibilityCache(tabId); // fix19: the takeover moved the tab between groups/windows
     await armTab(tabId);
-    return r;
+    if (host) await grantSession(host, { reason: 'tab.claim', tabId });
+    return { ...r, ...(host ? { site: { host, decision: 'allow_session', source: 'tab.claim' } } : {}) };
   });
 
   R('tab.release', { category: 'tabs', description: 'Return a claimed tab to the user (removed from the group).' }, async (p) => {
@@ -787,10 +816,11 @@ export function registerTools(dispatcher) {
   });
 
   // ---- navigation -----------------------------------------------------------
-  R('navigate', { category: 'navigation', timeoutMs: 90_000, description: 'Navigate the target tab. Auto-prepends https:// when no scheme. headers:{...} injects extra HTTP request headers for this tab via Network.setExtraHTTPHeaders — they PERSIST for the tab across navigations until you pass headers:null (they are session state, not one-shot). The new document is a new visibility answer, so this also drops the pre-dispatch visibility cache entry for the tab (fix19).' }, async (p) => {
+  R('navigate', { category: 'navigation', timeoutMs: 90_000, description: 'Navigate the target tab. A new host passes the site-consent gate first (same policy as tab.create). Auto-prepends https:// when no scheme. headers:{...} injects extra HTTP request headers for this tab via Network.setExtraHTTPHeaders — they PERSIST for the tab across navigations until you pass headers:null (they are session state, not one-shot). The new document is a new visibility answer, so this also drops the pre-dispatch visibility cache entry for the tab (fix19).' }, async (p) => {
     const tabId = targetTab(p);
     const url = normalizeUrl(p.url);
     if (cdp.isRestrictedUrl(url)) throw err('URL_BLOCKED', `blocked URL: ${url}`);
+    const site = await ensureSite(url, { tabId, reason: 'navigate' });
     invalidateVisibilityCache(tabId); // fix19: a navigation replaces every document of the tab
     let headers_applied = null;
     if (p.headers !== undefined) {
@@ -850,7 +880,7 @@ export function registerTools(dispatcher) {
       await cdp.detach(tabId).catch(() => {});
     }
     const t = await chrome.tabs.get(tabId);
-    return { navigated: true, loaded: done, via, url: redactUrl(t.url), title: truncate(t.title, 200), ...(headers_applied !== null ? { headers: headers_applied } : {}) };
+    return { navigated: true, loaded: done, via, url: redactUrl(t.url), title: truncate(t.title, 200), site, ...(headers_applied !== null ? { headers: headers_applied } : {}) };
   });
 
   async function historyJump(tabId, delta) {
@@ -1329,6 +1359,10 @@ export function registerTools(dispatcher) {
 
   R('download', { category: 'interaction', description: 'Download a URL (or the href behind an @eN ref) via chrome.downloads. The record this writes into download.list is attributed to the tab you targeted (tab_id_source:"explicit") — the one attribution that is guaranteed, unlike a page-click download the browser reports with no tab at all.' }, async (p) => {
     const tabId = targetTab(p);
+    const managed = await getManagedPolicy();
+    if (managed.source === 'managed' && managed.policy.downloads === false) {
+      throw err('DOWNLOADS_MANAGED_DENIED', 'downloads are disabled by browser-policy.json (downloads:false)');
+    }
     let url = p.url;
     if (!url && p.ref) {
       const { nodeId, meta, frame } = await resolveRef(tabId, p.ref);
@@ -1427,6 +1461,37 @@ export function registerTools(dispatcher) {
     return r;
   });
 
+  R('extract.schema', { category: 'sensing', description: 'Schema-driven extraction: pass {schema:{type:"array", items:{selector?, properties:{key:{selector, read:"text"|"href"|"attribute", attribute?}}}}}. The subset maps to list-mode extract (item_selector + fields); explicit item_selector/fields win. Same bounds as extract (500 rows / 100 columns / 1 MiB), loaded DOM only. For ad-hoc reads that must not mutate the page, sandbox.eval is the safer primitive.' }, async (p = {}) => {
+    const tabId = targetTab(p);
+    const { frameId, framePath } = frameParams(p);
+    const schema = p.schema || {};
+    const items = schema.type === 'array' ? (schema.items || {}) : {};
+    let itemSelector = p.item_selector || items.selector;
+    let fields = p.fields;
+    if (!fields && items.properties && typeof items.properties === 'object') {
+      fields = Object.entries(items.properties).map(([key, v]) => ({
+        key,
+        selector: v && v.selector ? v.selector : ':scope',
+        read: v && v.read ? v.read : 'text',
+        attribute: v && v.attribute,
+      }));
+    }
+    if (!itemSelector || !Array.isArray(fields) || !fields.length) {
+      throw err('BAD_PARAMS', 'extract.schema needs item_selector + fields, or schema.items.{selector,properties}');
+    }
+    const r = await bridge(tabId, 'extractData', {
+      item_selector: itemSelector,
+      fields,
+      max_rows: Math.min(Math.max(p.max_rows || 500, 1), 5000),
+      max_columns: Math.min(Math.max(p.max_columns || 100, 1), 500),
+      max_bytes: Math.min(Math.max(p.max_bytes || 1048576, 1024), 8 * 1048576),
+      framePath,
+    }, frameId);
+    audit.log({ action: 'extract.schema', tabId, mode: r.mode, frame: frameId || undefined });
+    if (p.format === 'csv') return { ...r, csv: toCsv(r, p.csv_safe === true) };
+    return r;
+  });
+
   R('read_site', { category: 'sensing', description: 'Site-aware page extraction: github / zhihu / juejin / mp.weixin.qq.com / xiaohongshu / x.com get structured text with images referenced inline as {{IMG_N}} markers plus an images[] list (and videos[] where the site has them); every other site falls back to generic content extraction.' }, async (p = {}) => {
     const tabId = targetTab(p);
     const r = await bridge(tabId, 'extractSite', { max_chars: p.max_chars || 50000 });
@@ -1512,7 +1577,7 @@ export function registerTools(dispatcher) {
     }
     // frame 参数在 confirm 闸之后分流（OOPIF MAIN world 求值同样要过 confirm）。
     // null = 主 frame/同进程 frame 不走 OOPIF 通道 —— 必须落回原路径，不能把
-    // null 泄漏成工具结果（e2e/integrate2 实测：frame:0 曾直接返回裸 null）。
+    // null 泄漏成工具结果（e2e/browser2 实测：frame:0 曾直接返回裸 null）。
     if (p.frame != null) {
       const oo = await oopifEvaluate(tabId, p);
       if (oo !== null) return oo;
@@ -1524,6 +1589,34 @@ export function registerTools(dispatcher) {
     if (typeof v === 'string') out = truncate(v, 60000);
     else out = redact(v);
     return { value: out };
+  });
+
+  R('sandbox.eval', { category: 'sensing', description: 'Read-only JS sandbox: run an expression in an isolated world with CDP throwOnSideEffect. Any DOM/network/storage write makes the call fail with SIDE_EFFECT_DENIED instead of mutating the page. No confirm:true is needed because the browser enforces read-only. Use this for ad-hoc structured extraction; use evaluate (MAIN world) only when you really need page-privileged code.' }, async (p = {}) => {
+    const tabId = targetTab(p);
+    if (!p.expression) throw err('BAD_PARAMS', 'expression required');
+    await cdp.ensure(tabId);
+    const s = cdp.buffers(tabId);
+    if (!s?.frameId) throw err('NO_FRAME_CONTEXT', 'read-only sandbox needs a live main-frame context — the page is mid-navigation; retry after it settles');
+    const w = await cdp.send(tabId, 'Page.createIsolatedWorld', { frameId: s.frameId });
+    if (w?.executionContextId == null) throw err('NO_FRAME_CONTEXT', 'the browser refused to create an isolated world — nothing was executed');
+    const r = await cdp.send(tabId, 'Runtime.evaluate', {
+      expression: p.expression,
+      contextId: w.executionContextId,
+      returnByValue: true,
+      awaitPromise: false,
+      throwOnSideEffect: true,
+      timeout: Math.min(Math.max(Number(p.timeout_ms) || 5000, 1), 15000),
+    });
+    if (r.exceptionDetails) {
+      const detail = String(r.exceptionDetails.exception?.description || r.exceptionDetails.text || '');
+      if (/side.?effect/i.test(detail)) {
+        throw err('SIDE_EFFECT_DENIED', 'the expression attempted a write (DOM/network/storage) — sandbox.eval is read-only; use evaluate with confirm:true if the mutation is intended');
+      }
+      throw err('EVAL_ERROR', detail.slice(0, 400));
+    }
+    audit.log({ action: 'sandbox.eval', tabId, bytes: String(p.expression).length });
+    const v = r.result?.value;
+    return { value: typeof v === 'string' ? truncate(v, 60000) : redact(v) };
   });
 
   R('wait_for', { category: 'sensing', description: 'Wait for a condition: text_present|text_gone|element_visible|element_hidden|url_contains|url_matches|navigation|network_idle|timeout (ms). Honors agent cancel. A page read that FAILED is never treated as a satisfied condition — WAIT_TIMEOUT then names the last read error.' }, async (p, ctx) => {
@@ -1922,7 +2015,10 @@ export function registerTools(dispatcher) {
     return { named: s.name };
   });
 
-  R('history.list', { category: 'diagnostics', risk: 'transmit', description: 'Browser history search (URLs redacted). Empty query lists recent pages (falls back to matching any http URL — Edge returns nothing for empty text).' }, async (p = {}) => {
+  R('history.list', { category: 'diagnostics', risk: 'transmit', description: 'Browser history search (URLs redacted). Every call asks the user first — there is NO always-allow; a deny is scoped to this one call. Empty query lists recent pages (falls back to matching any http URL — Edge returns nothing for empty text).' }, async (p = {}) => {
+    // browser implementation: history is whole-profile data, so the consent is
+    // per-request and cannot be folded into policy.strict.
+    await historyConsent(p.query || '');
     const items = await chrome.history.search({
       text: p.query || 'http',
       maxResults: Math.min(p.limit || 20, 100),
@@ -2664,22 +2760,63 @@ export function registerTools(dispatcher) {
     };
   });
 
-  R('assets.list', { category: 'diagnostics', description: 'List image/css/js/font assets captured from the network buffer.' }, async (p = {}) => {
+  async function domAssetUrls(tabId) {
+    return evalJs(tabId, `(function(){
+      var out = [];
+      var push = function(u){ if (u && typeof u === 'string' && !/^data:/i.test(u)) out.push(u); };
+      var abs = function(u){ try { return new URL(u, location.href).href; } catch (e) { return ''; } };
+      document.querySelectorAll('img').forEach(function(el){
+        push(abs(el.currentSrc || el.src));
+        var ss = el.getAttribute('srcset') || '';
+        ss.split(',').forEach(function(part){ push(abs(part.trim().split(/\\s+/)[0])); });
+      });
+      document.querySelectorAll('source').forEach(function(el){
+        push(abs(el.getAttribute('src')));
+        var ss = el.getAttribute('srcset') || '';
+        ss.split(',').forEach(function(part){ push(abs(part.trim().split(/\\s+/)[0])); });
+      });
+      document.querySelectorAll('video[poster]').forEach(function(el){ push(abs(el.getAttribute('poster'))); });
+      document.querySelectorAll('link[rel~="preload"],link[rel~="icon"]').forEach(function(el){ push(abs(el.getAttribute('href'))); });
+      document.querySelectorAll('[style*="background"]').forEach(function(el){
+        var m = /url\\(["']?([^"')]+)["']?\\)/i.exec(el.getAttribute('style') || '');
+        if (m) push(abs(m[1]));
+      });
+      return Array.from(new Set(out)).slice(0, 200);
+    })()`);
+  }
+
+  R('assets.list', { category: 'diagnostics', description: 'List image/css/js/font assets captured from the network buffer PLUS DOM-discovered images (currentSrc/srcset/picture, video poster, preload/icon links, inline background-image). Deduped, capped at 200. Navigate (or reload) first to capture the network side.' }, async (p = {}) => {
     const tabId = targetTab(p);
     await cdp.ensure(tabId);
     const b = cdp.buffers(tabId);
     const mime = /^(image\/|text\/css|font\/|application\/javascript|text\/javascript)/;
-    const assets = (b?.net || []).filter((r) => r.mime && mime.test(r.mime)).map((r) => ({ url: redactUrl(r.url), mime: r.mime, status: r.status }));
-    return { assets: assets.slice(-100), note: 'navigate (or reload) first to capture assets' };
+    const net = (b?.net || []).filter((r) => r.mime && mime.test(r.mime)).map((r) => ({ url: r.url, mime: r.mime, status: r.status, source: 'network' }));
+    const domProbe = await domAssetUrls(tabId).then((v) => ({ v }), (e) => ({ e }));
+    const dom = (domProbe.v || []).map((u) => ({ url: u, mime: null, status: null, source: 'dom' }));
+    const seen = new Set();
+    const assets = [];
+    for (const a of [...net, ...dom]) {
+      if (!a.url || seen.has(a.url)) continue;
+      seen.add(a.url);
+      assets.push({ url: redactUrl(a.url), mime: a.mime, status: a.status, source: a.source });
+    }
+    return {
+      assets: assets.slice(-200),
+      note: 'navigate (or reload) first to capture network assets; DOM assets are read from the loaded page',
+      ...(domProbe.e ? { warnings: [`DOM asset probe failed: ${String(domProbe.e?.message || domProbe.e).slice(0, 160)}`] } : {}),
+    };
   });
 
-  R('assets.bundle', { category: 'diagnostics', description: 'Fetch up to 10 page assets in-page and return base64 data URLs (same-origin/CORS-permitting, 6MB cap).' }, async (p = {}) => {
+  R('assets.bundle', { category: 'diagnostics', description: 'Fetch page assets in-page and return base64 data URLs (same-origin/CORS-permitting, 6MB cap). Pass urls:[...] to fetch specific assets (e.g. from assets.list); otherwise the last N network assets are used. count defaults 5, max 20. For large media prefer download (it writes to disk without inflating the context).' }, async (p = {}) => {
     const tabId = targetTab(p);
     await cdp.ensure(tabId);
     const b = cdp.buffers(tabId);
     const mimeRe = /^(image\/|text\/css|font\/|application\/javascript)/;
-    const urls = (b?.net || []).filter((r) => r.mime && mimeRe.test(r.mime)).slice(-(p.count || 5)).map((r) => r.url);
-    if (!urls.length) throw err('NO_ASSETS', 'no captured assets; navigate first');
+    const fromParam = Array.isArray(p.urls) ? p.urls.filter((u) => typeof u === 'string' && /^https?:/i.test(u)).slice(0, 20) : [];
+    const urls = fromParam.length
+      ? fromParam
+      : (b?.net || []).filter((r) => r.mime && mimeRe.test(r.mime)).slice(-Math.min(Math.max(p.count || 5, 1), 20)).map((r) => r.url);
+    if (!urls.length) throw err('NO_ASSETS', 'no captured assets; navigate first or pass urls:[...]');
     const out = await evalJs(tabId, `(async function(){
       var urls = ${JSON.stringify(urls)};
       var results = [];

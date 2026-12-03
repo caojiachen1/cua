@@ -96,7 +96,7 @@ Check "P4 UIA/OCR/detector stages complete" (
     $fast.stages.ocr.status -eq "complete" -and
     $fast.stages.detector.status -eq "complete"
 ) "uia=$($fast.stages.uia.status) ocr=$($fast.stages.ocr.status) det=$($fast.stages.detector.status)"
-Check "P23 default OCR backend is perception PaddleOCR" (
+Check "P23 default OCR backend is PaddleOCR" (
     $fast.perception.backend.ocr -match "paddle"
 ) "$($fast.perception.backend.ocr)"
 Check "P5 OCR text is present in elements" (

@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CUA 控制台</title>
+  <style>
+    :root { color-scheme: light dark; }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 12px; background: #0b1220; color: #e5e7eb; font: 12px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif; }
+    h1 { font-size: 14px; margin: 0 0 2px; display: flex; align-items: center; gap: 7px; }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: #64748b; }
+    .dot.on { background: #22c55e; box-shadow: 0 0 0 3px rgba(34,197,94,.16); }
+    .sub { color: #94a3b8; margin-bottom: 10px; word-break: break-all; }
+    .card { background: #111827; border: 1px solid #243244; border-radius: 10px; padding: 10px; margin-bottom: 9px; }
+    .card h2 { font-size: 12px; margin: 0 0 6px; color: #93c5fd; font-weight: 600; display: flex; justify-content: space-between; }
+    .muted { color: #94a3b8; }
+    .host { font: 600 12px/1.4 ui-monospace, Consolas, monospace; color: #fbbf24; word-break: break-all; }
+    .row { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 7px; }
+    button { border: 1px solid #334155; background: #1e293b; color: #e5e7eb; border-radius: 7px; padding: 5px 8px; font: inherit; cursor: pointer; }
+    button:hover { border-color: #60a5fa; }
+    button.primary { background: #2563eb; border-color: #2563eb; color: #fff; }
+    button.danger { color: #fca5a5; border-color: #7f1d1d; }
+    .item { padding: 6px 0; border-top: 1px solid #1f2937; }
+    .item:first-of-type { border-top: 0; }
+    .mono { font: 11px/1.4 ui-monospace, Consolas, monospace; color: #cbd5e1; word-break: break-all; }
+    .empty { color: #64748b; }
+    .badge { background: #1d4ed8; color: #fff; border-radius: 999px; padding: 1px 6px; font-size: 10px; }
+  </style>
+</head>
+<body>
+  <h1><span class="dot" id="dot"></span> CUA 控制台 <span class="badge" id="count">0</span></h1>
+  <div class="sub" id="sub">正在连接…</div>
+
+  <section class="card">
+    <h2>待批准 <span class="muted" id="pendingCount"></span></h2>
+    <div id="pending" class="empty">没有待批准的请求</div>
+  </section>
+
+  <section class="card">
+    <h2>站点策略 <span class="muted" id="policySource"></span></h2>
+    <div id="policy" class="mono">读取中…</div>
+  </section>
+
+  <section class="card">
+    <h2>页面批注 <span class="muted" id="annCount"></span></h2>
+    <div id="annotations" class="empty">还没有批注。用右键菜单或 agent 的 annotate.start 开启。</div>
+  </section>
+
+  <section class="card">
+    <h2>用户上下文 <span class="muted" id="ctxCount"></span></h2>
+    <div id="context" class="empty">还没有发送选中文本/标签页</div>
+  </section>
+
+  <section class="card">
+    <h2>最近动作</h2>
+    <div id="audit" class="empty">暂无</div>
+  </section>
+
+  <script src="sidepanel.js"></script>
+</body>
+</html>

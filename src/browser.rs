@@ -27,7 +27,7 @@ Core loop:
   cua browser screenshot --out shot.png
   cua browser session.stop                  # always end with this
 
-Setup:  cua browser install   (loads the extension into Edge/Chrome, pairs it)
+Setup:  cua browser install   (native host for Edge/Chrome/Brave/Opera/Vivaldi; load unpacked once per profile)
 Admin:  cua browser serve | stop | mcp   (mcp = MCP stdio adapter for IDE clients)
 Remote: cua browser tunnel.start '{"base_url":"https://relay","token":"<relay token>","allow":"read"}'
         cua browser tunnel.status | tunnel.stop   (opt-in remote relay, default off)
@@ -591,6 +591,10 @@ fn install() -> Result<i32> {
         "extension_dir".into(),
         serde_json::json!(dest.display().to_string()),
     );
+    // Native-host pairing answers with this port; keep it in the same config
+    // the CLI resolves (`config.json` browser_port) instead of drifting back to
+    // the 8765 default when the user moves the bridge to avoid a conflict.
+    cfg.insert("port".into(), serde_json::json!(port()));
     bcfg::write(&cfg);
     // An unpacked extension's id is a hash of its directory. Register every
     // directory a user might have loaded the extension from, so an older copy
@@ -615,10 +619,12 @@ fn install() -> Result<i32> {
         source_extension_dir().map(|p| p.display().to_string()).unwrap_or_default()
     );
     v["native_host_manifest"] = serde_json::json!(manifest);
+    v["native_host_browsers"] = serde_json::json!(["edge", "chrome", "brave", "opera", "vivaldi"]);
     v["extension_origins"] = serde_json::json!(origins);
     v["token_id"] = serde_json::json!(cua_browser_bridge::token_id(&token));
     v["next"] = serde_json::json!([
-        "edge://extensions (or chrome://extensions) → Developer mode → Load unpacked",
+        "native messaging registered for Edge / Chrome / Brave / Opera / Vivaldi (HKCU)",
+        "load unpacked in each browser profile you want CUA in (edge://extensions, chrome://extensions, brave://extensions, opera://extensions, vivaldi://extensions)",
         "either copy works (both origins are registered):",
         serde_json::json!(dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>()),
         "after editing the extension, press ↻ on its card; `cua browser status` confirms the pairing"

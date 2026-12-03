@@ -209,7 +209,7 @@ fn deliver(spec: Spec) {
         }
         _ => spec.clone(),
     };
-    // 实现（设计 previewOverlay/cursorService）：子会话里的 AI 光标是
+    // 子会话里的 AI 光标是
     // 持久预览——不随 8s 空闲淡出，而是常驻在最后一次动作的位置上
     // （RDP 画面/WGC 应用流/截图都能看到"AI 正在操作"的标记）。
     // keep 标记只对子会话里的宿主生效；主桌面预览仍遵循淡出语义。
@@ -979,7 +979,7 @@ mod host {
         /// false until the first packet: the very first appearance must JUMP to
         /// its target, not glide in from the virtual-screen origin
         anchored: bool,
-        /// 实现（设计 previewOverlay）：子会话里的持久 AI 光标——keep 包把它钉在
+        /// 子会话里的持久 AI 光标——keep 包把它钉在
         /// 最后一次动作的位置上，空闲不淡出（用户接管经 cursor_hide 收起）
         persistent: bool,
     }
@@ -1065,7 +1065,7 @@ mod host {
         if state.phase == "post" && state.click && state.ok != Some(false) {
             state.ripple_start = Some(std::time::Instant::now());
         }
-        // 实现（设计）：keep 包 = 持久 AI 光标；主桌面包保持淡出语义
+        // keep 包 = 持久 AI 光标；主桌面包保持淡出语义
         state.persistent = v
             .get("keep")
             .and_then(|k| k.as_bool())
@@ -2141,7 +2141,7 @@ mod host {
         let _ = GdipDrawString(ui.graphics, PCWSTR::from_raw(w1.as_ptr()), (w1.len() - 1) as i32, ui.font_main, &r1, std::ptr::null(), ui.text_brush);
         let r2 = RectF { X: bx + 14.0, Y: by + 31.0, Width: BUBBLE_W - 24.0, Height: 20.0 };
         let _ = GdipDrawString(ui.graphics, PCWSTR::from_raw(w2.as_ptr()), (w2.len() - 1) as i32, ui.font_dim, &r2, std::ptr::null(), ui.dim_brush);
-        // The new cursor is a agent-style blue-to-white arrow. The old dot is
+        // The new cursor is an agent-style blue-to-white arrow. The old dot is
         // retained verbatim as the archived fallback; it is used when the
         // classic style is selected or when a GDI+ path allocation fails.
         if ui.agent_cursor && draw_agent_arrow(ui, dot) {
@@ -2550,7 +2550,7 @@ mod host {
                         .ripple_start
                         .map_or(false, |t| t.elapsed().as_millis() < 600);
                     let since = last_packet.elapsed().as_millis();
-                    // 实现（设计 previewOverlay）：子会话里的持久 AI 光标不淡出，
+                    // 子会话里的持久 AI 光标不淡出，
                     // 常驻标记"AI 正在操作"；主桌面预览保持原有淡出语义
                     let fade_t = if state.persistent {
                         0.0

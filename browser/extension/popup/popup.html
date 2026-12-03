@@ -241,6 +241,25 @@
     <span id="status" class="status off">未连接</span>
   </header>
 
+  <section class="card" id="siteCard">
+    <div class="row">
+      <label>站点访问</label>
+      <span id="sitePendingCount" class="pill" style="display:none">待批准 0</span>
+    </div>
+    <div id="sitePending"></div>
+    <div id="historyPending"></div>
+    <div class="row" style="margin-top:8px">
+      <label>新站点默认</label>
+      <select id="siteDefault">
+        <option value="ask">先询问</option>
+        <option value="auto">直接允许（默认）</option>
+        <option value="deny">只允许名单</option>
+      </select>
+    </div>
+    <div class="hint" id="sitePolicyHint">受管策略可锁定此开关；allowlist/blocklist 在下方管理。</div>
+    <div id="siteRules"></div>
+  </section>
+
   <section class="card" id="secCard">
     <div class="row">
       <label>安全凭据</label>

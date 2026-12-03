@@ -38,7 +38,7 @@ export const TRACE_TOOL_TIMEOUT_MS = 120_000;
 // the per-tab queue. Above the tool timeouts (40/60s) that agents see first;
 // below TRACE (120s) — tracing data arrives via events, never a held command.
 export const CDP_CMD_TIMEOUT_MS = 45_000;
-export const BUILD = '2026.11.24-cua-browser.3';
+export const BUILD = '2026.12.03-cua-browser.4';
 // Default byte budget for one snapshot page. The old char-only cap let a
 // CJK-heavy page blow the model's context with far fewer "chars" than it
 // looks; a byte cap is what actually bounds the payload.

@@ -30,6 +30,7 @@ async function refresh() {
   setShield(st.shield_mode, true);
   renderSecurity(st);
   renderSecRequests(st.sec_requests);
+  renderSite(st);
   $('session').textContent = st.session
     ? `会话 ${st.session.id} · 自建 ${st.session.created} · 接管 ${st.session.claimed}`
     : '会话：无（agent 调 session.start / tab.create 时自动建立）';
@@ -147,7 +148,10 @@ function renderCdpOrigins(origins) {
 function renderSecurity(st) {
   setGuard(st.guard_mode === 'always' || st.guard_mode === 'off' ? st.guard_mode : 'session', true);
   $('cursorEnabled').checked = st.cursor_enabled !== false;
+  const managed = st.site && st.site.managed;
+  const rawLocked = !!managed && (managed.raw_cdp === false || (Array.isArray(managed.locked) && managed.locked.includes('raw_cdp')));
   $('cdpRaw').checked = st.cdp_raw === true;
+  $('cdpRaw').disabled = rawLocked;
   $('policyStrict').checked = st.policy_strict === true;
   renderCdpOrigins(st.cdp_origins);
 }
@@ -332,6 +336,136 @@ async function cancelSecReq(id) {
   }
   refresh();
 }
+
+// ---------- 站点访问（browser implementation：per-host 同意 + allow/block） ----------
+function siteBtn(label, cls, onClick) {
+  const b = document.createElement('button');
+  b.textContent = label;
+  if (cls) b.className = cls;
+  b.addEventListener('click', onClick);
+  return b;
+}
+
+async function siteDecision(id, decision) {
+  const r = await chrome.runtime.sendMessage({ type: 'CUA_SITE_DECISION', id, decision, by: 'popup' }).catch(() => null);
+  if (r && r.resolved === false) alert(r.error || r.note || '请求已失效');
+  refresh();
+}
+
+async function historyDecision(id, ok) {
+  await chrome.runtime.sendMessage({ type: 'CUA_HISTORY_CONSENT', id, ok, by: 'popup' }).catch(() => {});
+  refresh();
+}
+
+async function sitePolicyPatch(patch) {
+  const r = await chrome.runtime.sendMessage({ type: 'CUA_SITE_POLICY_SET', patch }).catch(() => null);
+  if (r && r.error) alert(r.error);
+  refresh();
+}
+
+function renderSite(st) {
+  const site = st.site || {};
+  const policy = site.policy || { default: 'auto', allow: [], block: [] };
+  const managed = site.managed || null;
+  const locked = managed && Array.isArray(managed.locked) && managed.locked.includes('site_policy');
+  const pending = Array.isArray(site.pending) ? site.pending : [];
+  const hist = Array.isArray(st.history_pending) ? st.history_pending : [];
+  const total = pending.length + hist.length;
+  $('sitePendingCount').style.display = total ? '' : 'none';
+  $('sitePendingCount').textContent = `待批准 ${total}`;
+
+  const pbox = $('sitePending');
+  pbox.textContent = '';
+  for (const r of pending) {
+    const row = document.createElement('div');
+    row.className = 'origin-item';
+    const code = document.createElement('code');
+    code.className = 'origin';
+    code.textContent = r.host;
+    row.appendChild(code);
+    const hint = document.createElement('div');
+    hint.className = 'hint';
+    hint.style.margin = '0 0 0 6px';
+    hint.textContent = r.reason || 'agent 操作';
+    row.appendChild(hint);
+    const btns = document.createElement('div');
+    btns.style.display = 'flex';
+    btns.style.gap = '4px';
+    btns.style.flexWrap = 'wrap';
+    btns.appendChild(siteBtn('本次', '', () => siteDecision(r.id, 'allow_once')));
+    btns.appendChild(siteBtn('本会话', 'primary', () => siteDecision(r.id, 'allow_session')));
+    if (!locked) btns.appendChild(siteBtn('始终', '', () => siteDecision(r.id, 'allow_always')));
+    btns.appendChild(siteBtn('拒绝', 'danger', () => siteDecision(r.id, 'deny_once')));
+    if (!locked) btns.appendChild(siteBtn('拉黑', 'danger', () => siteDecision(r.id, 'deny_always')));
+    row.appendChild(btns);
+    pbox.appendChild(row);
+  }
+
+  const hbox = $('historyPending');
+  hbox.textContent = '';
+  for (const r of hist) {
+    const row = document.createElement('div');
+    row.className = 'origin-item';
+    const code = document.createElement('code');
+    code.className = 'origin';
+    code.textContent = `历史：${r.query || '(最近页面)'}`;
+    row.appendChild(code);
+    const btns = document.createElement('div');
+    btns.style.display = 'flex';
+    btns.style.gap = '4px';
+    btns.appendChild(siteBtn('允许本次', 'primary', () => historyDecision(r.id, true)));
+    btns.appendChild(siteBtn('拒绝', 'danger', () => historyDecision(r.id, false)));
+    row.appendChild(btns);
+    hbox.appendChild(row);
+  }
+
+  const sel = $('siteDefault');
+  const def = ['ask', 'auto', 'deny'].includes(policy.default) ? policy.default : 'auto';
+  sel.value = def;
+  sel.disabled = !!locked;
+  const label = def === 'auto' ? '直接允许' : def === 'deny' ? '只允许名单' : '先询问';
+  $('sitePolicyHint').textContent = locked
+    ? '站点策略由管理员 browser-policy.json 锁定，本地只读。'
+    : `新站点默认「${label}」；allow 名单优先于默认，block 名单永远拒绝。`;
+
+  const rules = $('siteRules');
+  rules.textContent = '';
+  const addList = (label, list, kind) => {
+    const head = document.createElement('div');
+    head.className = 'hint';
+    head.style.margin = '6px 0 2px';
+    head.textContent = `${label}（${list.length}）`;
+    rules.appendChild(head);
+    if (!list.length) {
+      const empty = document.createElement('div');
+      empty.className = 'hint';
+      empty.textContent = '—';
+      rules.appendChild(empty);
+      return;
+    }
+    for (const host of list) {
+      const row = document.createElement('div');
+      row.className = 'origin-item';
+      const code = document.createElement('code');
+      code.className = 'origin';
+      code.textContent = host;
+      row.appendChild(code);
+      if (!locked) {
+        row.appendChild(siteBtn('移除', 'danger', () => {
+          const next = list.filter((x) => x !== host);
+          sitePolicyPatch(kind === 'allow' ? { allow: next } : { block: next });
+        }));
+      }
+      rules.appendChild(row);
+    }
+  };
+  addList('允许名单', Array.isArray(policy.allow) ? policy.allow : [], 'allow');
+  addList('阻止名单', Array.isArray(policy.block) ? policy.block : [], 'block');
+}
+
+$('siteDefault').addEventListener('change', () => {
+  sitePolicyPatch({ default: $('siteDefault').value });
+});
 
 refresh();
 setInterval(refresh, 2000);

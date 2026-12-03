@@ -1,4 +1,4 @@
-// Post-action settle: after an input action, wait until the page has settled
+// Post-action settle: after an input action, wait until the page has processed
 // it before the model is invited to look again. The old flow returned the
 // instant the click was PROVEN delivered and left "when to look" to the model,
 // which meant blind sleeps between steps; this module replaces the sleep with
@@ -67,7 +67,7 @@ function sleep(ms) {
 }
 
 /**
- * Wait for the page to settle an action. Budget-bounded, never throws.
+ * Wait for the page to process an action. Budget-bounded, never throws.
  * opts: { budget_ms (default 4000, cap 15000), request_budget_ms (default 2500),
  *         redirect_guard_ms (default 700) }
  */
@@ -137,7 +137,7 @@ export async function settleAfterAction(tabId, opts = {}) {
           p.ready === 'complete' &&
           (p.text_chars >= READY_MIN_TEXT_CHARS || p.interactive >= READY_MIN_INTERACTIVE || p.landmarks >= 1);
         // redirect guard: a document that renders nothing interactive is often
-        // a waypoint — hold off before calling it ready (Aside's guard, kept)
+        // a waypoint — hold off before calling it ready (guard)
         if (looksReady && p.interactive === 0 && !guardArmed) {
           guardArmed = true;
           guardUntil = Date.now() + redirectGuard;

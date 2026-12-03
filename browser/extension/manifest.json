@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "CUA Browser",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "description": "Browser control for the cua agent — drives the user's own logged-in Edge/Chrome through the local cua bridge.",
   "minimum_chrome_version": "116",
   "permissions": [
@@ -19,7 +19,10 @@
     "nativeMessaging",
     "clipboardRead",
     "clipboardWrite",
-    "cookies"
+    "cookies",
+    "sidePanel",
+    "contextMenus",
+    "notifications"
   ],
   "host_permissions": [
     "<all_urls>"
@@ -43,6 +46,9 @@
       "48": "icons/icon48.png",
       "128": "icons/icon128.png"
     }
+  },
+  "side_panel": {
+    "default_path": "sidepanel/sidepanel.html"
   },
   "content_scripts": [
     {
@@ -131,6 +137,17 @@
       ],
       "js": [
         "content/tab-badge.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "content/annotate.js"
       ],
       "run_at": "document_idle",
       "all_frames": false

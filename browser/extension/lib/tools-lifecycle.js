@@ -1,11 +1,11 @@
 // 生命周期与策略工具（BROWSER-PLAN §2.1/2.2/2.4/2.5，CORE-2）。
-// tab.mark / bot.report / policy.set / policy.get / browser.diagnostics。
+// tab.mark / bot.report / policy.set / browser.diagnostics。
 // 经 lib/tools-extra.js 一行接入 —— 本文件覆盖 tools.js 里同名的旧 tab.mark
 // 注册（dispatcher 是 Map，后注册者生效；旧 {status} 注记语义被本契约取代）。
 
 import { targetTab, sessions, audit, redact, truncate, err } from './actions.js';
 import { requestDaemon } from './ws-client.js';
-import { isStrict, setStrict, RISK_CLASSES } from './policy.js';
+import { isStrict, setStrict } from './policy.js';
 
 // 契约 §2.2 冻结的 reason 白名单
 const BOT_REASONS = [
@@ -103,14 +103,6 @@ export function register(dispatcher) {
     await setStrict(p.strict);
     audit.log({ action: 'policy.set', strict: p.strict });
     return { strict: p.strict };
-  });
-
-  R('policy.get', {
-    category: 'session',
-    sensitive: false,
-    description: '当前策略档：{strict, risk_classes} — strict 开启时 risk_classes 里的类别在每次调用时要求 confirm:true。',
-  }, async () => {
-    return { strict: await isStrict(), risk_classes: [...RISK_CLASSES] };
   });
 
   R('browser.diagnostics', {

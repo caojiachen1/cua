@@ -6,7 +6,7 @@ Paths below are relative to cua's data root (default `%LOCALAPPDATA%\cua`); move
 
 ## Key features
 
-- **181 tools** in 12 categories (full list below): navigation, interaction (ref / CSS selector / coordinates, driven by real CDP input), accessibility-tree snapshots (paginated, hover-probing, **child frames included**, **diff by default**), screenshots / element shots / full page / **PDF**, structured table & list extraction, site-aware page rules (github / zhihu / juejin / wechat / xiaohongshu / x.com) that are **data, not code**, user-action recording **plus a trace replayer that needs no LLM**, pull-mode live screencast, console & network capture, download ledger, audit trail, whitelisted raw CDP **with a three-layer full-tier gate**, performance tracing, emulation, batch content fetch, clipboard (text **and images**), history, human-assistance requests, and a popup-typed **secure credential channel** (`secret.request`)
+- **196 tools** in 12 categories (full list below): navigation, interaction (ref / CSS selector / coordinates, driven by real CDP input), accessibility-tree snapshots (paginated, hover-probing, **child frames included**, **diff by default**), screenshots / element shots / full page / **PDF**, structured table & list extraction, site-aware page rules (github / zhihu / juejin / wechat / xiaohongshu / x.com) that are **data, not code**, user-action recording **plus a trace replayer that needs no LLM**, pull-mode live screencast, console & network capture, download ledger, audit trail, whitelisted raw CDP **with a three-layer full-tier gate**, performance tracing, emulation, batch content fetch, clipboard (text **and images**), history, human-assistance requests, and a popup-typed **secure credential channel** (`secret.request`)
 - **Multi-browser slots**: every connected browser profile registers under a name (`default`, or anything the popup / `browser.launch` assigns). `cua browser browsers` lists the slots, `cua browser --browser <name> <tool>` (or `"browser":"<name>"` in any params) targets one, and `cua browser browser.launch '{"name":"scratch"}'` spawns an **isolated-profile instance** of Edge/Chrome with the extension pre-loaded and self-pairing through a one-shot nonce page. **Nameless calls target the real logged-in browser** (slot `user_browser`, default `default`); when it is not connected the daemon starts that browser's normal profile minimized and waits. Isolated workspaces are no longer the default — use `browser.launch` for one, or set `auto_workspace:true` to restore workspace-first routing. Unknown names still refuse with `BROWSER_NOT_FOUND` (fail-closed, never "whoever answers first").
 - **Iframes are in scope**: the content bridge is injected into every frame (`all_frames`), `snapshot` appends each child frame as an indented `# frame[N]` section with its own refs, and actions on a frame element are dispatched at the element's **top-viewport coordinates**. That coordinate path reaches the **main document and same-process child frames only** (cross-origin, same-site — the page's own `isTrusted=true` record is what distinguishes them). A cross-site **out-of-process frame (OOPIF) receives nothing** from a page-level debugger session's `Input.*`: the gate opens, the coordinates are right, the frame logs zero events. Those targets are therefore refused up front with `FRAME_UNSUPPORTED` — never an `ok:true` that lands nowhere. Two real exceptions ride the frame's **own** CDP target session (`chrome.debugger.attach({targetId})`): `evaluate {frame}` and `upload_file {frame}`. The MV3 boundaries are spelled out in [Iframes](#iframes); do not discover them by guessing.
 - **Coordinate input is gated on proof, not on hope**: before any mouse/key action the shield's overlay must *provably* step aside for that specific frame at that specific point (addressed `CUA_PASS` + a DOM read-back). If it cannot, the call aborts with `SHIELD_PASS_FAILED` and **not one mouse or key event is put on the CDP wire**.
@@ -21,6 +21,11 @@ Paths below are relative to cua's data root (default `%LOCALAPPDATA%\cua`); move
 - **Session = tab group**: agent tabs are auto-grouped under a "⏳ CUA" tab group with status emoji. Tabs open silently in the background — nothing is ever activated, focused or switched on the user's screen (opt in with `active:true` for a page that must be visible). With the default real-browser routing the group lives in the user's own window but new tabs stay backgrounded; taking over one of their existing tabs still requires an on-page Allow/Deny banner (60s, default deny) with an optional `expect_title`/`expect_url` identity check (`CLAIM_DRIFT` on mismatch). A dedicated `browser.launch` workspace keeps even the group in a separate minimized window. Tabs marked `deliverable`/`handoff` (`tab.mark`, with a ✅/⏸ favicon badge) **survive `session.stop`** in a 📌 CUA group; everything unmarked closes.
 - **Shield on controlled tabs**: a glowing colour edge that breathes in and out of the page + input blocking (clicks, keys, wheel, touch) with a one-click "Stop agent" interrupt. The edge is a white rim fading inward into a colour wash that cycles cyan → violet → pink → amber, so the page visibly reads as "an agent is driving this tab". Only controlled tabs glow; an idle or paused tab holds a steady edge, and a tab outside the session has no overlay at all. Input blocking also covers iframes (`content/frameblock.js` runs `all_frames`); the border is drawn in the top document only. Hidden automatically during screenshots and PDF renders. The blocking layer is a fixed full-viewport shadow host at the maximum z-index, so *the agent's own injected input crosses it only inside a pass window that has been confirmed frame-by-frame* — an unconfirmed pass aborts the action instead of having the veil swallow it silently.
 - **Security by default**: token-authenticated loopback WebSocket (extension dials out only — it never listens), restricted pages blocked at both ends of the URL pipeline, destructive actions require explicit `confirm:true`, results are redacted (passwords, tokens, cookies, sensitive URL params), every action lands in an in-memory audit ring whose sequence numbers survive service-worker restarts.
+- **Per-site consent gate**: a new host is `auto` by default, so the bridge is frictionless out of the box. Switch the default to `ask` to park on `approve/approve.html` / a notification / the popup / the side panel until the user picks `allow_once`, `allow_session` or `allow_always` (or denies, including `deny_always` = block list). Allow/block lists and the default are managed with `site.policy.*`; `localhost` / `127.0.0.1` / `[::1]` are auto-allowed for local dev. A block always wins over an allow, and an enterprise `browser-policy.json` can lock the whole policy (`POLICY_LOCKED`, `SITE_BLOCKED`).
+- **History is asked per request**: `history.list` never has an always-allow. Every call creates a `history_pending` request that must be approved in the popup / side panel / notification; denial fails with `HISTORY_CONSENT_DENIED`. Searching where the user has been is a different privacy class from driving a page.
+- **Annotations and a side panel**: `annotate.start` puts a point/area picker on the page — the user clicks an element or drags a box, optionally types a comment, and the result (selector, text, box, computed style, comment) is queued for `annotate.list` / `annotate.wait`. The side panel shows connection, pending site/history requests, allow/block rules, recent annotations, user context and the audit tail; right-click "Send selection / Send tab to CUA" pushes context into `context.list`.
+- **Read-only sandbox and schema extraction**: `sandbox.eval` runs in an isolated world with CDP `throwOnSideEffect:true` — any DOM/network/storage write fails as `SIDE_EFFECT_DENIED` instead of mutating the page. `extract.schema` maps a small JSON-schema subset (`{type:"array",items:{selector,properties}}`) onto list extraction; `assets.list` now also sees DOM-only assets (`srcset`, `poster`, icon/preload links, inline backgrounds), and `assets.bundle` can take an explicit `urls` list.
+- **Tab groups are optional**: `session.start {"group":"auto"|"always"|"never"}` — `always` preserves the old "one ⏳ CUA group per session", `auto` groups only CUA-created tabs, `never` drives tabs without touching the user's group layout. Claimed user tabs are only moved when the mode is `always`.
 - **Durable audit trail**: the daemon drains every connected slot's ring into `%LOCALAPPDATA%\cua\audit\<date>.jsonl` every 30 s (incremental by `seq`, so reconnects catch up and a service-worker restart resumes from the new cursor). History now survives browser restarts; `audit_persist: false` in `browser.json` turns it off.
 - **For the human watching**: `cua browser audit.tail '{"since_seq":N}'` reads the audit ring incrementally, `cua browser audit.stats` summarizes per-tool call counts/errors, and `cua browser request_help` / the page banner put a decision in front of the user when the agent needs one.
 - **Experimental human mode** (default off): bezier mouse paths with jitter and dwell, per-key typing cadence with occasional typo+backspace, chunked scrolling.
@@ -42,7 +47,11 @@ CUA Browser extension (browser/extension, MV3 service worker)
   ├─ lib/tools.js + lib/tools-*.js — the tool registry (via lib/tools-extra.js)
   ├─ content scripts — shield (top frame only), bridge + site-rule engine (all frames),
   │                    frame input blocker (all frames), foreign-frame monitor,
-  │                    agent cursor overlay + favicon tab badge (top frame)
+  │                    agent cursor overlay + favicon tab badge (top frame),
+  │                    annotate.js — point/area picker (top frame)
+  ├─ popup/ — status, site consent, allow/block lists, secure credentials
+  ├─ sidepanel/ — persistent approvals, annotations, context and audit tail
+  ├─ approve/ — full-page site-consent fallback opened in a parked tab
   ├─ content/site-rules.json — packaged extraction rules (user overrides in storage.local)
   └─ offscreen document — clipboard
 ```
@@ -54,7 +63,7 @@ The live catalog is `cua browser list`; it is the authoritative list for the run
 See [INSTALL.md](INSTALL.md). Summary:
 
 1. `cua browser install` — writes the extension copy under the cua data root and registers the native-messaging host (`com.cua.browser`) for **Edge / Chrome / Brave / Opera / Vivaldi** (HKCU; one manifest lists both the checkout and installed-copy origins).
-2. Load that folder as an unpacked extension (`edge://extensions` or `chrome://extensions` → Developer mode → Load unpacked).
+2. Load that folder as an unpacked extension once in each browser profile you want CUA in (`edge://extensions`, `chrome://extensions`, `brave://extensions`, `opera://extensions`, `vivaldi://extensions` → Developer mode → Load unpacked).
 3. Run `cua browser status` — it starts the daemon if needed.
 4. Verify: `cua browser status` → `"extension": true` **and** `"extension_build"` equal to the `BUILD` constant in `browser/extension/lib/config.js`. `extension: true` alone only proves *something* is connected — `extension_build` is what proves it is *this* code. If the key is missing entirely, the extension was never reloaded; if the value is a stale string, it is running older code. A daemon that has been up for two days quietly runs two-days-old code.
 
@@ -85,6 +94,16 @@ cua browser request_help '{"reason":"login","message":"Sign in, then tell me to 
 
 # secure credential channel (values are typed by the user into the popup)
 cua browser secret.request '{"fields":[{"ref":"@e7","label":"Password","type":"password"}]}'
+
+# site consent, annotations and the read-only sandbox
+cua browser site.policy.get                       # default / allow / block / pending / managed
+cua browser site.policy.set '{"host":"example.com","decision":"allow_always","confirm":true}'
+cua browser site.policy.set '{"default":"auto","confirm":true}'   # allow all new hosts (already default)
+cua browser annotate.start '{"mode":"element"}'   # user picks an element on the page
+cua browser annotate.wait '{"timeout_ms":60000}'
+cua browser sandbox.eval '{"expression":"document.title"}'   # write attempt → SIDE_EFFECT_DENIED
+cua browser extract.schema '{"schema":{"type":"array","items":{"selector":".row","properties":{"name":{"selector":".name"},"href":{"selector":"a","read":"href"}}}}}'
+cua browser session.start '{"group":"never"}'     # auto | always | never
 
 # multiple browser slots and semantic locators
 cua browser browsers                              # connected browser slots
@@ -192,7 +211,7 @@ cua browser --browser scratch browser.close '{"dry_run":true}'   # list windows,
 
 `browser.close` closes every normal window of **that browser slot** after its reply has been sent, so the daemon can still report the request before the extension disappears. It is meant for `browser.launch` / auto-spawned workspaces; a slot without the workspace flag (the user's real browser) is refused unless you also pass `"allow_user_browser":true`. The profile directory stays on disk, so its cookies and logins survive for the next launch. Because the reply is sent before the windows close, verify the outcome with `cua browser browsers` / `cua browser status`: a blocking `beforeunload` dialog or a browser kept alive in background mode can keep the slot connected.
 
-## Tools (181)
+## Tools (196)
 
 Grouped exactly as the registry's `category` field groups them. `\*` = `sensitive: true`, i.e. `confirm:true` required.
 
@@ -208,8 +227,11 @@ Grouped exactly as the registry's `category` field groups them. `\*` = `sensitiv
 - **emulation (2)**: emulate · emulate.reset
 - **clipboard (3)**: clipboard.read\* · clipboard.write · clipboard.write_image
 - **orchestration (2)**: batch · pipeline.run
+- **human-in-the-loop**: site.policy.get · site.policy.list · site.policy.set\* · site.policy.remove\* · managed.policy · context.list · context.take · annotate.start · annotate.list · annotate.wait · annotate.clear · annotate.stop · sandbox.eval · extract.schema
 
-**Gated (`confirm:true`) — the 19 sensitive tools**: `browser.close`, `evaluate` (MAIN world), `cdp.call` (write class), `clipboard.read`, `webmcp.invoke`, `ext.call`, `human.set`, `secret.set`, `site.rules.add`, `site.rules.remove`, `site.rules.clear`, `dev.reload`, `dev.focus`, `dev.clear_cookies`, `window.raise`, `tab.gc`, `tab.close_cua`, `cookie.export`, `cookie.import`. Two gates are orthogonal to this list and still apply per action: a dangerous/paid label (delete/pay/transfer…) needs `confirm:true` even on `click`, and `secret.set` additionally warns that the *value you pass* enters the conversation transcript — which is exactly why the popup's `secret.request` channel is the better route.
+\* `site.policy.set` / `site.policy.remove` require `confirm:true` and refuse when the managed policy locks `site_policy`.
+
+**Gated (`confirm:true`) — the 21 sensitive tools**: `browser.close`, `evaluate` (MAIN world), `cdp.call` (write class), `clipboard.read`, `webmcp.invoke`, `ext.call`, `human.set`, `secret.set`, `site.rules.add`, `site.rules.remove`, `site.rules.clear`, `site.policy.set`, `site.policy.remove`, `dev.reload`, `dev.focus`, `dev.clear_cookies`, `window.raise`, `tab.gc`, `tab.close_cua`, `cookie.export`, `cookie.import`. Two gates are orthogonal to this list and still apply per action: a dangerous/paid label (delete/pay/transfer…) needs `confirm:true` even on `click`, and `secret.set` additionally warns that the *value you pass* enters the conversation transcript — which is exactly why the popup's `secret.request` channel is the better route. `history.list` is not on this list because its gate is a mandatory per-request prompt, not a flag the model can type.
 
 **Policy strict tier** (`policy.set {"strict":true}` / popup 「高级 · 安全开关」, default OFF; turning it ON needs `confirm:true` itself): while strict is on, the risk-class tools — `challenge.solve` (captcha), `download.clean` / `tab.close_cua` (delete), `secret.set` / `clipboard.read` / `history.list` (transmit), `cdp.call` / `evaluate` (raw_cdp) — refuse with `NEEDS_CONFIRM` (`data.risk` names the class) unless the same call carries `confirm:true`. `policy.get` reports `{strict, risk_classes}`. `secret.request` is deliberately not on this list: its gate is the popup itself (the user submits or cancels the 「安全凭据」 form), not a flag the model can type.
 
@@ -224,6 +246,35 @@ Secret values live in the daemon's local vault and are referenced by name only (
 The vault file is `%USERPROFILE%\.cua\secrets.json` — plaintext JSON, readable only by your Windows user (per-user ACL; keep the disk encrypted). `{"name": "value"}` is an unbound entry; `{"name": {"value": "…", "origins": ["github.com"]}}` binds it. `secret_origin_mode` in `%LOCALAPPDATA%\cua\browser.json` is `"off"` by default; `"strict"` refuses any fill whose page host does not match the binding (unbound secrets are refused everywhere). `CUA_SECRETS_FILE` overrides the path for tests and isolated sessions.
 
 OTP / one-time-code / CAPTCHA / CVV / CVC / card numbers / private keys are refused in every mode, and so are fields whose name contains `secret`. **The one exception is `secret.request`**: the agent only describes the fields (`ref:"@eN"`, `label`, `type:"username"|"password"|"otp"|"text"` — the type enum is closed, so it cannot even declare a card/CVV field), and the **user** types the values into the popup's 「安全凭据」 panel; the extension fills them and the values exist in memory only — never the conversation, the audit (metadata `{fields, origin, decision}` only), `chrome.storage` (the pending-request list in `storage.session` carries metadata, no values), or the daemon. OTP/验证码 is allowed on that channel and only that channel, because it is the user's own hand typing; CVV/CVC/card numbers/private keys are refused on every channel including it. Every vault fill is audited as `{vault_entry, origin, field_role, mode, decision}`; the value itself is never recorded — and a `secret.request` fill is audited as `{action:'secret.request', fields:[{id,label,type}], origin, decision}` with no value.
+
+## Site consent, annotations and managed policy
+
+The gate is enforced inside `lib/protocol.js` before most tools run, and again inside `tab.create`, `navigate` and `tab.claim` where the target URL is only known after the call starts. `SITE_GATE_SKIP` keeps the gate itself, status, policy, context, annotations and session bookkeeping reachable without consent.
+
+**Policy state.** `site.policy.get` returns `{policy:{default,allow,block}, source:"local"|"managed", managed, pending, grants, denials}`. Storage keys: `cua_site_policy` (local default + allow/block), `cua_site_grants` / `cua_site_denials` (session), `cua_site_pending` (requests waiting for a human). Decisions are `allow_once`, `allow_session`, `allow_always`, `deny_once`, `deny_session`, `deny_always` — `deny_always` writes the block list. `site.policy.set` requires `confirm:true`; `site.policy.remove` clears one host or the whole local policy; `managed.policy` reads the daemon's file. Block wins over allow.
+
+**Where the human sees it.** A pending request is pushed to the popup (`#sitePending`) and the side panel, and a `chrome.notifications` prompt is created with quick allow-once / deny-once buttons. `tab.create` additionally parks its blank tab on `approve/approve.html`, so a background tab still has a visible approval page when the user gets to it. If no human answers within 60 s the request fails with `SITE_APPROVAL_DENIED` (never a silent allow).
+
+**Managed file.** The daemon reads `%PROGRAMDATA%\cua\browser-policy.json` (or `CUA_BROWSER_POLICY`, or `/etc/cua/browser-policy.json` on Unix) on every `policy.managed` call:
+
+```json
+{
+  "lock": ["site_policy", "raw_cdp", "tunnel"],
+  "site_policy": { "default": "deny", "allow": ["intranet.example"], "block": ["*.social"] },
+  "raw_cdp": false,
+  "tunnel": false,
+  "secret_request": true,
+  "downloads": true
+}
+```
+
+`lock` makes the matching local control read-only (`POLICY_LOCKED`); `site_policy` overrides the local default/list; `raw_cdp:false` refuses the full-CDP tier even when the popup switch is on (`CDP_MANAGED_DENIED`); `tunnel:false` refuses `tunnel.start` (`TUNNEL_MANAGED_DENIED`); `secret_request:false` refuses the popup credential form (`SECRET_MANAGED_DENIED`); `downloads:false` refuses the `download` tool (`DOWNLOADS_MANAGED_DENIED`). A missing or invalid file returns `{source:"none"|"error"}` and does not silently allow or deny anything.
+
+**Annotations.** `annotate.start {mode:"element"|"area"}` injects `content/annotate.js` if needed, shows a crosshair/selection overlay, and returns as soon as the picker is armed (`annotate.wait` blocks for the record). The record includes `{id,url,title,mode,selector,tag,text,box,computed_style,comment,area,created_at}`; `annotate.list` drains or peeks (`clear:false`), `annotate.wait` long-polls, `annotate.clear` empties the queue, `annotate.stop` cancels the picker. Right-click "Send selection to CUA" uses the same channel and lands in `context.list` / `context.take`.
+
+**Side panel.** `sidepanel/sidepanel.html` polls `CUA_POPUP_STATE` every 2 s and reacts to `CUA_SITE_APPROVAL_NEEDED`, `CUA_SITE_PENDING_CHANGED`, `CUA_HISTORY_CONSENT_NEEDED`, `CUA_ANNOTATIONS_CHANGED` and `CUA_CONTEXT_CHANGED`. It is the always-visible surface when the popup is closed.
+
+**Read-only JS.** `sandbox.eval {expression, timeout_ms?}` attaches the page target, calls `Page.createIsolatedWorld`, then `Runtime.evaluate` with `returnByValue:true`, `awaitPromise:false`, `throwOnSideEffect:true`; a side effect fails as `SIDE_EFFECT_DENIED`, any other exception as `EVAL_ERROR`. It does not need `confirm:true` because the browser enforces read-only; use `evaluate` for page-privileged code.
 
 ## Input delivery
 
@@ -306,6 +357,11 @@ User overrides are merged **ahead of** the built-ins and win on the same `id`. T
 | Agent cursor overlay | popup — `chrome.storage.local` key `cua_cursor_enabled` | on |
 | Site rules | `content/site-rules.json` + `chrome.storage.local` key `cuaSiteRules` | 6 built-ins |
 | Extension build stamp | `browser/extension/lib/config.js` `BUILD` → sent in the WS `hello` → surfaced as `extension_build` by `cua browser status` / `/health` | code constant |
+| Site consent | `chrome.storage.local` `cua_site_policy` + `chrome.storage.session` `cua_site_grants` / `cua_site_denials` / `cua_site_pending` | default `auto`; localhost auto-allowed |
+| Managed policy | `%PROGRAMDATA%\cua\browser-policy.json`, `CUA_BROWSER_POLICY`, or `/etc/cua/browser-policy.json` | absent (`source:"none"`) |
+| Annotations | `chrome.storage.session` `cua_annotations`; content script `content/annotate.js` | empty |
+| User context | `chrome.storage.session` `cua_context` (right-click send selection/tab) | empty |
+| Tab group mode | `session.start {"group":"auto"\|"always"\|"never"}` | `auto` (legacy sessions restore their mode) |
 | Audit ring | `audit.tail` / `audit.list` / `audit.stats` tools — in-memory, 500 entries, `seq` mirrored into `chrome.storage.session` | ring of 500 |
 
 `cua browser` entry points: `cua browser status` (daemon + extension health, auto-starts the daemon), `cua browser list` (tool catalog), `cua browser browsers` (connected slots), `cua browser install` (extension copy + native-messaging registration), `cua browser stop`, and `cua browser <tool> '<json>'` for everything else. `cua browser serve --port <n> --token <t>` is what the CLI spawns detached as the daemon — you rarely call it yourself. For agent runs, `cua --brief browser ...` prints one compact JSON line; `cua --brief browser list` keeps only tool names/categories/sensitive flags. Full output is unchanged without the flag.
@@ -373,11 +429,13 @@ Frames: `FRAME_UNSUPPORTED` (this build has no input channel into that frame —
 
 Input delivery: `INPUT_NOT_DELIVERED` — the door was open and the input still cannot be reported as a success. **Two origins, told apart by `data.stage`** · *`stage:"pre-dispatch"`*: the target document's own `visibilityState` is not `"visible"` (window minimized or covered by another window — `tab.select` cannot change that), so **nothing was dispatched** (`dispatched:false`, `events_on_wire:0`) and the call failed in well under a second instead of waiting out the 7 s proof budget on a hidden queue that never drains; the message gives the only three real exits — ① the user raises that window (no tool can), ② `tab.create {"url":…,"active":true}` / `tab.select` (**an occluded window stays `hidden` through `tab.select`** — the answer says so), ③ the `@d`-ref bridge path, labelled `isTrusted:false` and **not** semantically equivalent to real input · *no `stage`, `waited_ms≈7000`*: the events did go out, the document's delivery ring recorded none of them (`records_seen` / `missing_events` / `veil_at_read` are in `data`); a press/release/key is **never** auto-repeated, so do not blind-retry — decide whether a repeat is safe, or take exit ①/②/③ above. A document whose visibility cannot be read is neither waved through nor refused on that guess: it keeps the dispatch + full proof-budget route.
 
-Secrets: `SECRET_UNKNOWN` (name not in the vault; the message names the entry, never a value) · `SECRET_ORIGIN_DENIED` (a host binding exists and this page does not match it) · `SECRET_UNRESOLVED` (a `{{secret:…}}` reached execution unresolved — hard stop) · `NOT_PASSWORD_FIELD` (use `fill` for a non-password field) · `BAD_SECRET_NAME` · `SECRET_FETCH_TIMEOUT` · `DAEMON_NOT_CONNECTED` · `SECRET_REQ_BUSY` (a `secret.request` is already pending on that tab) · `SECRET_REQ_TIMEOUT` (nobody filled the popup's secure form before the deadline — default 120s, cap 180s)
+Secrets: `SECRET_UNKNOWN` (name not in the vault; the message names the entry, never a value) · `SECRET_ORIGIN_DENIED` (a host binding exists and this page does not match it) · `SECRET_UNRESOLVED` (a `{{secret:…}}` reached execution unresolved — hard stop) · `NOT_PASSWORD_FIELD` (use `fill` for a non-password field) · `BAD_SECRET_NAME` · `SECRET_FETCH_TIMEOUT` · `DAEMON_NOT_CONNECTED` · `SECRET_REQ_BUSY` (a `secret.request` is already pending on that tab) · `SECRET_REQ_TIMEOUT` (nobody filled the popup's secure form before the deadline — default 120s, cap 180s) · `SECRET_MANAGED_DENIED` (`secret_request:false` in the managed policy)
+
+Site consent / policy: `SITE_APPROVAL_DENIED` (with default `ask`, the 60 s per-host prompt got no answer) · `SITE_BLOCKED` (block list, or default `deny`; block wins over allow) · `POLICY_LOCKED` (managed `lock` includes the control being changed) · `HISTORY_CONSENT_DENIED` (the user did not approve this one `history.list`) · `CDP_MANAGED_DENIED` / `TUNNEL_MANAGED_DENIED` (managed `raw_cdp:false` / `tunnel:false`) · `ANNOTATE_TIMEOUT` · `SIDE_EFFECT_DENIED` (`sandbox.eval` tried to write)
 
 Replay: `MATCH_NOT_FOUND` (carries the 3 closest candidates + `start_at` advice) · `VAR_UNKNOWN` (names the var only) · `TRACE_EMPTY` · `TRACE_FORMAT` · `TOO_MANY_STEPS` (>500 — chunk with `start_at`/`max_steps`) · `TRACE_TOO_LARGE` (>1MB session storage)
 
-Downloads / files: `DOWNLOAD_PENDING` (still transferring; `data` carries `{state, bytes_received, total_bytes}`) · `NOT_FOUND` · `BAD_PARAMS`
+Downloads / files: `DOWNLOAD_PENDING` (still transferring; `data` carries `{state, bytes_received, total_bytes}`) · `NOT_FOUND` · `BAD_PARAMS` · `DOWNLOADS_MANAGED_DENIED` (`downloads:false` in the managed policy)
 
 Capture: `SCREENCAST_BUSY` (another holder owns the tab's single cast slot; message names the owner) · `NO_SCREENCAST` · `CAPTURE_STALE` · `CAPTURE_GONE`
 

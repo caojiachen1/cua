@@ -38,7 +38,7 @@ namespace CuaSessionHost
         // read as a moving object instead of teleporting between targets.
         private static readonly byte[] TrailAlpha = { 104, 68, 40, 18 };
         // CUA_CURSOR_STYLE=classic keeps the archived white arrow as a fallback.
-        // The default is the agent-style blue-to-white arrow.
+        // The default is the agent cursor.
         private static readonly bool UseClassicCursor = string.Equals(
             Environment.GetEnvironmentVariable("CUA_CURSOR_STYLE"),
             "classic", StringComparison.OrdinalIgnoreCase);
@@ -348,32 +348,31 @@ namespace CuaSessionHost
         {
             if (!UseClassicCursor)
             {
-                try { return DrawagentArrow(size, scale); }
+                try { return DrawAgentArrow(size, scale); }
                 catch { /* archived fallback below */ }
             }
             return DrawClassicCursor(size, scale);
         }
 
         // Cursor sheet shipped with the runtime. Keeping the original PNG
-        // original PNG (instead of approximating it with a path) preserves the
-        // rounded triangular silhouette and the blue-to-white gradient.
-        private static Bitmap _agentSource;
+        // preserves the rounded silhouette and the blue-to-white gradient.
+        private static Bitmap _cursorSource;
 
-        private static Bitmap agentSource()
+        private static Bitmap CursorSource()
         {
-            if (_agentSource == null)
+            if (_cursorSource == null)
             {
                 using (var stream = typeof(CursorOverlay).Assembly.GetManifestResourceStream(
                     "CuaSessionHost.cursor-blue-white.png"))
                 {
                     if (stream == null) throw new InvalidOperationException("cursor asset missing");
-                    _agentSource = new Bitmap(stream);
+                    _cursorSource = new Bitmap(stream);
                 }
             }
-            return _agentSource;
+            return _cursorSource;
         }
 
-        private static Bitmap DrawagentArrow(Size size, float scale)
+        private static Bitmap DrawAgentArrow(Size size, float scale)
         {
             var bmp = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppArgb);
             using (var g = Graphics.FromImage(bmp))
@@ -382,13 +381,12 @@ namespace CuaSessionHost
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 g.PixelOffsetMode = PixelOffsetMode.HighQuality;
                 g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                g.DrawImage(agentSource(), new Rectangle(0, 0, size.Width, size.Height));
+                g.DrawImage(CursorSource(), new Rectangle(0, 0, size.Width, size.Height));
             }
             return bmp;
         }
 
         // Archived classic cursor: kept as the fallback.
-        // reference for the silhouette. Do not delete.
         private static Bitmap DrawClassicCursor(Size size, float scale)
         {
             var bmp = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppArgb);

@@ -1,4 +1,4 @@
-//! agent-style one-line control pill for the main-session overlay.
+//! Agent-style one-line control pill for the main-session overlay.
 //!
 //! The visual follows `browser/extension/content/shield.js` (`.pill`, `.dot`,
 //! `.stop`, `.resume`) and the child-session `TipWindow.cs`: a black capsule

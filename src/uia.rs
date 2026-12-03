@@ -2177,7 +2177,7 @@ pub fn get_range_element(hwnd: HWND, rid: &[i32]) -> Result<serde_json::Value> {
     }))
 }
 
-/// Local grounding (editor desktop/grounding analog, on-device instead of cloud):
+/// Local grounding (on-device, no cloud dependency):
 /// resolve a text query to element indices + screen coordinates.
 pub struct Grounding {
     pub tree: Tree,

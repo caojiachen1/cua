@@ -13,6 +13,8 @@ import { register as registerLocator } from './tools-locator.js';
 import { register as registerChallenge } from './tools-challenge.js';
 import { register as registerDev } from './tools-dev.js';
 import { register as registerLifecycle } from './tools-lifecycle.js';
+import { register as registerSitePolicy } from './tools-site-policy.js';
+import { register as registerAnnotate } from './tools-annotate.js';
 
 export function registerExtras(dispatcher) {
   registerQuick(dispatcher);
@@ -26,4 +28,8 @@ export function registerExtras(dispatcher) {
   registerChallenge(dispatcher);
   registerDev(dispatcher);
   registerLifecycle(dispatcher);
+  // Must stay last: policy.get is intentionally superseded with the managed
+  // policy view, and annotation tools depend on the content-script channel.
+  registerSitePolicy(dispatcher);
+  registerAnnotate(dispatcher);
 }

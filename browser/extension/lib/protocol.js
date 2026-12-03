@@ -3,6 +3,50 @@
 
 import { err, DEFAULT_TOOL_TIMEOUT_MS } from './config.js';
 import { isStrict, RISK_CLASSES } from './policy.js';
+import { sessions } from './tabs.js';
+import { ensure as ensureSite } from './site-policy.js';
+
+// Site approval is enforced before every page-touching tool. Tools that create
+// or claim the tab / navigate it perform their own gate because they know the
+// target URL before the tab exists. Batch re-enters this dispatcher per step,
+// so it must not ask twice at the wrapper level.
+const SITE_GATE_SKIP = new Set([
+  'batch', 'session.start', 'session.stop', 'session.status',
+  'tab.create', 'tab.claim', 'tab.list', 'tab.close', 'tab.release',
+  'tab.mark', 'tab.select', 'tab.gc', 'navigate', 'go_back', 'go_forward',
+  'reload', 'policy.get', 'policy.set', 'browser.diagnostics', 'history.list',
+  'site.policy.get', 'site.policy.list', 'site.policy.set',
+  'site.policy.remove', 'managed.policy', 'context.list', 'context.take',
+  'human.set', 'human.get', 'status', 'browsers', 'list',
+]);
+
+// Tools that never read or mutate the active page must not pay a site prompt
+// just because a session tab happens to be focused. Page-touching tools are
+// everything left after these prefixes; `tab.create` / `navigate` / `tab.claim`
+// run their own gate because they know the target URL before the tab exists.
+const SITE_GATE_SKIP_PREFIXES = [
+  'site.', 'policy.', 'managed.', 'session.', 'secrets.', 'clipboard.',
+  'download.', 'audit.', 'browser.', 'tab.', 'history.', 'context.',
+  'cookie.', 'institution.', 'bot.', 'human.', 'request_help',
+  'video.status', 'video.stop', 'screencast.stop',
+  'challenge.status', 'challenge.wait', 'challenge.job', 'challenge.warmup',
+  'annotate.list', 'annotate.wait', 'annotate.clear', 'annotate.stop',
+];
+
+function skipSiteGate(name) {
+  if (SITE_GATE_SKIP.has(name)) return true;
+  return SITE_GATE_SKIP_PREFIXES.some((p) => (p.endsWith('.') ? name.startsWith(p) : name === p));
+}
+
+async function gateForSite(name, params) {
+  if (skipSiteGate(name)) return;
+  const tabId = params && params.tab_id != null ? params.tab_id : sessions.active()?.lastTabId;
+  if (tabId == null) return;
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  const url = String(tab?.url || '');
+  if (!/^https?:/i.test(url)) return;
+  await ensureSite(url, { tabId, reason: name });
+}
 
 export class Dispatcher {
   constructor() {
@@ -88,6 +132,9 @@ export class Dispatcher {
     const timeoutMs = entry.meta.timeoutMs || DEFAULT_TOOL_TIMEOUT_MS;
     const t0 = Date.now();
     try {
+      // Per-host consent gate (browser implementation). A denial is a normal tool error,
+      // not a timeout: the audit trail records site.decision before this throw.
+      await gateForSite(name, msg.params || {});
       const result = await withTimeout(
         entry.fn(msg.params || {}, { signal: ac.signal, requestId: msg.id }),
         timeoutMs,

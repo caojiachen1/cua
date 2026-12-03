@@ -6,7 +6,7 @@ using System.Runtime.InteropServices;
 namespace CuaSessionHost
 {
     /// <summary>
-    /// 头顶提示（设计 tipWindow / 浏览器 shield .pill 式）：alpha≈1 分层子窗口不可见
+    /// 头顶提示（浏览器 shield .pill 式）：alpha≈1 分层子窗口不可见
     /// 但占据 z-order 合成层——普通 Label 会被同父的 layered 窗口永远盖住
     /// （DWM 对 layered 兄弟恒定置顶），所以提示自己也必须是 layered 窗口。
     /// 视觉：胶囊形（黑 .88 底、白 .30 描边）、白点闪烁（1.2s）、白粗体文字。

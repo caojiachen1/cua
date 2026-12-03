@@ -427,7 +427,7 @@ export async function evaluateInFrame(tabId, p) {
     await oopif.ensure(tabId, pick.frameId);
     let contextId;
     if (world === 'isolated') {
-      // target 会话里的 Page.createIsolatedWorld 必填 frameId（e2e/integrate2 实测：
+      // target 会话里的 Page.createIsolatedWorld 必填 frameId（e2e/browser2 实测：
       // 漏传 → Invalid parameters BINDINGS mandatory field missing）。该 target
       // 自己的主 frame 就是 iframe 文档 —— Page.getFrameTree 取它的 id。
       const ft = await oopif.send(tabId, pick.frameId, 'Page.getFrameTree', {});

@@ -143,8 +143,8 @@ task benchmarks and machine-readable schemas.
 
 ```powershell
 cua mcp                                  # stdio MCP server (17 tools, each takes full:true)
-cua mcp --config --client desktop          # print a client snippet
-cua mcp --install --client desktop         # write the client config (backs up the file)
+cua mcp --config --client <name>          # print a client snippet
+cua mcp --install --client <name>         # write the client config (backs up the file)
 cua state --window W --since REV          # status:"no_change" when the tree is unchanged
 cua state --window W                      # status/revision; pass revision to actions
 cua verify --window W --json PREDICATE    # verified | failed | unknown + reason
@@ -424,7 +424,7 @@ just because a test finished; use `--fresh-profile` for a deliberate from-zero r
 `--delete-profile --confirm` only when the user asks to erase it.
 
 `--cdp` is opt-in and adds a dedicated DevTools endpoint on a random `127.0.0.1` port (no
-browser dependency). The launch receipt and `cua edge --status` report `cdp.port`,
+browser-automation dependency). The launch receipt and `cua edge --status` report `cdp.port`,
 `cdp.browser_ws`, the Edge version and the `/json/list` targets; the endpoint exists only while
 Edge runs and is never exposed to the LAN. CDP has no authentication: while it is open, any
 process running as the same Windows user can control this browser. Use it only on the CuaEdge
@@ -447,10 +447,19 @@ routes calls to it lives in `crates/browser-bridge/` and is **linked into the CL
 binary to install or spawn.
 
 `cua browser install` registers the native-messaging host (`com.cua.browser`) for Edge, Chrome,
-auto-pairs without a token ever leaving the machine. It does **not** copy the extension: the
-directory cua was installed into is the extension's home, so editing `browser/extension` takes
-effect on the next `cua browser reload`. (An existing `%LOCALAPPDATA%` copy is refreshed in
-place so profiles paired before this change keep working.)
+Brave, Opera and Vivaldi so the popup auto-pairs without a token ever leaving the machine. It
+does **not** copy the extension: the directory cua was installed into is the extension's home,
+so editing `browser/extension` takes effect on the next `cua browser reload`. (An existing
+`%LOCALAPPDATA%` copy is refreshed in place so profiles paired before this change keep working.)
+
+The extension now also carries the human-in-the-loop layer: a per-host consent gate with
+allow/block lists (`site.policy.*`, default `auto` = allow all new hosts; switch to `ask`
+for `SITE_APPROVAL_DENIED` if nobody answers), per-request history consent (no always-allow),
+page annotations (`annotate.*`) with a side panel and right-click "send to CUA", an optional
+tab-group mode (`session.start {"group":…}`), a read-only JS sandbox (`sandbox.eval`,
+`SIDE_EFFECT_DENIED` on writes), schema extraction (`extract.schema`), DOM asset discovery,
+and an enterprise `browser-policy.json` read by the daemon (`policy.managed`) that can lock
+site policy, raw CDP and the tunnel.
 
 
 ### Driving the profile through the extension (`cua edge --pair`)

@@ -23,6 +23,10 @@ import { redactUrl } from './lib/redact.js';
 import { oopif } from './lib/oopif.js';
 import { secReq } from './lib/secreq.js';
 import { clearSessionGrants, revokeOrigin } from './lib/cdp-gate.js';
+import * as siteGate from './lib/site-policy.js';
+import * as historyConsent from './lib/history-consent.js';
+import { recordAnnotation } from './lib/tools-annotate.js';
+import { pushContext } from './lib/tools-site-policy.js';
 
 async function loadConfig() {
   const st = await chrome.storage.local.get([
@@ -62,9 +66,95 @@ sessions.ready().then(() => tabRegistry.reconcile({ activeSessionId: sessions.ac
 const _sessionsStop = sessions.stop.bind(sessions);
 sessions.stop = async function (opts) {
   const r = await _sessionsStop(opts);
-  if (r && r.stopped) await clearSessionGrants().catch(() => {});
+  if (r && r.stopped) {
+    await clearSessionGrants().catch(() => {});
+    // Site grants/denials and pending prompts are session-scoped; history
+    // consent is per-request but a stop must not leave a modal waiting.
+    await siteGate.clearSession().catch(() => {});
+    historyConsent.clearSession();
+  }
   return r;
 };
+
+// ---- context menus / side panel (browser implementation: tab + selection mentions) ----
+function setupContextMenus() {
+  try {
+    if (!chrome.contextMenus) return;
+    chrome.contextMenus.removeAll(() => {
+      chrome.contextMenus.create({ id: 'cua-send-selection', title: '发送选中文本到 CUA', contexts: ['selection'] });
+      chrome.contextMenus.create({ id: 'cua-send-tab', title: '发送当前标签页到 CUA', contexts: ['page'] });
+      chrome.contextMenus.create({ id: 'cua-open-sidepanel', title: '打开 CUA 侧栏', contexts: ['page'] });
+    });
+  } catch {}
+}
+
+try {
+  chrome.runtime.onInstalled.addListener(setupContextMenus);
+  chrome.runtime.onStartup.addListener(setupContextMenus);
+  setupContextMenus();
+  if (chrome.sidePanel && chrome.sidePanel.setPanelBehavior) {
+    chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: false }).catch(() => {});
+  }
+} catch {}
+
+try {
+  if (chrome.contextMenus) {
+    chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+      try {
+        if (info.menuItemId === 'cua-send-selection') {
+          let r = null;
+          try {
+            r = await chrome.tabs.sendMessage(tab.id, { type: 'CUA_CAPTURE_SELECTION' });
+          } catch {
+            r = null;
+          }
+          await pushContext({
+            id: `ctx-${Date.now().toString(36)}`,
+            kind: 'selection',
+            text: r?.text || info.selectionText || '',
+            url: r?.url || tab.url || '',
+            title: r?.title || tab.title || '',
+            selector: r?.selector || null,
+            box: r?.box || null,
+            tab_id: tab.id,
+          });
+        } else if (info.menuItemId === 'cua-send-tab') {
+          await pushContext({
+            id: `ctx-${Date.now().toString(36)}`,
+            kind: 'tab',
+            text: '',
+            url: tab.url || '',
+            title: tab.title || '',
+            tab_id: tab.id,
+          });
+        }
+        if (info.menuItemId !== 'cua-open-sidepanel' && chrome.sidePanel && chrome.sidePanel.open) {
+          chrome.sidePanel.open({ tabId: tab.id }).catch(() => {});
+        } else if (info.menuItemId === 'cua-open-sidepanel' && chrome.sidePanel && chrome.sidePanel.open) {
+          chrome.sidePanel.open({ tabId: tab.id }).catch(() => {});
+        }
+      } catch {}
+    });
+  }
+} catch {}
+
+// Notification buttons: site approvals / history consent. Site IDs are
+// `cua-site-*`, history IDs `cua-history-*`; route by prefix.
+try {
+  if (chrome.notifications) {
+    chrome.notifications.onButtonClicked.addListener((id, idx) => {
+      if (String(id).startsWith('cua-site-')) {
+        siteGate.resolveByNotification(id, idx);
+      } else if (String(id).startsWith('cua-history-')) {
+        historyConsent.resolveByNotification(id, idx);
+      }
+    });
+    chrome.notifications.onClicked.addListener((id) => {
+      if (chrome.notifications.clear) chrome.notifications.clear(id).catch(() => {});
+      if (chrome.action && chrome.action.openPopup) chrome.action.openPopup().catch(() => {});
+    });
+  }
+} catch {}
 
 // audit.seq must be re-hydrated from chrome.storage.session BEFORE the daemon
 // link opens: a tool dispatched against the pre-hydrate zero would hand the
@@ -548,6 +638,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const wave = await chrome.storage.local.get([
           'cua_guard_mode', 'cua_cursor_enabled', 'cua_cdp_raw', 'cua_policy_strict', 'cua_cdp_origins',
         ]);
+        const site = await siteGate.snapshot().catch(() => ({ policy: { default: 'auto', allow: [], block: [] }, pending: [], grants: {}, denials: {} }));
+        const hist = historyConsent.snapshot();
+        const extra = await chrome.storage.session.get(['cua_annotations', 'cua_context']).catch(() => ({}));
         sendResponse({
           connected: link.status === 'connected',
           status: link.status,
@@ -569,6 +662,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           cdp_origins: wave.cua_cdp_origins && typeof wave.cua_cdp_origins === 'object' ? wave.cua_cdp_origins : {},
           sec_requests: secReq.listMeta(),
           audit_tail: audit.list(5),
+          site,
+          history_pending: hist.pending,
+          annotations: Array.isArray(extra.cua_annotations) ? extra.cua_annotations.slice(-10) : [],
+          context_items: Array.isArray(extra.cua_context) ? extra.cua_context.slice(-10) : [],
         });
         break;
       }
@@ -611,6 +708,27 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         ]);
         if (Object.keys(patch).some((k) => RESTART_KEYS.has(k))) await link.restart();
         sendResponse({ ok: true });
+        break;
+      }
+      case 'CUA_SITE_DECISION': {
+        const r = await siteGate.resolve(String(msg.id || ''), String(msg.decision || ''), msg.by || 'popup').catch((e) => ({ resolved: false, error: String(e?.message || e) }));
+        sendResponse({ ok: true, ...r });
+        break;
+      }
+      case 'CUA_SITE_POLICY_SET': {
+        const patch = msg.patch && typeof msg.patch === 'object' ? msg.patch : {};
+        const r = await siteGate.setPolicy(patch).then(() => siteGate.snapshot()).catch((e) => ({ error: String(e?.message || e), code: e?.code }));
+        sendResponse({ ok: !r?.error, ...r });
+        break;
+      }
+      case 'CUA_HISTORY_CONSENT': {
+        const accepted = historyConsent.resolve(String(msg.id || ''), msg.ok === true, msg.by || 'popup');
+        sendResponse({ ok: true, accepted });
+        break;
+      }
+      case 'CUA_ANNOTATE_RESULT': {
+        const entry = await recordAnnotation(msg.annotation, sender).catch(() => null);
+        sendResponse({ ok: !!entry, annotation_id: entry?.id || null });
         break;
       }
       case 'CUA_POPUP_SECREQ_SUBMIT': {

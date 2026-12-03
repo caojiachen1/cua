@@ -8,6 +8,7 @@
 import { err } from './config.js';
 import { shield } from './shield-ctl.js';
 import { audit } from './audit.js';
+import { getManagedPolicy } from './managed-policy.js';
 
 // 存储键（契约 §3 冻结；config.js 不归本次改动，键名就近定义）
 export const CDP_RAW_KEY = 'cua_cdp_raw'; // bool，默认 false
@@ -181,6 +182,12 @@ async function originOf(tabId) {
  * 抛出：defaultDenyErr() / CDP_METHOD_BLOCKED(带 reason) / CDP_ORIGIN_DENIED。
  */
 export async function gateFullCdpCall(tabId, method, defaultDenyErr) {
+  // Layer 0: an administrator file can hard-disable full CDP regardless of the
+  // local popup toggle. `raw_cdp:false` is a lock, not a default.
+  const managed = await getManagedPolicy();
+  if (managed.source === 'managed' && managed.policy && managed.policy.raw_cdp === false) {
+    throw err('CDP_MANAGED_DENIED', '原始 CDP 被管理员策略禁用（browser-policy.json 的 raw_cdp:false），本地开关不能放宽');
+  }
   // 层1：主开关。关 → 与现状完全一致（含错误文案）。
   if (!(await getRawEnabled())) throw defaultDenyErr();
   // 层3：方法黑名单（先于 origin —— 危险方法无论哪个网站都拒绝）。

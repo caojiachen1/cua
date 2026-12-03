@@ -2,7 +2,7 @@
 
 CUA Browser is part of cua, not a separate program: the bridge daemon is compiled into the CLI core `cua-core.exe` (source in `crates/browser-bridge`), the extension is plain JS in `browser/extension`, and the only entry point is `cua browser`. `cua.exe` is the small launcher shipped beside the core, so there is no Node runtime and no separate browser helper binary to keep in sync.
 
-Prerequisites: cua on `PATH` (see the repository's `install.ps1`), and Chrome or Edge v116+.
+Prerequisites: cua on `PATH` (see the repository's `install.ps1`), and a Chromium browser v116+ — Edge, Chrome, Brave, Opera or Vivaldi.
 
 Check that the CLI half is there before touching the browser:
 
@@ -18,16 +18,16 @@ cua browser install
 
 That one command copies the extension to `%LOCALAPPDATA%\cua\browser-ext`, records `extension_dir` in `%LOCALAPPDATA%\cua\browser.json`, registers the native-messaging host (`com.cua.browser`) under the per-user Edge, Chrome, Brave, Opera and Vivaldi registry hives (no admin needed), and prints the folder plus the next steps and the pairing token. Run it from the cua checkout (it looks for `browser/extension` next to the binary and up to three directories above it); if the sources live elsewhere, set `CUA_BROWSER_EXTENSION_DIR` first.
 
-Then load it:
+Then load it (once per browser profile you want CUA in):
 
-1. Open `edge://extensions` (or `chrome://extensions`).
+1. Open `edge://extensions`, `chrome://extensions`, `brave://extensions`, `opera://extensions` or `vivaldi://extensions`.
 2. Enable **Developer mode** (bottom-left on Edge, top-right on Chrome).
 3. Click **Load unpacked** and select the folder that contains `manifest.json` — `%LOCALAPPDATA%\cua\browser-ext` as printed by `cua browser install`, or the checkout copy `browser\extension`. **Either works**: both origins are registered in the native-messaging manifest.
 4. Pin "CUA Browser" from the extensions menu if you want the toolbar icon.
 
 After any edit to `lib/*`, `content/*`, `background.js` or `manifest.json`, press ↻ on the extension card — the service worker and the content scripts (`content/bridge.js` all frames, `content/frameblock.js` all frames, `content/shield.js` top frame only) restart with it. `content/site-rules.json` does **not** need this: see [Site rules](#5-site-rules-json-not-code).
 
-Then prove the reload actually took, rather than assuming it: `cua browser status` reports `extension_build`, which must equal the `BUILD` constant in `browser/extension/lib/config.js` (currently `2026.11.18-cua-browser.2`). A click that does nothing or a `SECRET_FETCH_TIMEOUT` is more often "the extension answering me is older than the code I just read" than a bug — and the other half is the daemon: **it keeps its code in memory too**, so a daemon started days ago runs days-old logic no matter how fresh your checkout is.
+Then prove the reload actually took, rather than assuming it: `cua browser status` reports `extension_build`, which must equal the `BUILD` constant in `browser/extension/lib/config.js` (currently `2026.12.03-cua-browser.4`). A click that does nothing or a `SECRET_FETCH_TIMEOUT` is more often "the extension answering me is older than the code I just read" than a bug — and the other half is the daemon: **it keeps its code in memory too**, so a daemon started days ago runs days-old logic no matter how fresh your checkout is.
 
 ## 2. Pair — no token copying
 
@@ -39,17 +39,19 @@ cua browser status           # auto-starts the daemon; expect "extension": true
 
 Manual fallback if the browser does not launch the native host: the popup shows the same token, and `extension_dir` / `port` / `token` live in `%LOCALAPPDATA%\cua\browser.json` (environment overrides: `CUA_BROWSER_EXTENSION_DIR`, `CUA_BROWSER_PORT`, `CUA_BROWSER_TOKEN`; `CUA_DATA_DIR` moves the whole data directory).
 
+If another local bridge already owns `8765`, do not kill it: set `"browser_port": 8766` in `%LOCALAPPDATA%\cua\config.json` (or set `CUA_BROWSER_PORT`), then rerun `cua browser install`. The installer now writes the same effective port into `%LOCALAPPDATA%\cua\browser.json`, so the native host answers with `8766` and the extension re-pairs instead of silently retrying the occupied port.
+
 **What happens on first use**: an agent call *without* a browser name (`cua browser snapshot`) targets the **real logged-in browser** — slot `default` by default. If that browser is not running, the daemon starts its **normal profile minimized** (no `--user-data-dir`, no `--load-extension`) and waits up to `user_browser_wait_ms` for this extension to reconnect, so the existing cookies and logins are used. It does **not** create an isolated profile for a nameless call. Use `cua browser browser.launch '{"name":"scratch"}'` for an isolated workspace, or `auto_workspace:true` to restore workspace-first routing. Routing keys in `%LOCALAPPDATA%\cua\browser.json`: `user_browser` (slot name), `auto_open_user_browser` (false disables the auto-start), `user_browser_wait_ms`, `user_browser_exe` (defaults to auto-detected Edge/Chrome); the workspace keys remain `agent_browser`, `auto_workspace` (now default `false`), `workspace_wait_ms`.
 
-To uninstall: delete `%LOCALAPPDATA%\cua\browser-ext`, remove the extension from the browser, and delete the native-messaging registry entries `cua browser install` wrote (`HKCU\Software\Microsoft\Edge\NativeMessagingHosts\` and `HKCU\Software\Google\Chrome\NativeMessagingHosts\` — the only two hives `cua browser install` writes).
+To uninstall: delete `%LOCALAPPDATA%\cua\browser-ext`, remove the extension from the browser, and delete the native-messaging registry entries `cua browser install` wrote (`HKCU\Software\Microsoft\Edge\NativeMessagingHosts\`, `HKCU\Software\Google\Chrome\NativeMessagingHosts\`, `HKCU\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\`, `HKCU\Software\Opera Software\NativeMessagingHosts\`, `HKCU\Software\Vivaldi\NativeMessagingHosts\`).
 
 ## 3. Verify
 
 ```bash
 cua browser status
-# expect: "daemon": true, "extension": true, "extension_build": "2026.11.18-cua-browser.2"
+# expect: "daemon": true, "extension": true, "extension_build": "2026.12.03-cua-browser.4"
 # same proof straight from the daemon, no CLI at all:
-curl -s http://127.0.0.1:8765/health   # → {"ok":true,"extension":true,"extension_build":"2026.11.18-cua-browser.2",...}
+curl -s http://127.0.0.1:8765/health   # → {"ok":true,"extension":true,"extension_build":"2026.12.03-cua-browser.4",...}
 ```
 
 To prove the extension really picked up the code you just edited (not *something* connected): `cua browser status` **or** `curl http://127.0.0.1:8765/health` (port from `CUA_BROWSER_PORT` / `%LOCALAPPDATA%\cua\browser.json`) must report `extension_build` **equal to the `BUILD` constant in `browser/extension/lib/config.js`**. `extension: true` on its own only proves *a socket is up*, never that it is *this* code. Only the **extension** needs the ↻ for an extension change; a daemon-side change (the Rust bridge) needs the daemon restarted — `cua browser stop`, then the next call starts the current `cua-core.exe` through the launcher.
@@ -62,11 +64,45 @@ If `extension_build` is **missing from the output**, nothing has completed the W
 
 ```bash
 cua browser session.start
-cua browser tab.create '{"url":"example.com"}'
+cua browser tab.create '{"url":"example.com"}'   # new hosts are allowed by default
 cua browser snapshot
 cua browser screenshot '{}' --out shot.png
 cua browser session.stop
 ```
+
+### Site consent (optional)
+
+A host that has never been decided is `auto`: `tab.create` proceeds without a prompt. To opt into human approval, set the default to `ask`; then `tab.create` parks the tab on `approve/approve.html`, and the popup, side panel and a notification all offer **本次 / 本会话 / 始终 / 拒绝 / 拉黑**. If nothing answers within 60 s the call fails with `SITE_APPROVAL_DENIED`; it never silently proceeds. `localhost`, `127.0.0.1` and `[::1]` are always auto-allowed for local previews.
+
+```bash
+cua browser site.policy.get
+cua browser site.policy.set '{"default":"auto","confirm":true}'          # allow all new hosts (default)
+cua browser site.policy.set '{"default":"ask","confirm":true}'           # opt into per-host prompts
+cua browser site.policy.set '{"host":"example.com","decision":"allow_always","confirm":true}'
+cua browser site.policy.set '{"host":"ads.example","decision":"deny_always","confirm":true}'  # block list
+cua browser site.policy.remove '{"host":"example.com","confirm":true}'
+```
+
+`history.list` is separate: every call needs its own approval (there is no always-allow), and denial is `HISTORY_CONSENT_DENIED`. The popup and side panel show both queues; the side panel is the surface that stays open while the popup is closed.
+
+`annotate.start` is the reverse direction — the user points at an element or drags a box, optionally types a comment, and the agent reads it with `annotate.wait` / `annotate.list`. The right-click menu "Send selection / Send tab to CUA" drops user context into `context.list`.
+
+### Managed (enterprise) policy
+
+The daemon reads `%PROGRAMDATA%\cua\browser-policy.json` (override with `CUA_BROWSER_POLICY`; Unix fallback `/etc/cua/browser-policy.json`). It is the only policy the extension cannot edit:
+
+```json
+{
+  "lock": ["site_policy", "raw_cdp", "tunnel"],
+  "site_policy": { "default": "deny", "allow": ["intranet.example"], "block": ["*.social"] },
+  "raw_cdp": false,
+  "tunnel": false,
+  "secret_request": true,
+  "downloads": true
+}
+```
+
+`lock` makes the local control read-only (`POLICY_LOCKED`); `site_policy` overrides the local default and lists (block still wins); `raw_cdp:false` refuses the full-CDP tier even when the popup switch is on (`CDP_MANAGED_DENIED`); `tunnel:false` refuses `tunnel.start` (`TUNNEL_MANAGED_DENIED`); `secret_request:false` refuses the credential form (`SECRET_MANAGED_DENIED`); `downloads:false` refuses the `download` tool (`DOWNLOADS_MANAGED_DENIED`). A missing/invalid file reports `source:"none"|"error"` and changes nothing. `cua browser diag.browsers` includes the same `policy` block.
 
 ## 5. Site rules: JSON, not code
 

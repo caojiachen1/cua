@@ -26,10 +26,7 @@ pub fn default_roots() -> Vec<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| std::env::var("HOME").ok().map(PathBuf::from))
         .unwrap_or_default();
-    vec![
-        home.join(".agents").join("skills"),
-        home.join(".cursor").join("skills"),
-    ]
+    vec![home.join(".agents").join("skills")]
 }
 
 fn marker_path(dir: &Path) -> PathBuf {

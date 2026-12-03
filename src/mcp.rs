@@ -353,7 +353,7 @@ fn tool(name: &str, description: &str, mut input_schema: Value) -> Value {
     json!({"name": name, "description": description, "inputSchema": input_schema})
 }
 
-/// Register this executable in a client's MCP config. `path` overrides the
+/// Register this executable in an MCP client config. `path` overrides the
 /// default location, which also makes the merge testable without touching the
 /// user's real client files.
 pub fn install_client(client: &str, path: Option<&str>) -> Result<Value, String> {
@@ -447,7 +447,6 @@ fn default_client_path(client: &str) -> Result<std::path::PathBuf, String> {
     match client {
         "desktop" | "json" => Ok(home.join(".cua").join("mcp.json")),
         "agent" | "toml" => Ok(home.join(".cua").join("mcp.toml")),
-        "cursor" => Ok(home.join(".cursor").join("mcp.json")),
         other => Err(format!(
             "unknown client profile \"{other}\"; use desktop or agent (or pass --path)"
         )),

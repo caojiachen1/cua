@@ -1,6 +1,6 @@
 // sandbox.rs — hidden-desktop executor (true background control).
-// Complements desktop/editor/editor (all foreground-required): apps live on an invisible
-// Win32 desktop; SendInput/UIA/PrintWindow run on a thread attached to that desktop.
+// Apps live on an invisible Win32 desktop; SendInput/UIA/PrintWindow run on a
+// thread attached to that desktop, so the foreground session stays usable.
 use anyhow::{anyhow, bail, Result};
 use serde_json::json;
 use windows::Win32::Foundation::{GENERIC_ALL, HWND};

@@ -774,7 +774,7 @@ fn prune_observations_in(dir: &std::path::Path, keep: usize) {
     }
 }
 
-// ---------------- safety (desktop no-negotiables + confirmation levels) ----------------
+// ---------------- safety (no-negotiables + confirmation levels) ----------------
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
@@ -790,7 +790,7 @@ pub struct SafetyConfig {
 
 impl Default for SafetyConfig {
     fn default() -> Self {
-        // desktop-style no-negotiables (Windows) + editor coordinate guard
+        // no-negotiables (Windows) + coordinate guard
         SafetyConfig {
             deny_processes: [
                 "cmd",
@@ -973,7 +973,7 @@ pub fn denied_token(cfg: &SafetyConfig, raw: &str) -> Option<String> {
         .cloned()
 }
 
-/// desktop no-negotiables: refuse automation of terminals / password managers / security settings.
+/// no-negotiables: refuse automation of terminals / password managers / security settings.
 pub fn check_target_allowed(cfg: &SafetyConfig, pid: u32, hwnd: isize) -> Result<(), String> {
     if cfg.full_mode {
         return Ok(());

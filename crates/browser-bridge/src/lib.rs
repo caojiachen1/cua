@@ -599,16 +599,25 @@ fn daemon_method(state: &Arc<AppState>, sink: &Sink, msg: &Value, method: &str) 
             state.send_agent(sink, &json!({"id": id, "result": diag_browsers_result(state)}));
             true
         }
-        "tunnel.start" => match tunnel::start(state, msg.get("params").unwrap_or(&Value::Null)) {
-            Ok(result) => {
-                state.send_agent(sink, &json!({"id": id, "result": result}));
-                true
+        "tunnel.start" => {
+            let mp = managed_policy();
+            let disabled = mp.get("source").and_then(|v| v.as_str()) == Some("managed")
+                && mp.pointer("/policy/tunnel").and_then(|v| v.as_bool()) == Some(false);
+            if disabled {
+                state.send_agent(sink, &json!({"id": id, "error": {"code": "TUNNEL_MANAGED_DENIED", "message": "tunnel is disabled by browser-policy.json (tunnel:false)"}}));
+                return true;
             }
-            Err(error) => {
-                state.send_agent(sink, &json!({"id": id, "error": error}));
-                true
+            match tunnel::start(state, msg.get("params").unwrap_or(&Value::Null)) {
+                Ok(result) => {
+                    state.send_agent(sink, &json!({"id": id, "result": result}));
+                    true
+                }
+                Err(error) => {
+                    state.send_agent(sink, &json!({"id": id, "error": error}));
+                    true
+                }
             }
-        },
+        }
         "tunnel.stop" => {
             state.send_agent(sink, &json!({"id": id, "result": tunnel::stop()}));
             true
@@ -654,8 +663,8 @@ const DIAG_FAMILIES: &[FamilyDiag] = &[
             ("PF", &["Microsoft", "Edge", "Application", "msedge.exe"]),
         ],
         user_data: ("LOCALAPPDATA", &["Microsoft", "Edge", "User Data"]),
-        nm_manifest: ("APPDATA", &["Microsoft", "Edge", "NativeMessagingHosts", "com.cua.bridge.json"]),
-        reg_key: r"HKCU\Software\Microsoft\Edge\NativeMessagingHosts\com.cua.bridge",
+        nm_manifest: ("APPDATA", &["Microsoft", "Edge", "NativeMessagingHosts", "com.cua.browser.json"]),
+        reg_key: r"HKCU\Software\Microsoft\Edge\NativeMessagingHosts\com.cua.browser",
     },
     FamilyDiag {
         family: "chrome",
@@ -668,8 +677,8 @@ const DIAG_FAMILIES: &[FamilyDiag] = &[
             ("LOCALAPPDATA", &["Google", "Chrome", "Application", "chrome.exe"]), // per-user install
         ],
         user_data: ("LOCALAPPDATA", &["Google", "Chrome", "User Data"]),
-        nm_manifest: ("APPDATA", &["Google", "Chrome", "NativeMessagingHosts", "com.cua.bridge.json"]),
-        reg_key: r"HKCU\Software\Google\Chrome\NativeMessagingHosts\com.cua.bridge",
+        nm_manifest: ("APPDATA", &["Google", "Chrome", "NativeMessagingHosts", "com.cua.browser.json"]),
+        reg_key: r"HKCU\Software\Google\Chrome\NativeMessagingHosts\com.cua.browser",
     },
     FamilyDiag {
         family: "brave",
@@ -682,8 +691,8 @@ const DIAG_FAMILIES: &[FamilyDiag] = &[
             ("LOCALAPPDATA", &["BraveSoftware", "Brave-Browser", "Application", "brave.exe"]),
         ],
         user_data: ("LOCALAPPDATA", &["BraveSoftware", "Brave-Browser", "User Data"]),
-        nm_manifest: ("APPDATA", &["BraveSoftware", "Brave-Browser", "NativeMessagingHosts", "com.cua.bridge.json"]),
-        reg_key: r"HKCU\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.cua.bridge",
+        nm_manifest: ("APPDATA", &["BraveSoftware", "Brave-Browser", "NativeMessagingHosts", "com.cua.browser.json"]),
+        reg_key: r"HKCU\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.cua.browser",
     },
     FamilyDiag {
         family: "opera",
@@ -696,8 +705,8 @@ const DIAG_FAMILIES: &[FamilyDiag] = &[
             ("PF", &["Opera", "opera.exe"]),
         ],
         user_data: ("APPDATA", &["Opera Software"]),
-        nm_manifest: ("APPDATA", &["Opera Software", "NativeMessagingHosts", "com.cua.bridge.json"]),
-        reg_key: r"HKCU\Software\Opera Software\NativeMessagingHosts\com.cua.bridge",
+        nm_manifest: ("APPDATA", &["Opera Software", "NativeMessagingHosts", "com.cua.browser.json"]),
+        reg_key: r"HKCU\Software\Opera Software\NativeMessagingHosts\com.cua.browser",
     },
     FamilyDiag {
         family: "vivaldi",
@@ -709,8 +718,8 @@ const DIAG_FAMILIES: &[FamilyDiag] = &[
             ("PF", &["Vivaldi", "Application", "vivaldi.exe"]),
         ],
         user_data: ("LOCALAPPDATA", &["Vivaldi", "User Data"]),
-        nm_manifest: ("APPDATA", &["Vivaldi", "NativeMessagingHosts", "com.cua.bridge.json"]),
-        reg_key: r"HKCU\Software\Vivaldi\NativeMessagingHosts\com.cua.bridge",
+        nm_manifest: ("APPDATA", &["Vivaldi", "NativeMessagingHosts", "com.cua.browser.json"]),
+        reg_key: r"HKCU\Software\Vivaldi\NativeMessagingHosts\com.cua.browser",
     },
 ];
 
@@ -849,8 +858,8 @@ fn diag_profile_cua(prefs: &std::path::Path, cua_norm: Option<&str>) -> Value {
 
 /// NM manifest for one family, candidates in priority order: the HKCU registry
 /// value's path (what Chromium actually reads on Windows), the %APPDATA%
-/// convention, then ~/.cua/com.cua.bridge.json (`cua install` layout).
-/// valid = name com.cua.bridge AND the manifest's `path` exe exists.
+/// convention, then ~/.cua/com.cua.browser.json (`cua install` layout).
+/// valid = name com.cua.browser AND the manifest's `path` exe exists.
 fn diag_nm_manifest(f: &FamilyDiag) -> Value {
     let reg_value = diag_reg_default_value(f.reg_key);
     let mut candidates: Vec<(String, std::path::PathBuf)> = Vec::new();
@@ -861,7 +870,7 @@ fn diag_nm_manifest(f: &FamilyDiag) -> Value {
     let app_segs = f.nm_manifest.1.iter().collect::<std::path::PathBuf>();
     candidates.push(("appdata".to_string(), app_root.join(app_segs)));
     if let Some(home) = home_dir() {
-        candidates.push(("home".to_string(), home.join(".cua").join("com.cua.bridge.json")));
+        candidates.push(("home".to_string(), home.join(".cua").join("com.cua.browser.json")));
     }
     for (via, path) in candidates {
         if !path.is_file() {
@@ -876,7 +885,7 @@ fn diag_nm_manifest(f: &FamilyDiag) -> Value {
         };
         let exe = manifest.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let exe_ok = !exe.is_empty() && std::path::Path::new(&exe).is_file();
-        let name_ok = manifest.get("name").and_then(|v| v.as_str()) == Some("com.cua.bridge");
+        let name_ok = manifest.get("name").and_then(|v| v.as_str()) == Some("com.cua.browser");
         return json!({
             "present": true, "valid": name_ok && exe_ok, "path": path.display().to_string(),
             "manifest_path_field": if exe.is_empty() { Value::Null } else { json!(exe) },
@@ -952,6 +961,56 @@ fn diag_family(f: &FamilyDiag, running: &Option<HashMap<String, ()>>, cua_norm: 
     })
 }
 
+/// Admin-managed browser policy. The extension cannot read ProgramData, so the
+/// daemon is the authority; the extension asks for it through `policy.managed`.
+/// Missing file = no managed policy (never a silent allow/deny decision).
+fn managed_policy_path() -> Option<std::path::PathBuf> {
+    if let Ok(p) = std::env::var("CUA_BROWSER_POLICY") {
+        if !p.trim().is_empty() {
+            return Some(std::path::PathBuf::from(p));
+        }
+    }
+    if let Ok(pd) = std::env::var("PROGRAMDATA") {
+        if !pd.trim().is_empty() {
+            return Some(std::path::PathBuf::from(pd).join("cua").join("browser-policy.json"));
+        }
+    }
+    Some(std::path::PathBuf::from("/etc/cua/browser-policy.json"))
+}
+
+fn managed_policy() -> Value {
+    let Some(path) = managed_policy_path() else {
+        return json!({"source": "none"});
+    };
+    let path_str = path.display().to_string();
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(_) => return json!({"source": "none", "path": path_str}),
+    };
+    if bytes.len() > 256 * 1024 {
+        return json!({"source": "error", "path": path_str, "error": "policy file exceeds 256KB"});
+    }
+    let raw: Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(e) => return json!({"source": "error", "path": path_str, "error": format!("invalid JSON: {e}")}),
+    };
+    let lock: Vec<String> = raw
+        .get("lock")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    let mut policy = json!({ "lock": lock });
+    if let Some(sp) = raw.get("site_policy") {
+        policy["site_policy"] = sp.clone();
+    }
+    for key in ["raw_cdp", "tunnel", "secret_request", "downloads"] {
+        if let Some(b) = raw.get(key).and_then(|v| v.as_bool()) {
+            policy[key] = json!(b);
+        }
+    }
+    json!({"source": "managed", "path": path_str, "policy": policy})
+}
+
 /// `diag.browsers` result: the read-only scan plus this daemon's live state.
 fn diag_browsers_result(state: &Arc<AppState>) -> Value {
     let running = diag_running_processes();
@@ -967,6 +1026,7 @@ fn diag_browsers_result(state: &Arc<AppState>) -> Value {
         },
         "browsers": browsers,
         "slots": state.list_browsers(),
+        "policy": managed_policy(),
         "limitations": [
             "daemon/diag.mjs (Node) is the reference implementation; this minimal scan lists only profiles carrying a CUA entry or a read failure (Node also lists CUA-absent profiles, capped at 20 per family)",
             "when tasklist fails, running is null rather than false; on non-Windows hosts the Windows matrix finds nothing",
@@ -1691,6 +1751,7 @@ fn handle_extension_message(conn: &mut ExtConn, msg: &Value) -> bool {
                 let params = msg.get("params").cloned().unwrap_or(Value::Null);
                 let payload = match method {
                     "diag.browsers" => Ok(diag_browsers_result(&conn.state)),
+                    "policy.managed" => Ok(managed_policy()),
                     m => vault::handle_reverse(m, &params),
                 };
                 let reply = match payload {
@@ -2397,10 +2458,14 @@ pub fn register_native_host(ext_dirs: &[std::path::PathBuf]) -> Result<String, S
     .map_err(|e| format!("write manifest: {e}"))?;
     let manifest_str = manifest_path.display().to_string();
     // Chrome's key has NO Microsoft component; sharing a format string with
-    // Edge silently registered Chrome under the wrong hive.
+    // Edge silently registered Chrome under the wrong hive. The other Chromium
+    // families use their own hives (same paths the diag matrix scans).
     for key in [
         format!(r"HKCU\Software\Microsoft\Edge\NativeMessagingHosts\{NATIVE_HOST_NAME}"),
         format!(r"HKCU\Software\Google\Chrome\NativeMessagingHosts\{NATIVE_HOST_NAME}"),
+        format!(r"HKCU\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\{NATIVE_HOST_NAME}"),
+        format!(r"HKCU\Software\Opera Software\NativeMessagingHosts\{NATIVE_HOST_NAME}"),
+        format!(r"HKCU\Software\Vivaldi\NativeMessagingHosts\{NATIVE_HOST_NAME}"),
     ] {
         let st = std::process::Command::new("reg")
             .args(["add", &key, "/ve", "/d", &manifest_str, "/f"])

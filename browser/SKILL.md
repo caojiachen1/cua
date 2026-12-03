@@ -1,23 +1,25 @@
 ---
 name: cua-browser
 description: |
-  Drive the user's real logged-in Edge/Chrome through `cua browser`: open pages,
-  click, fill forms, scrape, screenshot, watch console/network, reach iframes,
-  solve slider CAPTCHAs, and collect credentials without plaintext entering the
-  conversation. Also covers `cua child edge` (a separate browser profile in a
-  Child Session). Use for browser-only or live-page work. For mixed desktop +
-  browser tasks load `cua` too. Requires `cua browser install` once and the CUA
-  Browser extension loaded; the bridge daemon auto-starts.
+  Drive the user's real logged-in Chromium browser (Edge / Chrome / Brave / Opera /
+  Vivaldi) through `cua browser`: open pages, click, fill forms, scrape, screenshot,
+  watch console/network, reach iframes, solve slider CAPTCHAs, collect credentials
+  without plaintext entering the conversation, and work with the human-in-the-loop
+  layer (per-site consent, per-request history approval, page annotations, side
+  panel). Also covers `cua child edge` (a separate browser profile in a Child
+  Session). Use for browser-only or live-page work. For mixed desktop + browser
+  tasks load `cua` too. Requires `cua browser install` once and the CUA Browser
+  extension loaded; the bridge daemon auto-starts.
 ---
 
 # cua-browser — real browser control
 
-**Scope.** `cua browser` drives the user's logged-in Edge/Chrome in the main session.
+**Scope.** `cua browser` drives the user's logged-in Chromium browser in the main session.
 `cua child edge` drives a separate Edge/Chrome profile in a Child Session. cua has no browser
 of its own and no Node runtime or helper executable: the bridge is compiled into
 `cua-core.exe` and `cua.exe` is the launcher. **Call only `cua.exe`; never call
 `cua-core.exe` directly.** Source of truth is `browser/README.md`; if this skill and the
-README disagree, the README wins. The registry has **181 tools**; `cua browser list` is the
+README disagree, the README wins. The registry has **196 tools**; `cua browser list` is the
 live authority (names, categories, descriptions, sensitive flags). `cua --brief browser list`
 returns names/categories only. Do not work from memory.
 
@@ -56,15 +58,50 @@ Run `cua browser status` first.
 
 - `extension: false` → tell the user: run `cua browser install` in a terminal (copies the
   extension to `<data_root>\browser-ext`, default `%LOCALAPPDATA%\cua\browser-ext`, and
-  registers native-messaging auto-pairing),
-  then open `edge://extensions` → Developer mode → Load unpacked from that folder. Pairing
-  needs no token copying; the popup shows the same token only for manual entry. Do not call
-  further tools until `extension: true`.
+  registers native-messaging auto-pairing for Edge/Chrome/Brave/Opera/Vivaldi),
+  then open `edge://extensions` (or `chrome://extensions`, `brave://extensions`,
+  `opera://extensions`, `vivaldi://extensions`) → Developer mode → Load unpacked from that
+  folder. Pairing needs no token copying; the popup shows the same token only for manual
+  entry. Do not call further tools until `extension: true`.
 - **The pairing token is not yours to handle.** Never ask the user to paste it into chat,
   never print `browser.json`, and never write it to a file, log, note or artifact. It must
   not enter this conversation. Only the user rotates it (popup regenerate; extension
   re-pairs on next start). Never guess or carry over an old value.
 - `daemon: true, extension: true` → proceed.
+
+## Human-in-the-loop (site consent, history, annotations)
+
+CUA is frictionless by default: a host with no decision is `auto` and proceeds without a
+prompt. If the user switches the default to `ask`, `tab.create` / `navigate` / `tab.claim`
+wait for a human; plan for that instead of treating a 60 s stall as a bug.
+
+```bash
+cua browser site.policy.get
+# {policy:{default:"auto",allow:[],block:[]}, source:"local", pending:[…], grants:{…}}
+cua browser site.policy.set '{"default":"auto","confirm":true}'            # allow all new hosts (default)
+cua browser site.policy.set '{"default":"ask","confirm":true}'             # opt into per-host prompts
+cua browser site.policy.set '{"host":"example.com","decision":"allow_always","confirm":true}'
+cua browser site.policy.set '{"host":"ads.example","decision":"deny_always","confirm":true}'
+cua browser site.policy.remove '{"host":"example.com","confirm":true}'
+```
+
+- The approval UI is `approve/approve.html` in the tab, the popup, the side panel and a
+  notification. Decisions: `allow_once` / `allow_session` / `allow_always` /
+  `deny_once` / `deny_session` / `deny_always`. With default `ask`, no answer in 60 s →
+  `SITE_APPROVAL_DENIED`; block always wins (`SITE_BLOCKED`). `localhost`/`127.0.0.1`/`[::1]` auto-allow.
+- `site.policy.set` needs `confirm:true` and is the one place to change the default; changing
+  the user's browsing policy without asking is not OK.
+- `history.list` asks **per call** — no always-allow. If the user is not at the machine it
+  will fail with `HISTORY_CONSENT_DENIED` after 60 s; do not retry in a loop.
+- `annotate.start '{"mode":"element"|"area"}'` asks the user to point at something;
+  `annotate.wait '{"timeout_ms":60000}'` reads the result (`selector`, `text`, `box`,
+  `computed_style`, `comment`). `annotate.list` drains, `annotate.clear`, `annotate.stop`.
+  Right-click "Send selection/tab to CUA" lands in `context.list` / `context.take`.
+- `sandbox.eval` is read-only (`throwOnSideEffect`): use it for ad-hoc extraction instead of
+  `evaluate`; a write fails as `SIDE_EFFECT_DENIED`. `extract.schema` maps a small
+  `{type:"array",items:{selector,properties}}` schema onto list extraction.
+- `session.start {"group":"auto"|"always"|"never"}`: `auto` groups only CUA-created tabs,
+  `always` keeps the legacy single group, `never` leaves the user's groups alone.
 
 ## Core loop
 
@@ -73,10 +110,13 @@ session.start → tab.create {url} → snapshot → act on @eN refs → verify
 (wait_for / read_page / screenshot) → … → session.stop
 ```
 
-1. `cua browser session.start` creates the "⏳ CUA" tab group. For work that must not touch
-   the user's window, use `session.start '{"own_window":true}'`: a dedicated unfocused
-   window holds all agent tabs; raise it with `tab.select` only when visibility is needed.
-   `tab.claim` moves a claimed user tab into that window.
+1. `cua browser session.start` starts a session; with the default `group:"auto"` the
+   "⏳ CUA" tab group is created lazily when the first CUA tab is made. `group:"always"`
+   preserves the old eager group + starter tab, `group:"never"` leaves the user's groups
+   untouched. For work that must not touch the user's window, use
+   `session.start '{"own_window":true}'`: a dedicated unfocused window holds all agent tabs;
+   raise it with `tab.select` only when visibility is needed. `tab.claim` moves a claimed
+   user tab into that window only in `always` mode.
 2. `cua browser tab.create '{"url":"example.com"}'`: url without scheme is fine. Tabs open
    silently in the background; pass `"active":true` only when the page must be visible
    (CSS hover menus, video). In a **child session** also pass `"visible":true`; Windows
@@ -292,7 +332,7 @@ once; `cua session edge` does not accept `--pair`.
 `--cdp` is opt-in; status reports `cdp.port` / `cdp.browser_ws`, and `/json/version` /
 `/json/list` are localhost-only while Edge runs. CDP has no authentication — any same-user
 process can control the browser while exposed; use only for trusted CuaEdge work. No
-browser; UIA is default.
+browser automation; UIA is default.
 
 Viewer: **子会话 Edge** (top bar/tray), **设置 → CuaEdge** shows profile, Edge version, lock
 holders and CDP, with open/refresh/backup/delete. Backup/delete refuse while in use; backups
@@ -586,6 +626,8 @@ experimental human-behaviour mode (bezier paths, typo cadence), default OFF.
 | CLAIM_DRIFT | tab no longer matches expect_title/url; re-list, do not take over |
 | SECRET_REQ_BUSY | another `secret.request` pending; wait or let it time out |
 | SECRET_REQ_TIMEOUT | user did not fill in time; re-request if still needed |
+| SECRET_MANAGED_DENIED | `secret_request:false` in the managed policy; do not retry |
+| DOWNLOADS_MANAGED_DENIED | `downloads:false` in the managed policy; do not retry |
 | CDP_ORIGIN_DENIED | full tier origin not approved (or refused cached 10 min); user approves |
 | OOP_TARGET_AMBIGUOUS | several OOPIF targets match; disambiguate by frameId |
 | DIAG_UNKNOWN | `browser.diagnostics` cannot reach daemon; check `cua browser status` |
@@ -613,6 +655,14 @@ experimental human-behaviour mode (bezier paths, typo cadence), default OFF.
 | VIDEO_RECORDING_ACTIVE / VIDEO_UNSUPPORTED / VIDEO_TOO_BIG | live recording (`video.stop`) / no WebCodecs / over drain ceiling |
 | SELECTOR_FAILED | shadow DOM needs `@eN`, not selector |
 | CAPTURE_STALE / CAPTURE_GONE | snapshot cursor's page navigated; re-snapshot |
+| SITE_APPROVAL_DENIED | nobody answered the per-host consent in 60 s; ask the user, or `site.policy.set` with their consent |
+| SITE_BLOCKED | host is on the block list (or managed default deny); do not retry, ask the user to remove it |
+| POLICY_LOCKED | an enterprise `browser-policy.json` owns this control; local change refused |
+| HISTORY_CONSENT_DENIED | the user did not approve this `history.list`; do not loop |
+| ANNOTATE_TIMEOUT | user did not pick an element/area; re-ask only if the task still needs it |
+| SIDE_EFFECT_DENIED | `sandbox.eval` tried to mutate the page; it is read-only — use `evaluate` only with intent |
+| EVAL_ERROR | the sandbox expression threw; fix the expression |
+| CDP_MANAGED_DENIED / TUNNEL_MANAGED_DENIED | managed policy set `raw_cdp:false` / `tunnel:false`; no local override |
 | SITE_RULE_INVALID / BAD_SELECTOR | bad rule; `site.rules.validate` first |
 | session.interrupted event | user pressed 停止代理 — stop, report, ask how to proceed |
 
@@ -620,6 +670,7 @@ Daemon: `cua browser status` starts it; `cua browser stop` stops it. Audit with
 `cua browser audit.tail '{"since_seq":…}'`; `audit.stats` summarizes counts/errors.
 
 Development: extension in `browser/extension`, daemon in `crates/browser-bridge`; after
-extension edits the user reloads on `edge://extensions` (↻); `chrome.storage.session` (refs,
-saved replay scripts) does not survive a browser restart. Daemon changes need
-`cua browser stop` + rebuild. Full details: `browser/README.md`.
+extension edits the user reloads on `edge://extensions` / `chrome://extensions` /
+`brave://extensions` / `opera://extensions` / `vivaldi://extensions` (↻);
+`chrome.storage.session` (refs, saved replay scripts) does not survive a browser restart.
+Daemon changes need `cua browser stop` + rebuild. Full details: `browser/README.md`.

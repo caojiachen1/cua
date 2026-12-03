@@ -22,6 +22,7 @@ import {
 import { requestDaemon } from './ws-client.js';
 import { isEnabled as humanOn, humanType } from './human.js';
 import { secReq } from './secreq.js';
+import { getManagedPolicy } from './managed-policy.js';
 
 const SECRET_NAME_RE = /^[A-Za-z0-9_.-]{1,64}$/;
 
@@ -226,6 +227,10 @@ export function register(dispatcher) {
         '返回 {state:"filled"|"cancelled", filled:[{id,label,type}], origin}（超时以 SECRET_REQ_TIMEOUT 报错）。',
     },
     async (p = {}) => {
+      const managed = await getManagedPolicy();
+      if (managed.source === 'managed' && managed.policy.secret_request === false) {
+        throw err('SECRET_MANAGED_DENIED', 'secret.request is disabled by browser-policy.json (secret_request:false)');
+      }
       // fields 规范化 + 反注入轻启发式（label 只做展示文本）
       const raw = Array.isArray(p.fields) ? p.fields : [];
       if (!raw.length) throw err('BAD_PARAMS', 'fields required: [{id?, ref:"@eN", label, type}]');
