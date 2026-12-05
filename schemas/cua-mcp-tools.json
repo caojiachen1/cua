@@ -23,7 +23,7 @@
   },
   {
     "name": "cua_state",
-    "description": "Observe one window: accessibility tree + screenshot + revision. Use `since` to ask for no_change/diff instead of a full tree.",
+    "description": "Observe one window: accessibility tree + revision, and by default no screenshot (token-lean). Pass view=image or view=both for a screenshot. Use `since` to ask for no_change/diff instead of a full tree.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -36,8 +36,19 @@
           "minimum": 1,
           "maximum": 40
         },
+        "view": {
+          "type": "string",
+          "enum": [
+            "controls",
+            "image",
+            "both"
+          ],
+          "default": "controls",
+          "description": "controls omits the screenshot; image/both capture it"
+        },
         "no_shot": {
-          "type": "boolean"
+          "type": "boolean",
+          "description": "legacy alias for view=controls"
         },
         "since": {
           "type": "string",
@@ -121,6 +132,10 @@
           "type": "string",
           "description": "refuse before delivery if the window tree changed since this revision"
         },
+        "operation_id": {
+          "type": "string",
+          "description": "idempotency key: replaying the same id with the same arguments returns the cached result instead of delivering input twice"
+        },
         "full": {
           "type": "boolean",
           "description": "return the full receipt/observation instead of the compact --brief view"
@@ -160,8 +175,16 @@
         "verify": {
           "type": "boolean"
         },
+        "clipboard_restore": {
+          "type": "boolean",
+          "description": "with paste: restore the previous clipboard afterwards (default true)"
+        },
         "revision": {
           "type": "string"
+        },
+        "operation_id": {
+          "type": "string",
+          "description": "idempotency key: replaying the same id with the same arguments returns the cached result instead of delivering input twice"
         },
         "full": {
           "type": "boolean",
@@ -195,6 +218,10 @@
         "revision": {
           "type": "string"
         },
+        "operation_id": {
+          "type": "string",
+          "description": "idempotency key: replaying the same id with the same arguments returns the cached result instead of delivering input twice"
+        },
         "full": {
           "type": "boolean",
           "description": "return the full receipt/observation instead of the compact --brief view"
@@ -224,6 +251,10 @@
         },
         "revision": {
           "type": "string"
+        },
+        "operation_id": {
+          "type": "string",
+          "description": "idempotency key: replaying the same id with the same arguments returns the cached result instead of delivering input twice"
         },
         "full": {
           "type": "boolean",
@@ -268,6 +299,10 @@
         "revision": {
           "type": "string"
         },
+        "operation_id": {
+          "type": "string",
+          "description": "idempotency key: replaying the same id with the same arguments returns the cached result instead of delivering input twice"
+        },
         "full": {
           "type": "boolean",
           "description": "return the full receipt/observation instead of the compact --brief view"
@@ -296,6 +331,10 @@
         },
         "shot_id": {
           "type": "string"
+        },
+        "operation_id": {
+          "type": "string",
+          "description": "idempotency key: replaying the same id with the same arguments returns the cached result instead of delivering input twice"
         },
         "full": {
           "type": "boolean",
@@ -333,6 +372,10 @@
         "minimized": {
           "type": "boolean"
         },
+        "operation_id": {
+          "type": "string",
+          "description": "idempotency key: replaying the same id with the same arguments returns the cached result instead of delivering input twice"
+        },
         "full": {
           "type": "boolean",
           "description": "return the full receipt/observation instead of the compact --brief view"
@@ -349,6 +392,10 @@
       "properties": {
         "window": {
           "type": "string"
+        },
+        "operation_id": {
+          "type": "string",
+          "description": "idempotency key: replaying the same id with the same arguments returns the cached result instead of delivering input twice"
         },
         "full": {
           "type": "boolean",
@@ -486,7 +533,7 @@
   },
   {
     "name": "cua_batch",
-    "description": "Run a sequence of CLI steps in one call; stops at the first failure unless continue_on_error.",
+    "description": "Run a sequence of CLI steps in one call; all steps are pre-validated, and a physical mouse movement by the user aborts the rest.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -503,6 +550,18 @@
         "continue_on_error": {
           "type": "boolean"
         },
+        "preflight": {
+          "type": "boolean",
+          "description": "parse every static step before executing any (default true)"
+        },
+        "abort_on_mouse_move": {
+          "type": "boolean",
+          "description": "stop the batch when the user moves the physical mouse (default true)"
+        },
+        "operation_id": {
+          "type": "string",
+          "description": "idempotency key: replaying the same id with the same arguments returns the cached result instead of delivering input twice"
+        },
         "full": {
           "type": "boolean",
           "description": "return the full receipt/observation instead of the compact --brief view"
@@ -510,6 +569,42 @@
       },
       "required": [
         "steps"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "cua_text",
+    "description": "Read text from a window: the whole-window tail of Text/Edit/Document controls (deduped), or one element via TextPattern when index is given.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string"
+        },
+        "index": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "read this element via TextPattern instead of the window tail"
+        },
+        "max_chars": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "maximum characters returned (default 4000)"
+        },
+        "depth": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 40,
+          "description": "tree depth for the whole-window tail (default 24)"
+        },
+        "full": {
+          "type": "boolean",
+          "description": "return the full receipt/observation instead of the compact --brief view"
+        }
+      },
+      "required": [
+        "window"
       ],
       "additionalProperties": false
     }
@@ -529,6 +624,10 @@
         },
         "fresh": {
           "type": "boolean"
+        },
+        "operation_id": {
+          "type": "string",
+          "description": "idempotency key: replaying the same id with the same arguments returns the cached result instead of delivering input twice"
         },
         "full": {
           "type": "boolean",
@@ -570,6 +669,10 @@
         "max_seconds": {
           "type": "integer",
           "minimum": 1
+        },
+        "operation_id": {
+          "type": "string",
+          "description": "idempotency key: replaying the same id with the same arguments returns the cached result instead of delivering input twice"
         },
         "full": {
           "type": "boolean",

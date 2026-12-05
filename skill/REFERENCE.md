@@ -5,7 +5,7 @@ short operating guide; this file is the lookup layer.
 
 ## Window selectors
 
-- `hwnd:...` is not a prefix: pass the handle as a bare decimal (`--window 12345`).
+- `hwnd:12345` (or `hwnd:0x1f2a`) and a bare decimal handle both work.
 - `pid:1234`, `process:notepad.exe`, `class:Notepad`, `title:Exact title`
 - `path:C:\Apps\App.exe` (full path or `\App.exe` suffix)
 - `process:name`, `exe:name`, `app:name` are equivalent; a bare string matches
@@ -49,13 +49,30 @@ interpolated into argv; `last.<path>` reads the previous step value. `plan` and
 `--events` appends JSONL: `plan_start`, `step_start`, `step_skipped`, `step_end`,
 `plan_end`. A missing `--events` means no event file.
 
+## Batch and whole-window text
+
+```
+cua batch --file steps.json [--continue-on-error] [--no-preflight] [--no-abort-on-mouse]
+cua text --window <sel> [--max-chars 4000] [--depth 24]   # readable-text tail
+cua text --window <sel> --index <i> [--max-chars 4000]    # TextPattern range
+```
+
+`batch` parses every static step before running any of them (steps containing
+`${...}` are checked at execution), then stops before the next step when a real
+(non-injected) mouse movement is seen. The result includes `preflight`,
+`user_move_watch` (`armed|unavailable|off`) and, on abort, `interrupted_by_user`.
+
 ## Action receipts and stable errors
 
 Mutating commands print `cua-action-receipt-v1` with `status`, `dispatched`,
 `verification`, `outcome`, optional `state_id`, `code`, `suggestion` and
 action-specific extras. `--brief` trims audit fields. Common codes:
 `APP_SINGLETON_RISK`, `ACTION_FAILED`, `stale_revision`, `ambiguous_locator`,
-`WINDOW_MINIMIZED`, `CHILD_SESSION_DISABLED`, `HOST_UNREACHABLE`.
+`WINDOW_MINIMIZED`, `CHILD_SESSION_DISABLED`, `HOST_UNREACHABLE`,
+`MODAL_BLOCKED` (target disabled by a modal; the receipt carries `modal_hwnd`),
+`SELF_TARGET_BLOCKED` (MCP host/protected pid), `uia_invoke_timeout`
+(`retry_safe` distinguishes "never invoked" from "may have invoked"), and
+`clipboard_unavailable`/`clipboard_preempted` for private paste.
 
 Semantic writes verify their postcondition: `set-value` reads back three times
 (25 ms apart) and reports `verified`; password fields skip readback. `toggle
@@ -91,11 +108,27 @@ cua apps [--all] [--launchable]
 cua app-view --app process:msedge --max-windows 4 [--include-minimized] [--out file.png]
 ```
 
-`apps` includes `exe_path` when Windows permits querying it. `app-view` stacks
-captured windows into one PNG and returns a `view_id`, per-window
-`composite_rect` and screenshot metadata. `launch` returns extra `launch` data:
+`apps` includes `exe_path` when Windows permits querying it, plus `cloaked`,
+`hung`, `z_order`, `uipi` (`ok|blocked|unknown`), `integrity` and `elevated`;
+`mcp_host:true` marks the MCP client process. `app-view` stacks captured windows
+into one PNG and returns a `view_id`, per-window `composite_rect` and screenshot
+metadata. `launch` returns extra `launch` data:
 `pid`, `window_id`, `window`, `waited_ms`, and `focus_guard` (`requested`,
 `foreground_before/after`, `focus_unchanged`, `focus_stolen`).
+
+## MCP clients
+
+```
+cua mcp [--config|--install|--verify] [--client desktop|agent|claude|codex|cursor|antigravity|windsurf|generic] [--path FILE]
+```
+
+`--install` merges only the `cua` entry, backs up the file and re-reads it to
+validate. `--verify` checks the entry and speaks `initialize` + `tools/list`
+(no tools/call, so no desktop side effects). Mutating tools accept
+`operation_id` (replay returns the cached result; a different payload for the
+same id is `OPERATION_ID_CONFLICT`). `cua_state` defaults to controls-only;
+pass `view:"image"`/`"both"` for a screenshot. Tool calls are hard-capped
+(`MCP_TOOL_TIMEOUT`; `CUA_MCP_TOOL_TIMEOUT_MS` overrides).
 
 ## Screenshots and reports
 

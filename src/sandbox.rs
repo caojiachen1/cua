@@ -212,6 +212,8 @@ where
         unsafe {
             SetThreadDesktop(h).map_err(|e| anyhow!("SetThreadDesktop: {e}"))?;
         }
+        // The isolated InvokePattern helper would start on the default desktop.
+        crate::uia::disable_isolated_invoke_for_thread();
         let out = f();
         unsafe {
             let _ = CloseDesktop(h);

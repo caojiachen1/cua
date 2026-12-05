@@ -60,6 +60,27 @@ pub fn snapshot() -> Vec<Value> {
         "declarative plan with conditions, retries, timeouts and JSONL events",
         "run `cua plan --help`",
     );
+    push(
+        &mut out,
+        "desktop.clipboard_private",
+        "ready",
+        "paste with clipboard history/cloud exclusion and previous-content restore",
+        "run `cua type --help`; CUA_ALLOW_MODAL/CUA_ALLOW_SELF_TARGET only for deliberate overrides",
+    );
+    push(
+        &mut out,
+        "desktop.input_guards",
+        "ready",
+        "modal-popup refusal, MCP-host self-target protection and bounded UIA Invoke",
+        "CUA_UIA_ISOLATED_INVOKE=0 disables isolated invoke; CUA_UIA_INVOKE_TIMEOUT_MS tunes the deadline",
+    );
+    push(
+        &mut out,
+        "mcp.idempotency",
+        "ready",
+        "operation_id replay protection plus per-tool hard deadlines",
+        "CUA_OP_CACHE=0 / CUA_MCP_TOOL_TIMEOUT_MS",
+    );
     let child = crate::util::data_dir().join("session.json").is_file();
     push(
         &mut out,

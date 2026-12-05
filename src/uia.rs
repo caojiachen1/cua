@@ -223,9 +223,14 @@ pub fn walk_window_opts(hwnd: HWND, opts: WalkOptions) -> Result<Tree> {
             WalkView::Raw => props.is_ctl,
         };
 
-        // value for editable-ish controls
+        // value for editable-ish controls. Password edits are skipped: their
+        // ValuePattern may expose the secret, and a tail/state view must never
+        // print it.
         let mut value = None;
-        if matches!(ctype.as_str(), "Edit" | "Document" | "ComboBox" | "Spinner" | "ListItem") {
+        let password_edit = ctype == "Edit" && el.is_password().unwrap_or(false);
+        if !password_edit
+            && matches!(ctype.as_str(), "Edit" | "Document" | "ComboBox" | "Spinner" | "ListItem")
+        {
             if let Ok(vp) = el.get_pattern::<UIValuePattern>() {
                 if let Ok(v) = vp.get_value() {
                     if !v.is_empty() {
@@ -1524,8 +1529,7 @@ pub fn click_element(hwnd: HWND, rid: &[i32], double: bool, btn: crate::input::C
     if double || btn != crate::input::ClickBtn::Left {
         return click_element_rect(&el, hwnd, double, btn);
     }
-    if let Ok(p) = el.get_pattern::<UIInvokePattern>() {
-        p.invoke().map_err(|e| anyhow!("invoke failed: {e}"))?;
+    if invoke_bounded(&el, hwnd, rid)?.is_some() {
         return Ok("invoked element via UIA InvokePattern".into());
     }
     if let Ok(p) = el.get_pattern::<UITogglePattern>() {
@@ -1582,9 +1586,7 @@ pub fn click_at_point_background(hwnd: HWND, x: i32, y: i32) -> Result<Option<St
         return Ok(None);
     };
     let label = if hit.name.trim().is_empty() { hit.ctype.as_str() } else { hit.name.as_str() };
-    if let Ok(p) = el.get_pattern::<UIInvokePattern>() {
-        p.invoke()
-            .map_err(|e| anyhow!("UIA pixel Invoke failed for '{}': {e}", label))?;
+    if invoke_bounded(&el, hwnd, &hit.rid)?.is_some() {
         return Ok(Some(format!(
             "invoked '{label}' at ({x},{y}) via UIA pixel hit-test (background; no focus change)"
         )));
@@ -1620,8 +1622,7 @@ pub fn click_at_point_background(hwnd: HWND, x: i32, y: i32) -> Result<Option<St
 pub fn click_element_background(hwnd: HWND, rid: &[i32], double: bool, btn: crate::input::ClickBtn) -> Result<String> {
     let el = find_by_rid(hwnd, rid)?;
     if !double && btn == crate::input::ClickBtn::Left {
-        if let Ok(p) = el.get_pattern::<UIInvokePattern>() {
-            p.invoke().map_err(|e| anyhow!("invoke failed: {e}"))?;
+        if invoke_bounded(&el, hwnd, rid)?.is_some() {
             return Ok("invoked element via UIA InvokePattern (background; no focus change)".into());
         }
         if let Ok(p) = el.get_pattern::<UITogglePattern>() {
@@ -1666,8 +1667,7 @@ pub fn click_element_strict(hwnd: HWND, rid: &[i32], double: bool, btn: crate::i
         bail!("strategy=a11y cannot express right/middle/x or double clicks (use strategy=auto or coordinates)");
     }
     let el = find_by_rid(hwnd, rid)?;
-    if let Ok(p) = el.get_pattern::<UIInvokePattern>() {
-        p.invoke()?;
+    if invoke_bounded(&el, hwnd, rid)?.is_some() {
         return Ok("invoked element via UIA InvokePattern".into());
     }
     if let Ok(p) = el.get_pattern::<UITogglePattern>() {
@@ -1919,6 +1919,324 @@ pub fn text_element(hwnd: HWND, rid: &[i32], max_chars: usize) -> Result<(String
         .map_err(|e| anyhow!("get_text: {e}"))?;
     let truncated = raw.chars().count() > max;
     Ok((raw.chars().take(max).collect(), truncated))
+}
+
+/// Read the window's text-bearing controls (Text/Edit/Document), dedupe exact
+/// repeats and return the tail. Chat and log panes keep their latest lines, so
+/// a tail is the useful end of the transcript.
+pub fn window_text_tail(
+    hwnd: HWND,
+    max_chars: usize,
+    depth: usize,
+) -> Result<(String, usize, bool, bool)> {
+    let opts = WalkOptions {
+        max_depth: depth.clamp(1, 40),
+        max_nodes: 4000,
+        redact: false,
+        with_patterns: false,
+        view: WalkView::Control,
+    };
+    let tree = walk_window_opts(hwnd, opts)?;
+    let mut chunks: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for n in &tree.nodes {
+        if !matches!(n.ctype.as_str(), "Text" | "Edit" | "Document") {
+            continue;
+        }
+        let text = n
+            .value
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| n.name.trim());
+        if text.is_empty() {
+            continue;
+        }
+        // A single Document control can hold a whole transcript; keep only the
+        // tail of each chunk so the join stays bounded.
+        let total = text.chars().count();
+        let chunk = if total > max_chars {
+            text.chars().skip(total - max_chars).collect::<String>()
+        } else {
+            text.to_string()
+        };
+        if seen.insert(chunk.clone()) {
+            chunks.push(chunk);
+        }
+    }
+    let joined = chunks.join("\n");
+    let total = joined.chars().count();
+    let max = max_chars.max(1);
+    let (text, truncated) = if total > max {
+        (
+            joined.chars().skip(total - max).collect::<String>(),
+            true,
+        )
+    } else {
+        (joined, false)
+    };
+    Ok((text, tree.nodes.len(), truncated, tree.truncated))
+}
+
+/// A bounded InvokePattern call exceeded its deadline.
+#[derive(Debug, Clone)]
+pub struct InvokeTimeout {
+    /// The child never reached the invoke call: nothing was clicked.
+    pub retry_safe: bool,
+    pub timeout_ms: u64,
+}
+
+impl std::fmt::Display for InvokeTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "UIA_INVOKE_TIMEOUT: InvokePattern did not return within {} ms (retry_safe={})",
+            self.timeout_ms, self.retry_safe
+        )
+    }
+}
+
+impl std::error::Error for InvokeTimeout {}
+
+enum IsolatedInvoke {
+    Invoked,
+    Unsupported,
+    Unavailable(String),
+    Failed(String),
+    TimedOut(InvokeTimeout),
+}
+
+fn isolated_invoke_enabled() -> bool {
+    if let Some(v) = ISOLATED_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
+    !matches!(
+        std::env::var("CUA_UIA_ISOLATED_INVOKE").as_deref(),
+        Ok("0") | Ok("false") | Ok("off")
+    )
+}
+
+/// Sandbox actions run on a thread attached to a hidden desktop; a child
+/// process starts on the default desktop and cannot see that window. Keep
+/// pattern invocation in-process there.
+pub fn disable_isolated_invoke_for_thread() {
+    ISOLATED_OVERRIDE.with(|c| c.set(Some(false)));
+}
+
+thread_local! {
+    static ISOLATED_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `InvokePattern::invoke` in a short-lived STA child process. A provider
+/// that blocks (typically by opening a modal dialog from the click handler)
+/// cannot wedge the caller; the child is killed at the deadline and the phase
+/// file distinguishes "never invoked" from "invoking/invoked".
+fn isolated_invoke(hwnd: HWND, rid: &[i32], pid: u32) -> IsolatedInvoke {
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => return IsolatedInvoke::Unavailable(format!("current_exe: {e}")),
+    };
+    let timeout_ms = std::env::var("CUA_UIA_INVOKE_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(8000)
+        .clamp(500, 120_000);
+    if std::env::var("CUA_DEBUG_UIA_INVOKE").as_deref() == Ok("1") {
+        eprintln!("uia-invoke: helper timeout {timeout_ms} ms");
+    }
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let phase = std::env::temp_dir().join(format!(
+        "cua-uia-invoke-{}-{nonce}.phase",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&phase);
+    let rid_json = serde_json::to_string(rid).unwrap_or_else(|_| "[]".into());
+    let hwnd_s = (hwnd.0 as isize).to_string();
+    let pid_s = pid.to_string();
+    let phase_s = phase.to_string_lossy().to_string();
+
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args([
+        "__uia-invoke",
+        hwnd_s.as_str(),
+        pid_s.as_str(),
+        rid_json.as_str(),
+        phase_s.as_str(),
+    ]);
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return IsolatedInvoke::Unavailable(format!("spawn helper: {e}")),
+    };
+    let debug = std::env::var("CUA_DEBUG_UIA_INVOKE").as_deref() == Ok("1");
+    if debug {
+        eprintln!("uia-invoke: helper spawned pid {}", child.id());
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    if debug {
+                        eprintln!("uia-invoke: deadline reached; killing helper");
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if debug {
+                        eprintln!("uia-invoke: helper killed");
+                    }
+                    let phase_txt = std::fs::read_to_string(&phase).unwrap_or_default();
+                    let _ = std::fs::remove_file(&phase);
+                    return IsolatedInvoke::TimedOut(InvokeTimeout {
+                        retry_safe: phase_txt.trim().is_empty() || phase_txt.trim() == "locating",
+                        timeout_ms,
+                    });
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_file(&phase);
+                return IsolatedInvoke::Failed(format!("wait helper: {e}"));
+            }
+        }
+    }
+    let out = match child.wait_with_output() {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = std::fs::remove_file(&phase);
+            return IsolatedInvoke::Failed(format!("read helper output: {e}"));
+        }
+    };
+    let _ = std::fs::remove_file(&phase);
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    match out.status.code().unwrap_or(1) {
+        0 => IsolatedInvoke::Invoked,
+        3 => IsolatedInvoke::Unsupported,
+        _ => {
+            let detail = if stdout.is_empty() { stderr } else { stdout };
+            IsolatedInvoke::Failed(if detail.is_empty() {
+                "isolated invoke failed".into()
+            } else {
+                detail
+            })
+        }
+    }
+}
+
+/// Bounded InvokePattern attempt. `Ok(None)` means the element exposes no
+/// InvokePattern (the caller may try Toggle/SelectionItem); `Err` is a genuine
+/// invoke failure, including a timeout.
+fn invoke_bounded(el: &UIElement, hwnd: HWND, rid: &[i32]) -> Result<Option<()>> {
+    if el.get_pattern::<UIInvokePattern>().is_err() {
+        return Ok(None);
+    }
+    if !isolated_invoke_enabled() {
+        let p = el
+            .get_pattern::<UIInvokePattern>()
+            .map_err(|_| anyhow!("element lost its InvokePattern"))?;
+        p.invoke().map_err(|e| anyhow!("invoke failed: {e}"))?;
+        return Ok(Some(()));
+    }
+    let pid = el.get_process_id().unwrap_or(0) as u32;
+    if std::env::var("CUA_DEBUG_UIA_INVOKE").as_deref() == Ok("1") {
+        eprintln!(
+            "uia-invoke: isolated helper for hwnd {:#x} pid {pid} rid {rid:?}",
+            hwnd.0 as isize
+        );
+    }
+    match isolated_invoke(hwnd, rid, pid) {
+        IsolatedInvoke::Invoked => Ok(Some(())),
+        IsolatedInvoke::Unsupported => Ok(None),
+        IsolatedInvoke::Unavailable(e) => {
+            // The helper could not start (AV, policy). Falling back keeps the
+            // action working; it just loses the timeout protection.
+            eprintln!("warning: isolated UIA invoke unavailable ({e}); invoking in-process");
+            let p = el
+                .get_pattern::<UIInvokePattern>()
+                .map_err(|_| anyhow!("element lost its InvokePattern"))?;
+            p.invoke().map_err(|e| anyhow!("invoke failed: {e}"))?;
+            Ok(Some(()))
+        }
+        IsolatedInvoke::Failed(e) => bail!("{e}"),
+        IsolatedInvoke::TimedOut(t) => Err(anyhow!(t)),
+    }
+}
+
+/// Child entrypoint for `cua-core __uia-invoke`. Kept out of clap so the
+/// ordinary CLI surface and its help text do not grow a hidden subcommand.
+pub fn isolated_invoke_child(argv: &[String]) -> i32 {
+    if argv.len() < 4 {
+        eprintln!("usage: __uia-invoke <hwnd> <pid> <runtime-id-json> <phase-file>");
+        return 2;
+    }
+    let hwnd_num = match argv[0].parse::<isize>() {
+        Ok(v) => v,
+        Err(_) => return 2,
+    };
+    let pid = argv[1].parse::<u32>().unwrap_or(0);
+    let rid: Vec<i32> = match serde_json::from_str(&argv[2]) {
+        Ok(v) => v,
+        Err(_) => return 2,
+    };
+    let phase = &argv[3];
+    let write_phase = |s: &str| {
+        let _ = std::fs::write(phase, s);
+    };
+    let hwnd = HWND(hwnd_num as *mut _);
+    let live_pid = crate::win::snapshot_window(hwnd).map(|w| w.pid).unwrap_or(0);
+    if pid != 0 && live_pid != pid {
+        println!("ERR target hwnd changed pid ({live_pid} != {pid})");
+        return 4;
+    }
+    write_phase("locating");
+    let el = match find_by_rid(hwnd, &rid) {
+        Ok(e) => e,
+        Err(e) => {
+            println!("ERR locate: {e}");
+            return 5;
+        }
+    };
+    if pid != 0 {
+        let live = el.get_process_id().unwrap_or(0) as u32;
+        if live != pid {
+            println!("ERR element belongs to pid {live}, expected {pid}");
+            return 4;
+        }
+    }
+    let p = match el.get_pattern::<UIInvokePattern>() {
+        Ok(p) => p,
+        Err(_) => {
+            println!("UNSUPPORTED");
+            return 3;
+        }
+    };
+    write_phase("invoking");
+    match p.invoke() {
+        Ok(_) => {
+            write_phase("invoked");
+            println!("OK: invoked element via isolated UIA InvokePattern");
+            0
+        }
+        Err(e) => {
+            write_phase("failed");
+            println!("ERR invoke: {e}");
+            1
+        }
+    }
 }
 
 fn element_brief(el: &UIElement) -> serde_json::Value {

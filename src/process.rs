@@ -84,6 +84,90 @@ pub fn list(filter: Option<&str>) -> Vec<ProcessInfo> {
     out
 }
 
+/// One entry from a snapshot scan, without the per-process image-path query
+/// `list` performs. Used once at MCP startup to find the client host.
+pub fn entry(pid: u32) -> Option<(u32, String)> {
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let mut e = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut found = None;
+        if Process32FirstW(snap, &mut e).is_ok() {
+            loop {
+                if e.th32ProcessID == pid {
+                    let len = e.szExeFile.iter().position(|c| *c == 0).unwrap_or(0);
+                    found = Some((
+                        e.th32ParentProcessID,
+                        String::from_utf16_lossy(&e.szExeFile[..len]),
+                    ));
+                    break;
+                }
+                if Process32NextW(snap, &mut e).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+        found
+    }
+}
+
+/// Best-effort termination of a process and all descendants. Used when a
+/// batch tool call exceeds its deadline: killing only the batch shell would
+/// leave the current step CLI running (and possibly still delivering input).
+pub fn terminate_tree(root: u32) {
+    if root == 0 || root == std::process::id() {
+        return;
+    }
+    let mut children: std::collections::HashMap<u32, Vec<u32>> =
+        std::collections::HashMap::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return;
+        };
+        let mut e = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snap, &mut e).is_ok() {
+            loop {
+                if e.th32ProcessID > 4 && e.th32ParentProcessID > 4 {
+                    children
+                        .entry(e.th32ParentProcessID)
+                        .or_default()
+                        .push(e.th32ProcessID);
+                }
+                if Process32NextW(snap, &mut e).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+    let mut stack = vec![root];
+    let mut victims = Vec::new();
+    while let Some(pid) = stack.pop() {
+        if let Some(kids) = children.get(&pid) {
+            for kid in kids {
+                if *kid != std::process::id() {
+                    victims.push(*kid);
+                    stack.push(*kid);
+                }
+            }
+        }
+    }
+    for pid in victims.into_iter().rev() {
+        unsafe {
+            if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+                let _ = TerminateProcess(h, 1);
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+}
+
 fn protected_pids() -> Vec<u32> {
     let mut pids = vec![std::process::id()];
     for name in ["cli-host.json", "host.json", "browser-daemon.json"] {

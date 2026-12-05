@@ -803,18 +803,31 @@ impl Host {
                 crate::input::press_combo(&crate::input::parse_combo("ctrl+a")?)?;
                 std::thread::sleep(std::time::Duration::from_millis(30));
             }
-            crate::clipboard_set(text)?;
+            let no_restore = request
+                .get("no_clipboard_restore")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let mut clip = if no_restore {
+                crate::clipboard_set(text)?;
+                None
+            } else {
+                Some(crate::clipboard::PrivatePaste::begin(text)?)
+            };
             std::thread::sleep(std::time::Duration::from_millis(30));
+            if let Some(c) = &clip {
+                c.verify_ours()
+                    .map_err(|code| anyhow!("clipboard transaction lost ownership ({code}); Ctrl+V was not sent"))?;
+            }
             crate::input::press_combo(&crate::input::parse_combo("ctrl+v")?)?;
             std::thread::sleep(std::time::Duration::from_millis(160));
             if crate::input::escape_down() {
-                bail!("user pressed Esc during paste");
+                let status = crate::finish_clipboard(&mut clip);
+                bail!("user pressed Esc during paste; clipboard {status}");
             }
             let mut submitted = "";
             let mut out = json!({
                 "ok": true,
                 "action": "type",
-                "detail": format!("pasted {} chars via clipboard (Ctrl+V); clipboard still holds the text", text.chars().count()),
                 "paste": true,
             });
             if verify {
@@ -822,13 +835,16 @@ impl Host {
                 let check = crate::paste_readback(text, pid);
                 let matched = check["match"].as_bool().unwrap_or(false);
                 out["paste_verify"] = check.clone();
+                let status = crate::finish_clipboard(&mut clip);
+                out["clipboard_restore"] = json!(status);
                 if !matched {
                     return Ok(json!({
                         "ok": false,
                         "code": "paste_verify_failed",
-                        "error": "pasted text but the focused control's readback did not match; Enter was not sent",
+                        "error": format!("pasted text but the focused control's readback did not match; Enter was not sent (clipboard {status})"),
                         "paste": true,
                         "paste_verify": check,
+                        "clipboard_restore": status,
                     }));
                 }
                 out["verified"] = json!(true);
@@ -839,14 +855,16 @@ impl Host {
                 submitted = ", submitted";
                 out["submitted"] = json!(true);
             }
+            let status = crate::finish_clipboard(&mut clip);
+            out["clipboard_restore"] = json!(status);
             out["detail"] = json!(format!(
-                "pasted {} chars via clipboard (Ctrl+V){}; clipboard still holds the text",
+                "pasted {} chars via clipboard (Ctrl+V){}; clipboard {status}",
                 text.chars().count(),
                 submitted
             ));
             if verify {
                 out["detail"] = json!(format!(
-                    "pasted {} chars via clipboard (Ctrl+V), verified via {}{}; clipboard still holds the text",
+                    "pasted {} chars via clipboard (Ctrl+V), verified via {}{}; clipboard {status}",
                     text.chars().count(),
                     out["paste_verify"]["method"].as_str().unwrap_or("uia"),
                     submitted

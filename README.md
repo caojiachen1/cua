@@ -70,10 +70,11 @@ cua grid --window App --index 3 --row 2 --col 1         # GridPattern: address a
 cua transform --window App --index 0 --move-to 400,300  # move a window with no mouse
 cua type --window App --text hi --background           # message-level, focus stays put
 cua type --window App --text hi --background --index N # aim at one field in a multi-edit window
-cua type --window App --text "long text" --paste --verify  # clipboard paste + UIA readback
+cua type --window App --text "long text" --paste --verify  # private clipboard paste + UIA readback
 cua drag-path --points "[[100,100],[300,120],[300,400]]" --shot-id ID  # multi-point gesture
 cua wait --window "title:Report" --gone                # also: hover / cursor / resize / restore
 cua wait --window App --index 6 --value "Ready"        # element-level wait (toggle/selected/expanded/enabled)
+cua text --window Notepad                              # whole-window readable-text tail
 cua text --window Notepad --index 6 --max-chars 80     # TextPattern range (bounded)
 cua scroll-item --window App --index 9 --align-top     # ScrollItemPattern into view
 cua table --window Explorer --index 28                  # Table column headers
@@ -115,7 +116,8 @@ cua browser find '{"query":"Sign in"}'                   # -> @ref
 cua browser click '{"ref":"@d1"}'
 ```
 
-Selectors: title substring, `title:Exact`, `process:name.exe`, `class:X`, `pid:N`, hwnd.
+Selectors: title substring, `title:Exact`, `process:name.exe`, `class:X`, `pid:N`,
+`hwnd:<decimal|0xhex>` (a bare handle also works).
 Coordinate actions need a fresh `--shot-id` from the observed window (screen captures cover
 any point); this includes sandbox scroll/drag at explicit coordinates. Every action prints
 `cua-action-receipt-v1`; exit 0 ok, 1 failed, 2 refused. Set `CUA_DATA_DIR` to keep a
@@ -143,9 +145,10 @@ the caller: an MCP server, revision-aware observation, typed verification, traje
 task benchmarks and machine-readable schemas.
 
 ```powershell
-cua mcp                                  # stdio MCP server (17 tools, each takes full:true)
-cua mcp --config --client <name>          # print a client snippet
-cua mcp --install --client <name>         # write the client config (backs up the file)
+cua mcp                                  # stdio MCP server (18 tools, each takes full:true)
+cua mcp --config --client <name>          # print a client snippet (desktop/agent/claude/codex/cursor/antigravity/windsurf/generic)
+cua mcp --install --client <name>         # write the client config (backs up the file, re-reads to validate)
+cua mcp --verify --client <name>          # config wiring + initialize/tools-list handshake; no tools are called
 cua state --window W --since REV          # status:"no_change" when the tree is unchanged
 cua state --window W                      # status/revision; pass revision to actions
 cua verify --window W --json PREDICATE    # verified | failed | unknown + reason
@@ -161,6 +164,21 @@ cua form-plan --window W --values JSON    # score fact -> field (plan only, no t
 cua stream --window W                     # watch-only MJPEG in a browser
 cua msaa --window W                       # native oleacc/IAccessible diagnostic tree
 ```
+
+Every mutating MCP tool accepts `operation_id`. Replaying the same id with the same arguments
+returns the cached result (`dedup:true`, no second input); reusing it with different arguments
+is refused as `OPERATION_ID_CONFLICT` instead of guessing. The cache lives under
+`<data>\mcp\ops` (TTL `CUA_OP_TTL_SEC`, default 900s; `CUA_OP_CACHE=0` disables it). Each tool
+call also has a hard deadline (`MCP_TOOL_TIMEOUT`, default 20s for actions, 180s for
+`state`/`batch`, extended by an explicit `timeout_ms`; `CUA_MCP_TOOL_TIMEOUT_MS` overrides).
+`cua_state` defaults to `view:"controls"` (no screenshot, token-lean); pass
+`view:"image"`/`"both"` to capture one. MCP tool calls run the CLI directly rather than
+forwarding to the resident executor (`CUA_CLI_HOST_ACTIVE=1`) so a timed-out call can actually
+be killed instead of leaving the work running in the daemon.
+
+Recorded actions (`--record`) also compute a post-action tree fingerprint for replay
+verification. That walk is bounded by `CUA_SIG_TIMEOUT_MS` (1500 ms default) and is skipped
+entirely for unrecorded actions, so a busy target cannot delay a normal receipt.
 
 Indexed actions accept `--guard off|shadow|guard|on` (env `CUA_GUARD`). `shadow` counts what
 would be refused in `<data>\guard\metrics.json`; `guard` refuses before delivery when the
@@ -228,6 +246,25 @@ Holding Esc during a real-input sequence (click, scroll, drag, type, key) stops 
 steps, releases any held mouse button and marks the receipt `interrupted_by_user: true` with
 `code: "interrupted_by_user"` (exit 1). Message-level `--background` input is not interrupted.
 
+## Action guards
+
+`cua apps` carries the facts an agent needs before choosing a target: `cloaked` (DWM ghost),
+`hung`, `z_order`, and per-pid `uipi`/`integrity`/`elevated` (cloaked windows are omitted
+unless `--all`). Refreshed observations cannot be fooled by a disabled owner: before delivering
+input, cua checks `IsWindowEnabled` + `GW_ENABLEDPOPUP` and refuses with `MODAL_BLOCKED`, naming
+the modal hwnd. Under `cua mcp`, the client process that spawned the server is protected: input
+aimed at its windows is refused as `SELF_TARGET_BLOCKED` (`CUA_ALLOW_SELF_TARGET=1` or
+`CUA_PROTECTED_PIDS` opt out). `CUA_ALLOW_MODAL=1` bypasses the modal gate.
+
+`InvokePattern` runs in a short-lived `__uia-invoke` child process with a hard deadline
+(`CUA_UIA_INVOKE_TIMEOUT_MS`, default 8000; `CUA_UIA_ISOLATED_INVOKE=0` disables). A provider
+that opens a modal from its click handler therefore cannot wedge the caller; on timeout the
+phase file distinguishes "never invoked" (retry safe) from "invoking/invoked" (observe first).
+For `cua batch`, all statically-known steps are argv-validated before the first one runs
+(`--no-preflight`), and a real user mouse movement aborts the remaining steps
+(`--no-abort-on-mouse`, `CUA_BATCH_ABORT_ON_MOUSE=0`); cua's own injected input is ignored.
+An MCP batch that exceeds its tool deadline also terminates the step process tree.
+
 ## Permissions, health and updates
 
 Windows blocks UIA and synthetic input across integrity levels without a useful error. Failed
@@ -251,11 +288,17 @@ to in-process capture if the child cannot start. `CUA_CAPTURE_INPROC=1` forces t
 
 ## Input affordances
 
-`cua type --paste` writes the text to the clipboard, sends Ctrl+V and reports that the text
-remains on the clipboard. `--verify` reads the focused control back through ValuePattern,
-LegacyIAccessible or TextPattern; a mismatch is `code: "paste_verify_failed"` and never presses
-Enter. `--replace` sends Ctrl+A first, which is required when the field already has text;
-verification compares the whole focused value. `cua drag-path --points "[[x,y],...]"` accepts 2–1024 explicit screen points with
+`cua type --paste` runs a private clipboard transaction: it snapshots the previous clipboard,
+writes the text with the Windows history/cloud exclusion formats and a random ownership token,
+sends Ctrl+V, and restores the previous clipboard afterwards (`clipboard_restore` in the
+receipt). It refuses (`code:"clipboard_unavailable"`) when the existing clipboard cannot be
+snapshotted, and aborts before Ctrl+V if the clipboard changed in the meantime. `--verify`
+reads the focused control back through ValuePattern, LegacyIAccessible or TextPattern; a
+mismatch is `code: "paste_verify_failed"` and never presses Enter. Pass
+`--no-clipboard-restore` for the old behavior (leave the text on the clipboard).
+`--replace` sends Ctrl+A first, which is required when the field already has text;
+verification compares the whole focused value. The Python cell API
+(`cua.type(..., paste=True)`) uses the same private transaction. `cua drag-path --points "[[x,y],...]"` accepts 2–1024 explicit screen points with
 `--start-delay/--press-delay/--step-delay/--release-delay` (40/25/8/60 ms default) and sends each
 point separately so Windows pointer coalescing cannot straighten the gesture. Esc still stops
 the path and releases the button.

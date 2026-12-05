@@ -11,9 +11,11 @@ mod capabilities;
 mod composite;
 mod bench;
 mod browser;
+mod clipboard;
 mod control;
 mod control_overlay;
 mod cli_host;
+mod idempotency;
 mod inspector;
 mod control_tip;
 mod doctor;
@@ -50,6 +52,7 @@ mod startapps;
 mod stream;
 mod traj;
 mod uia;
+mod user_watch;
 mod util;
 mod verify;
 mod win;
@@ -536,7 +539,7 @@ enum Cmd {
     },
     /// Capability registry: what this build can do now, with remedies
     Capabilities,
-    /// MCP stdio server for agent clients; `--config` prints a snippet, `--install` writes one
+    /// MCP stdio server for agent clients; `--config` prints a snippet, `--install` writes one, `--verify` checks it
     Mcp {
         /// print a client configuration snippet instead of serving
         #[arg(long)]
@@ -544,6 +547,9 @@ enum Cmd {
         /// write the client configuration file (backs up an existing file)
         #[arg(long)]
         install: bool,
+        /// validate the configured entry and run an MCP initialize/tools-list handshake (no actions)
+        #[arg(long)]
+        verify: bool,
         /// override the config path (for tests or non-standard installs)
         #[arg(long)]
         path: Option<String>,
@@ -866,10 +872,12 @@ enum Cmd {
         replace: bool,
         #[arg(long, help = "press Enter after typing (foreground only)")]
         submit: bool,
-        #[arg(long, help = "paste via clipboard + Ctrl+V instead of per-character input (foreground only; leaves the text on the clipboard)")]
+        #[arg(long, help = "paste via clipboard + Ctrl+V instead of per-character input (foreground only; the previous clipboard is restored)")]
         paste: bool,
         #[arg(long, help = "after --paste, read the focused control back through UIA and fail on mismatch; never submits when verification fails")]
         verify: bool,
+        #[arg(long, help = "with --paste: leave the text on the clipboard instead of restoring the previous one (old behavior; skips the privacy transaction)")]
+        no_clipboard_restore: bool,
         #[arg(long)]
         record: Option<String>,
         #[arg(long)]
@@ -1141,10 +1149,12 @@ enum Cmd {
     Text {
         #[arg(long)]
         window: String,
-        #[arg(long)]
-        index: usize,
+        #[arg(long, help = "read one element via TextPattern; omit for the whole-window text tail")]
+        index: Option<usize>,
         #[arg(long, default_value_t = 4000, help = "maximum characters returned")]
         max_chars: usize,
+        #[arg(long, default_value_t = 24, help = "tree depth for the whole-window tail")]
+        depth: usize,
         #[arg(long)]
         sandbox: bool,
     },
@@ -1295,6 +1305,10 @@ enum Cmd {
         file: String,
         #[arg(long)]
         continue_on_error: bool,
+        #[arg(long, help = "execute even when a later step fails argv parsing (CUA_BATCH_PREFLIGHT=0)")]
+        no_preflight: bool,
+        #[arg(long, help = "keep going when the user moves the physical mouse (CUA_BATCH_ABORT_ON_MOUSE=0)")]
+        no_abort_on_mouse: bool,
     },
     /// Run a declarative plan: conditions, assertions, retries, timeouts and events
     Plan {
@@ -1831,6 +1845,10 @@ fn main() {
         });
         std::process::exit(code);
     }
+    if std::env::args().nth(1).as_deref() == Some("__uia-invoke") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        std::process::exit(uia::isolated_invoke_child(&args));
+    }
     // The settings app's 推理设备 choice (config `det_backend`) becomes the
     // process-wide detector preference. An explicit CUA_DET_BACKEND in the
     // environment still wins — this only fills it in when unset.
@@ -2039,8 +2057,13 @@ fn dispatch(cmd: Cmd) -> i32 {
                 util::print_json(&report);
                 Ok(if report["ok"].as_bool() == Some(true) { 0 } else { 1 })
             }
-            Cmd::Mcp { config, install, path, client } => {
-                if install {
+            Cmd::Mcp { config, install, verify, path, client } => {
+                if verify {
+                    let report = mcp::verify_client(&client, path.as_deref())
+                        .map_err(anyhow::Error::msg)?;
+                    util::print_json(&report);
+                    Ok(if report["ok"].as_bool() == Some(true) { 0 } else { 1 })
+                } else if install {
                     let report = mcp::install_client(&client, path.as_deref())
                         .map_err(anyhow::Error::msg)?;
                     util::print_json(&report);
@@ -2049,16 +2072,8 @@ fn dispatch(cmd: Cmd) -> i32 {
                     let exe = std::env::current_exe()
                         .map(|p| p.to_string_lossy().to_string())
                         .unwrap_or_else(|_| "cua.exe".into());
-                    let snippet = match client.as_str() {
-                        "agent" | "toml" => format!(
-                            "[mcp_servers.cua]\ncommand = \"{}\"\nargs = [\"mcp\"]",
-                            exe.replace('\\', "\\\\")
-                        ),
-                        _ => format!(
-                            "{{\n  \"mcpServers\": {{\n    \"cua\": {{\n      \"command\": \"{}\",\n      \"args\": [\"mcp\"]\n    }}\n  }}\n}}",
-                            exe.replace('\\', "\\\\")
-                        ),
-                    };
+                    let snippet = mcp::client_snippet(&client, &exe)
+                        .map_err(anyhow::Error::msg)?;
                     util::print_json(&json!({
                         "schema": "cua-mcp-config-v1",
                         "client": client,
@@ -2352,8 +2367,8 @@ fn dispatch(cmd: Cmd) -> i32 {
                 }
                 cmd_click(window, index, x, y, x_pct, y_pct, shot_id, btn, double, &strategy, background, delivery, consume_shot, record, sandbox)
             }
-            Cmd::Type { text, window, index, background, replace, submit, paste, verify, record, sandbox } => {
-                cmd_type(&text, window, index, background, replace, submit, paste, verify, record, sandbox)
+            Cmd::Type { text, window, index, background, replace, submit, paste, verify, no_clipboard_restore, record, sandbox } => {
+                cmd_type(&text, window, index, background, replace, submit, paste, verify, no_clipboard_restore, record, sandbox)
             }
             Cmd::Key { keys, window, confirm, background, record, sandbox } => {
                 cmd_key(&keys, window, confirm, background, record, sandbox)
@@ -2413,8 +2428,8 @@ fn dispatch(cmd: Cmd) -> i32 {
             Cmd::FindItem { window, index, property, value, sandbox } => {
                 cmd_find_item(&window, index, &property, &value, sandbox)
             }
-            Cmd::Text { window, index, max_chars, sandbox } => {
-                cmd_text(&window, index, max_chars, sandbox)
+            Cmd::Text { window, index, max_chars, depth, sandbox } => {
+                cmd_text(&window, index, max_chars, depth, sandbox)
             }
             Cmd::ScrollItem { window, index, align_top, record, sandbox } => {
                 cmd_scroll_item(&window, index, align_top, record, sandbox)
@@ -2456,7 +2471,11 @@ fn dispatch(cmd: Cmd) -> i32 {
                 interval_ms,
             ),
             Cmd::Close { window, confirm, record } => cmd_window_op(&window, "close", record, confirm),
-            Cmd::Batch { file, continue_on_error } => cmd_batch(&file, continue_on_error),
+            Cmd::Batch { file, continue_on_error, no_preflight, no_abort_on_mouse } => {
+                let preflight = !no_preflight && !env_off("CUA_BATCH_PREFLIGHT");
+                let abort_on_mouse = !no_abort_on_mouse && !env_off("CUA_BATCH_ABORT_ON_MOUSE");
+                cmd_batch(&file, continue_on_error, preflight, abort_on_mouse)
+            }
             Cmd::Plan { file, events, timeout_ms, dry_run, max_steps } => {
                 plan::run(&plan::Options { file, events, timeout_ms, dry_run, max_steps })
             }
@@ -2681,6 +2700,62 @@ fn default_suggestion(detail: &str) -> Option<String> {
     None
 }
 
+/// Modal/self-target guards apply to desktop actions, not to process launch or
+/// clipboard-only commands (which carry a foreground target for bookkeeping).
+fn target_guards_apply(cmd: &str) -> bool {
+    !matches!(cmd, "launch" | "open" | "clipboard")
+}
+
+fn target_refusal(cmd: &str, t: &Target) -> Option<ActionRefusal> {
+    if !target_guards_apply(cmd) {
+        return None;
+    }
+    modal_refusal(t).or_else(|| self_target_refusal(t))
+}
+
+/// A modal dialog has disabled the target window. Input aimed at the disabled
+/// owner would go nowhere (or into the dialog by z-order accident).
+fn modal_refusal(t: &Target) -> Option<ActionRefusal> {
+    if t.hwnd.is_invalid() || t.info.hwnd == 0 {
+        return None;
+    }
+    if std::env::var("CUA_ALLOW_MODAL").as_deref() == Ok("1") {
+        return None;
+    }
+    let (popup, detail) = win::blocking_modal(t.hwnd)?;
+    let mut r = ActionRefusal::new("MODAL_BLOCKED", detail).with_suggestion(
+        "dismiss the modal, or target the dialog itself with --window hwnd:<modal hwnd> (CUA_ALLOW_MODAL=1 bypasses this check)",
+    );
+    if !popup.is_invalid() {
+        r = r.with_extra("modal_hwnd", json!(popup.0 as isize));
+    }
+    Some(r)
+}
+
+/// Never drive the MCP client that spawned this server (or an explicitly
+/// protected PID) unless the caller opts in. The agent's own chat window is the
+/// classic accidental target: typing into it can send half-written prompts.
+fn self_target_refusal(t: &Target) -> Option<ActionRefusal> {
+    if t.info.pid == 0 || util::allow_self_target() {
+        return None;
+    }
+    if !util::protected_pids().contains(&t.info.pid) {
+        return None;
+    }
+    Some(
+        ActionRefusal::new(
+            "SELF_TARGET_BLOCKED",
+            format!(
+                "window '{}' (hwnd {:#x}, pid {}) belongs to the MCP host/protected process; refusing to drive it",
+                t.info.title, t.info.hwnd, t.info.pid
+            ),
+        )
+        .with_suggestion(
+            "target the application window instead; set CUA_ALLOW_SELF_TARGET=1 (or CUA_PROTECTED_PIDS) only if this is intentional",
+        ),
+    )
+}
+
 /// Run an action with receipt + optional recording. Returns exit code.
 pub(crate) fn guarded_action<F>(
     cmd_name: &str,
@@ -2752,6 +2827,10 @@ where
             if let Some(r) = stale {
                 refusal = Some(r.clone());
                 (tj, ActionOutcome::refused(r.detail))
+            } else if let Some(r) = target_refusal(&req.cmd, &t) {
+                let outcome = ActionOutcome::refused(r.detail.clone());
+                refusal = Some(r);
+                (tj, outcome)
             } else if let Err(reason) = pre(&cfg, &t) {
                 (tj, ActionOutcome::refused(reason))
             } else {
@@ -2808,7 +2887,34 @@ where
                                 refusal = Some(r.clone());
                                 (tj, outcome)
                             }
-                            None => (tj, ActionOutcome::failed(format!("{e:#}"))),
+                            None => match e.downcast_ref::<crate::uia::InvokeTimeout>() {
+                                Some(t) if t.retry_safe => {
+                                    let r = ActionRefusal::new("uia_invoke_timeout", format!("{t}"))
+                                        .with_suggestion(
+                                            "the element was located but invocation never started; re-observe and retry",
+                                        );
+                                    let outcome = ActionOutcome::refused(r.detail.clone());
+                                    refusal = Some(r);
+                                    (tj, outcome)
+                                }
+                                Some(t) => {
+                                    // The click may have landed before the provider blocked.
+                                    let r = ActionReport::new(format!("{t}"), None)
+                                        .failed_after_dispatch(
+                                            "uia_invoke_timeout",
+                                            "the element may have been invoked; re-observe before retrying",
+                                        );
+                                    let outcome = ActionOutcome {
+                                        status: action::OutcomeStatus::Failed,
+                                        dispatched: true,
+                                        detail: r.detail.clone(),
+                                        state_id: None,
+                                    };
+                                    report = Some(r);
+                                    (tj, outcome)
+                                }
+                                None => (tj, ActionOutcome::failed(format!("{e:#}"))),
+                            },
                         },
                     }
                 }
@@ -2891,16 +2997,31 @@ where
     if receipt.status == "ok" && req.consume_shot {
         util::consume_last_state();
     }
+    // The post-action fingerprint is only consumed by `--record`. Computing it
+    // on every success walks the whole tree again; on a busy target that walk
+    // can block for seconds after the input already landed. Recorded actions
+    // get a bounded walk instead.
+    let mut sig_after: Option<String> = None;
+    if receipt.status == "ok" && req.record.is_some() {
+        if let Some(h) = receipt.target.get("hwnd").and_then(|h| h.as_i64()) {
+            let timeout_ms = std::env::var("CUA_SIG_TIMEOUT_MS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(1500)
+                .clamp(100, 30_000);
+            match util::state_fingerprint_bounded(
+                h as isize,
+                std::time::Duration::from_millis(timeout_ms),
+            ) {
+                Ok(s) => sig_after = Some(s),
+                Err(e) => {
+                    receipt.extra.insert("sig_timeout".into(), json!(true));
+                    eprintln!("warning: {e}; recording has no post-action fingerprint");
+                }
+            }
+        }
+    }
     receipt.elapsed_ms = Some(started.elapsed().as_millis());
-    let sig_after = if receipt.status == "ok" {
-        receipt
-            .target
-            .get("hwnd")
-            .and_then(|h| h.as_i64())
-            .and_then(|h| util::state_fingerprint(h as isize).ok())
-    } else {
-        None
-    };
     let receipt = util::finish_action(&req.meta(), receipt, sig_after.as_deref());
     receipt.print();
     Ok(receipt.exit_code())
@@ -3086,11 +3207,40 @@ fn cmd_apps(all: bool, launchable: bool) -> Result<i32> {
     let wins = win::list_windows(all);
     let fg = win::foreground_hwnd();
     let fg_info = win::snapshot_window(fg);
+    // Per-window reachability: agents should see UIPI blocks in the inventory
+    // instead of learning them from a failed action. Tokens are cached per pid.
+    let me = perm::process(std::process::id());
+    let mut perm_cache: std::collections::HashMap<u32, Value> = std::collections::HashMap::new();
+    let host_pid = util::mcp_host_pid();
+    let mut win_json: Vec<Value> = Vec::with_capacity(wins.len());
+    for w in wins {
+        let target = perm_cache
+            .entry(w.pid)
+            .or_insert_with(|| if w.pid == 0 { json!({}) } else { perm::process(w.pid) });
+        let uipi = if w.pid == 0 {
+            "unknown"
+        } else {
+            match perm::blocked_reason(target, &me) {
+                None => "ok",
+                // Denied query means "cannot prove either way", not "blocked".
+                Some("target_process_denied") => "unknown",
+                Some(_) => "blocked",
+            }
+        };
+        let mut wj = serde_json::to_value(&w).unwrap_or(Value::Null);
+        wj["uipi"] = json!(uipi);
+        wj["integrity"] = target["integrity"].clone();
+        wj["elevated"] = target["elevated"].clone();
+        if host_pid == Some(w.pid) {
+            wj["mcp_host"] = json!(true);
+        }
+        win_json.push(wj);
+    }
     let mut v = json!({
-        "count": wins.len(),
+        "count": win_json.len(),
         "foreground_hwnd": fg.0 as isize,
         "foreground_title": fg_info.map(|w| w.title),
-        "windows": wins,
+        "windows": win_json,
     });
     // Brief is an agent view, not a change to `cua apps --all`: keep only
     // visible, named top-level windows (or the foreground one) so Explorer
@@ -4768,6 +4918,7 @@ fn cmd_type(
     submit: bool,
     paste: bool,
     verify: bool,
+    no_clipboard_restore: bool,
     record: Option<String>,
     sandbox: bool,
 ) -> Result<i32> {
@@ -4780,6 +4931,9 @@ fn cmd_type(
     }
     if verify && !paste {
         bail!("--verify only applies to --paste (per-character typing has no atomic readback point)");
+    }
+    if no_clipboard_restore && !paste {
+        bail!("--no-clipboard-restore only applies to --paste");
     }
     if paste && background {
         bail!("--paste delivers a real Ctrl+V and needs the foreground; drop --background");
@@ -4851,30 +5005,73 @@ fn cmd_type(
                 std::thread::sleep(std::time::Duration::from_millis(30));
             }
             if paste {
-                clipboard_set(&text)?;
+                let mut clip: Option<clipboard::PrivatePaste> = if no_clipboard_restore {
+                    clipboard_set(&text)?;
+                    None
+                } else {
+                    match clipboard::PrivatePaste::begin(&text) {
+                        Ok(c) => Some(c),
+                        Err(e) => {
+                            let msg = format!("{e:#}");
+                            if msg.contains("CLIPBOARD_") {
+                                return Err(anyhow!(ActionRefusal::new(
+                                    "clipboard_unavailable",
+                                    msg
+                                )
+                                .with_suggestion(
+                                    "free the clipboard (or close the app holding it) and retry, or pass --no-clipboard-restore"
+                                )));
+                            }
+                            return Err(e);
+                        }
+                    }
+                };
                 std::thread::sleep(std::time::Duration::from_millis(30));
+                if let Some(c) = &clip {
+                    if let Err(code) = c.verify_ours() {
+                        let detail = match code {
+                            "clipboard_preempted" => {
+                                "the clipboard changed after the private transaction started (a user or app copied something); Ctrl+V was NOT sent"
+                            }
+                            "clipboard_busy" => {
+                                "the clipboard is held by another process; Ctrl+V was NOT sent"
+                            }
+                            _ => "private clipboard ownership was lost; Ctrl+V was NOT sent",
+                        };
+                        return Err(anyhow!(ActionRefusal::new(code, detail).with_suggestion(
+                            "retry when the clipboard is free, or pass --no-clipboard-restore"
+                        )));
+                    }
+                }
                 let paste_combo = input::parse_combo("ctrl+v")?;
                 input::press_combo(&paste_combo)?;
                 // Give the target's paste handler time to update its UIA value.
                 std::thread::sleep(std::time::Duration::from_millis(160));
                 if input::escape_down() {
-                    bail!("user pressed Esc during paste; stopped before submit/verification");
+                    let clip_status = finish_clipboard(&mut clip);
+                    bail!("user pressed Esc during paste; clipboard {clip_status}");
                 }
                 let chars = text.chars().count();
                 if verify {
                     let check = paste_readback(&text, t.info.pid);
                     let matched = check["match"].as_bool().unwrap_or(false);
+                    let clip_status = finish_clipboard(&mut clip);
                     if !matched {
-                        return Ok(ActionReport::new(
-                            format!("pasted {chars} chars via clipboard but readback did not match; clipboard still holds the text"),
-                            None,
-                        )
-                        .with_route("send_input")
-                        .with_extra("paste_verify", check)
-                        .failed_after_dispatch(
-                            "paste_verify_failed",
-                            "readback mismatch — Enter was NOT sent; check focus/clipboard contents, or drop --verify and inspect with get-value",
-                        ));
+                        return Ok(
+                            ActionReport::new(
+                                format!(
+                                    "pasted {chars} chars via clipboard but readback did not match; clipboard {clip_status}"
+                                ),
+                                None,
+                            )
+                            .with_route("send_input")
+                            .with_extra("paste_verify", check)
+                            .with_extra("clipboard_restore", json!(clip_status))
+                            .failed_after_dispatch(
+                                "paste_verify_failed",
+                                "readback mismatch — Enter was NOT sent; check focus/clipboard contents, or drop --verify and inspect with get-value",
+                            ),
+                        );
                     }
                     if submit {
                         std::thread::sleep(std::time::Duration::from_millis(30));
@@ -4884,30 +5081,33 @@ fn cmd_type(
                     let method = check["method"].as_str().unwrap_or("uia");
                     return Ok(ActionReport::new(
                         format!(
-                            "pasted {chars} chars via clipboard (Ctrl+V), verified via {method}{}; clipboard still holds the text",
+                            "pasted {chars} chars via clipboard (Ctrl+V), verified via {method}{}; clipboard {clip_status}",
                             if submit { ", submitted" } else { "" }
                         ),
                         None,
                     )
                     .with_route("send_input")
                     .with_effect("verified")
-                    .with_extra("paste_verify", check));
+                    .with_extra("paste_verify", check)
+                    .with_extra("clipboard_restore", json!(clip_status)));
                 }
                 if submit {
                     std::thread::sleep(std::time::Duration::from_millis(30));
                     let enter = input::parse_combo("enter")?;
                     input::press_combo(&enter)?;
                 }
+                let clip_status = finish_clipboard(&mut clip);
                 return Ok(ActionReport::new(
                     format!(
-                        "pasted {chars} chars via clipboard (Ctrl+V){}; clipboard still holds the text",
+                        "pasted {chars} chars via clipboard (Ctrl+V){}; clipboard {clip_status}",
                         if submit { ", submitted" } else { "" }
                     ),
                     None,
                 )
                 .with_route("send_input")
                 .with_effect("unverifiable")
-                .with_extra("paste_verify", json!({"requested": false})));
+                .with_extra("paste_verify", json!({"requested": false}))
+                .with_extra("clipboard_restore", json!(clip_status)));
             }
             input::type_text(&text)?;
             if submit {
@@ -4928,6 +5128,13 @@ fn cmd_type(
 
 fn normalize_newlines(s: &str) -> String {
     s.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+fn finish_clipboard(clip: &mut Option<clipboard::PrivatePaste>) -> String {
+    match clip {
+        Some(c) => c.restore(),
+        None => "kept".into(),
+    }
 }
 
 /// Compare the text a paste intended with what the focused control reports.
@@ -5614,21 +5821,45 @@ fn cmd_find_item(
     Ok(0)
 }
 
-fn cmd_text(sel: &str, index: usize, max_chars: usize, sandbox: bool) -> Result<i32> {
+fn cmd_text(
+    sel: &str,
+    index: Option<usize>,
+    max_chars: usize,
+    depth: usize,
+    sandbox: bool,
+) -> Result<i32> {
     if sandbox {
-        return sandbox::cmd_text(sel, index, max_chars);
+        let idx = index.ok_or_else(|| {
+            anyhow!("--sandbox text needs --index (whole-window UIA walks run in the active session)")
+        })?;
+        return sandbox::cmd_text(sel, idx, max_chars);
     }
     let t = resolve_target(sel)?;
-    let rid = rid_for_index(t.info.hwnd, index)?;
-    let (text, truncated) = uia::text_element(t.hwnd, &rid, max_chars)?;
-    util::print_json(&json!({
-        "schema": "cua-text-v1",
-        "window": target_json(&t),
-        "index": index,
-        "chars": text.chars().count(),
-        "truncated": truncated,
-        "text": text,
-    }));
+    if let Some(index) = index {
+        let rid = rid_for_index(t.info.hwnd, index)?;
+        let (text, truncated) = uia::text_element(t.hwnd, &rid, max_chars)?;
+        util::print_json(&json!({
+            "schema": "cua-text-v1",
+            "window": target_json(&t),
+            "index": index,
+            "chars": text.chars().count(),
+            "truncated": truncated,
+            "text": text,
+        }));
+    } else {
+        let (text, node_count, truncated, tree_truncated) =
+            uia::window_text_tail(t.hwnd, max_chars, depth)?;
+        util::print_json(&json!({
+            "schema": "cua-text-v1",
+            "window": target_json(&t),
+            "index": Value::Null,
+            "node_count": node_count,
+            "chars": text.chars().count(),
+            "truncated": truncated,
+            "tree_truncated": tree_truncated,
+            "text": text,
+        }));
+    }
     Ok(0)
 }
 
@@ -5712,6 +5943,9 @@ fn cmd_clipboard(op: ClipOp) -> Result<i32> {
                         foreground: false,
                         rect: [0, 0, 0, 0],
                         desktop_area: false,
+                        cloaked: false,
+                        hung: false,
+                        z_order: 0,
                     });
                     Ok(Target { info, hwnd: h })
                 },
@@ -5909,6 +6143,9 @@ fn cmd_launch_aumid(
                     foreground: false,
                     rect: [0, 0, 0, 0],
                     desktop_area: false,
+                    cloaked: false,
+                    hung: false,
+                    z_order: 0,
                 },
                 hwnd: windows::Win32::Foundation::HWND::default(),
             })
@@ -5985,7 +6222,7 @@ fn cmd_launch(
             info: WinInfo {
                 hwnd: 0, title: exe.clone(), class: String::new(), pid: 0,
                 process: exe.clone(), exe_path: exe.clone(), visible: false, minimized: false, maximized: false,
-                foreground: false, rect: [0, 0, 0, 0], desktop_area: false,
+                foreground: false, rect: [0, 0, 0, 0], desktop_area: false, cloaked: false, hung: false, z_order: 0,
             },
             hwnd: windows::Win32::Foundation::HWND::default(),
         }),
@@ -6215,7 +6452,7 @@ fn cmd_open(name: &str, background: bool, ack_existing: bool, record: Option<Str
             info: WinInfo {
                 hwnd: 0, title: name.clone(), class: String::new(), pid: 0,
                 process: String::new(), exe_path: String::new(), visible: false, minimized: false, maximized: false,
-                foreground: false, rect: [0, 0, 0, 0], desktop_area: false,
+                foreground: false, rect: [0, 0, 0, 0], desktop_area: false, cloaked: false, hung: false, z_order: 0,
             },
             hwnd: windows::Win32::Foundation::HWND::default(),
         }),
@@ -6765,14 +7002,96 @@ fn cmd_settings() -> Result<i32> {
     Ok(0)
 }
 
-fn cmd_batch(file: &str, continue_on_error: bool) -> Result<i32> {
+fn env_off(name: &str) -> bool {
+    matches!(
+        std::env::var(name).as_deref(),
+        Ok("0") | Ok("false") | Ok("off")
+    )
+}
+
+/// Validate every statically-known step before the first one can mutate the
+/// desktop. Steps that read batch variables (`${...}`) cannot be parsed yet and
+/// pre-clap proxies (`child`, native hosts) have their own argument grammar.
+fn preflight_batch(steps: &[BatchStep]) -> Vec<Value> {
+    let mut errors = Vec::new();
+    for (i, step) in steps.iter().enumerate() {
+        if step.argv.is_empty() {
+            errors.push(json!({"step": i, "argv": step.argv, "error": "empty argv"}));
+            continue;
+        }
+        if step.argv.iter().any(|a| a.contains("${")) {
+            continue;
+        }
+        let first = step.argv[0].as_str();
+        if matches!(
+            first,
+            "child" | "__uia-invoke" | "__capture-helper" | "rfb" | "vnc"
+        ) || first.starts_with("chrome-extension://")
+        {
+            continue;
+        }
+        let mut argv = Vec::with_capacity(step.argv.len() + 1);
+        argv.push("cua.exe".to_string());
+        argv.extend(step.argv.iter().cloned());
+        if let Err(e) = Cli::try_parse_from(argv) {
+            use clap::error::ErrorKind;
+            if matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) {
+                continue;
+            }
+            errors.push(json!({"step": i, "argv": step.argv, "error": e.to_string()}));
+        }
+    }
+    errors
+}
+
+fn cmd_batch(
+    file: &str,
+    continue_on_error: bool,
+    preflight: bool,
+    abort_on_mouse: bool,
+) -> Result<i32> {
     let raw = std::fs::read_to_string(file)?.trim_start_matches('\u{feff}').to_string();
     let v: Value = serde_json::from_str(&raw)?;
     let steps = parse_steps(&v)?;
+    if preflight {
+        let errors = preflight_batch(&steps);
+        if !errors.is_empty() {
+            util::print_json(&json!({
+                "schema": "cua-batch-result-v1",
+                "ok": false,
+                "validated": false,
+                "preflight_errors": errors,
+                "steps": [],
+            }));
+            return Ok(1);
+        }
+    }
+    let watch = if abort_on_mouse {
+        user_watch::MoveWatch::start()
+    } else {
+        None
+    };
+    let watch_status = if abort_on_mouse {
+        if watch.is_some() { "armed" } else { "unavailable" }
+    } else {
+        "off"
+    };
+    let mut interrupted = false;
     let mut vars: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
     let mut results = Vec::new();
     let mut codes = Vec::new();
     for (i, step) in steps.iter().enumerate() {
+        if watch.as_ref().map(|w| w.moved()).unwrap_or(false) {
+            interrupted = true;
+            codes.push(1);
+            results.push(json!({
+                "step": i,
+                "argv": step.argv,
+                "skipped": true,
+                "reason": "user moved the physical mouse",
+            }));
+            break;
+        }
         let argv: Vec<String> = match step.argv.iter().map(|a| expand_arg(a, &vars)).collect::<Result<Vec<_>>>() {
             Ok(a) => a,
             Err(e) => {
@@ -6814,13 +7133,23 @@ fn cmd_batch(file: &str, continue_on_error: bool) -> Result<i32> {
             break;
         }
     }
-    let ok = codes.iter().all(|c| *c == 0);
-    util::print_json(&json!({
+    // Movement during the final step has no remaining work to stop; the step
+    // itself already completed, so a finished batch is not turned red.
+    let ok = !interrupted && codes.iter().all(|c| *c == 0);
+    let mut out = json!({
         "schema": "cua-batch-result-v1",
         "steps": results,
         "variables": vars.keys().collect::<Vec<_>>(),
         "ok": ok,
-    }));
+        "preflight": if preflight { "passed" } else { "skipped" },
+        "user_move_watch": watch_status,
+    });
+    if interrupted {
+        out["interrupted_by_user"] = json!(true);
+        out["code"] = json!("interrupted_by_user");
+        out["detail"] = json!("user moved the physical mouse; remaining steps were not run");
+    }
+    util::print_json(&out);
     Ok(if ok { 0 } else { 1 })
 }
 

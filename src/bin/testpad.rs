@@ -31,6 +31,7 @@ const IDC_TRACK: isize = 1005;
 const IDC_HIT: isize = 1006;
 const IDC_LIST2: isize = 1007;
 const IDC_OCR: isize = 1008;
+const IDC_SLOW: isize = 1009;
 
 const BS_AUTOCHECKBOX: u32 = 0x0003;
 const LBS_NOTIFY: u32 = 0x0001;
@@ -197,11 +198,34 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 SendMessageW(track, TBM_SETPOS, WPARAM(1), LPARAM(25));
                 SendMessageW(track, TBM_SETTICFREQ, WPARAM(10), LPARAM(0));
             }
+            if std::env::args().any(|a| a == "--slow-button") {
+                // Opt-in fixture for the bounded-invoke test; default layouts
+                // keep the historical control order.
+                let _ = CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("BUTTON"),
+                    w!("SlowInvoke"),
+                    WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0),
+                    220, 400, 140, 30,
+                    hwnd,
+                    HMENU(IDC_SLOW as *mut _),
+                    windows::Win32::Foundation::HINSTANCE(hinstance.0),
+                    None,
+                );
+            }
             LRESULT(0)
         }
         WM_COMMAND => {
-            if (wp.0 as isize & 0xFFFF) == IDC_BTN {
+            let id = wp.0 as isize & 0xFFFF;
+            if id == IDC_BTN {
                 append_mark();
+            }
+            if id == IDC_SLOW {
+                // Deliberately block the UI thread: this is the bounded-invoke
+                // fixture. The click handler must not let a UIA Invoke hang the
+                // caller forever.
+                std::thread::sleep(std::time::Duration::from_millis(6000));
+                append_line("SLOW_DONE");
             }
             LRESULT(0)
         }

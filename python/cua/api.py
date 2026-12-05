@@ -220,6 +220,7 @@ def type(
     observation_id: str | None = None,
     paste: bool = False,
     verify: bool = False,
+    no_clipboard_restore: bool = False,
     **kwargs: Any,
 ) -> dict:
     obs_id = _obs_id(window, hwnd, observation_id)
@@ -234,6 +235,8 @@ def type(
         req["paste"] = True
         if verify:
             req["verify"] = True
+        if no_clipboard_restore:
+            req["no_clipboard_restore"] = True
     if index is not None:
         req["index"] = int(index)
         if obs_id:

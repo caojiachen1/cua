@@ -871,6 +871,36 @@ pub fn input_policy() -> String {
         .to_ascii_lowercase()
 }
 
+/// The MCP client that spawned this CLI, exported by `cua mcp` for its child
+/// tool calls. Direct CLI runs leave it unset and therefore have no self-guard.
+pub fn mcp_host_pid() -> Option<u32> {
+    std::env::var("CUA_MCP_HOST_PID")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|p| *p != 0)
+}
+
+pub fn protected_pids() -> Vec<u32> {
+    let mut out = Vec::new();
+    if let Some(host) = mcp_host_pid() {
+        out.push(host);
+    }
+    if let Ok(list) = std::env::var("CUA_PROTECTED_PIDS") {
+        for part in list.split(',') {
+            if let Ok(pid) = part.trim().parse::<u32>() {
+                if pid != 0 && !out.contains(&pid) {
+                    out.push(pid);
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn allow_self_target() -> bool {
+    std::env::var("CUA_ALLOW_SELF_TARGET").as_deref() == Ok("1")
+}
+
 /// Config lives in the bootstrap directory, not in the movable data root:
 /// `data_root` is read from this file to find everything else.
 pub fn config_path() -> std::path::PathBuf {
@@ -1045,6 +1075,25 @@ pub fn state_fingerprint(hwnd: isize) -> Result<String> {
     let h = windows::Win32::Foundation::HWND(hwnd as *mut _);
     let sig = crate::uia::tree_signature(h)?;
     Ok(format!("{:x}", fnv1a(sig.as_bytes())))
+}
+
+/// Fingerprint used only by `--record`: bound it so a busy target cannot stall
+/// the action receipt after the input already landed.
+pub fn state_fingerprint_bounded(hwnd: isize, timeout: std::time::Duration) -> Result<String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("cua-sig".into())
+        .spawn(move || {
+            let _ = tx.send(state_fingerprint(hwnd));
+        })
+        .map_err(|e| anyhow::anyhow!("spawn fingerprint thread: {e}"))?;
+    match rx.recv_timeout(timeout) {
+        Ok(r) => r,
+        Err(_) => anyhow::bail!(
+            "state fingerprint timed out after {} ms",
+            timeout.as_millis()
+        ),
+    }
 }
 
 pub fn fnv1a(bytes: &[u8]) -> u64 {

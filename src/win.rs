@@ -2,7 +2,9 @@
 use anyhow::{anyhow, bail, Result};
 use serde::Serialize;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
@@ -16,12 +18,13 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::System::Threading::AttachThreadInput;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetForegroundWindow, GetSystemMetrics,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, GetWindowRect, IsIconic,
-    IsWindow, IsWindowVisible, IsZoomed, SetForegroundWindow, ShowWindow, BringWindowToTop,
-    SW_RESTORE, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    EnumWindows, GetClassNameW, GetForegroundWindow, GetSystemMetrics, GetWindow,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, GetWindowRect,
+    IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    SetForegroundWindow, ShowWindow, BringWindowToTop, GW_ENABLEDPOPUP, SW_RESTORE, SM_CXSCREEN,
+    SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 
 #[derive(Serialize, Clone, Debug)]
 pub struct WinInfo {
@@ -38,6 +41,12 @@ pub struct WinInfo {
     pub foreground: bool,
     pub rect: [i32; 4],
     pub desktop_area: bool, // covers the whole virtual screen (desktop/shell windows)
+    /// DWM cloak bit: UWP ghost windows are "visible" but not on screen.
+    pub cloaked: bool,
+    /// The window's message loop is not pumping (IsHungAppWindow).
+    pub hung: bool,
+    /// 0-based Z-order position in the last EnumWindows result.
+    pub z_order: usize,
 }
 
 pub fn dpi_aware() {
@@ -226,7 +235,12 @@ pub fn list_windows(include_invisible: bool) -> Vec<WinInfo> {
             let _ = EnumWindows(Some(enum_cb), LPARAM(0));
         }
         let mut out = ENUM_OUT.with(|c| std::mem::take(&mut *c.borrow_mut()));
-        out.retain(|w| include_invisible || w.visible);
+        // Cloaked UWP ghosts are "visible" yet never on screen; showing them in
+        // the default inventory makes targets ambiguous. --all still lists them.
+        out.retain(|w| include_invisible || (w.visible && !w.cloaked));
+        for (i, w) in out.iter_mut().enumerate() {
+            w.z_order = i;
+        }
         out
     })
 }
@@ -281,6 +295,15 @@ pub fn snapshot_window(hwnd: HWND) -> Option<WinInfo> {
         let (vx, vy, vw, vh, _, _) = screen_metrics();
         let desktop_area =
             rect[0] <= vx && rect[1] <= vy && rect[2] >= vw && rect[3] >= vh && vw > 100;
+        let mut cloaked_bit = 0u32;
+        let cloaked = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked_bit as *mut u32 as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked_bit != 0;
         Some(WinInfo {
             hwnd: hwnd.0 as isize,
             title,
@@ -294,7 +317,47 @@ pub fn snapshot_window(hwnd: HWND) -> Option<WinInfo> {
             foreground: GetForegroundWindow() == hwnd,
             rect,
             desktop_area,
+            cloaked,
+            hung: IsHungAppWindow(hwnd).as_bool(),
+            z_order: 0,
         })
+    }
+}
+
+/// The enabled popup that disabled `hwnd` (a modal dialog), if any.
+/// Windows disables the owner window while a modal child is up, so
+/// `IsWindowEnabled` is the reliable signal; `GW_ENABLEDPOPUP` names it.
+pub fn blocking_modal(hwnd: HWND) -> Option<(HWND, String)> {
+    unsafe {
+        if !IsWindow(hwnd).as_bool() || IsWindowEnabled(hwnd).as_bool() {
+            return None;
+        }
+        let popup = GetWindow(hwnd, GW_ENABLEDPOPUP).unwrap_or_default();
+        if !popup.is_invalid() && popup.0 != hwnd.0 && IsWindow(popup).as_bool() {
+            let title = window_text(popup);
+            let title = if title.trim().is_empty() {
+                format!("[{}]", window_class(popup))
+            } else {
+                title
+            };
+            Some((
+                popup,
+                format!(
+                    "MODAL_BLOCKED: window hwnd:{} is disabled by modal dialog {title:?} (hwnd:{}); target the dialog with --window hwnd:{} or dismiss it first",
+                    hwnd.0 as isize,
+                    popup.0 as isize,
+                    popup.0 as isize
+                ),
+            ))
+        } else {
+            Some((
+                HWND::default(),
+                format!(
+                    "MODAL_BLOCKED: window hwnd:{} is disabled by a modal popup; dismiss it or target the popup directly",
+                    hwnd.0 as isize
+                ),
+            ))
+        }
     }
 }
 
@@ -302,6 +365,19 @@ pub fn snapshot_window(hwnd: HWND) -> Option<WinInfo> {
 
 pub fn resolve_window(sel: &str) -> Result<HWND> {
     let sel = sel.trim();
+    if let Some(rest) = sel.strip_prefix("hwnd:") {
+        let rest = rest.trim();
+        let num: isize = if let Some(hex) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
+            isize::from_str_radix(hex, 16).map_err(|_| anyhow!("bad hwnd '{rest}'"))?
+        } else {
+            rest.parse().map_err(|_| anyhow!("bad hwnd '{rest}'"))?
+        };
+        let h = HWND(num as *mut _);
+        if unsafe { IsWindow(h).as_bool() } {
+            return Ok(h);
+        }
+        bail!("window handle {num} does not exist");
+    }
     if let Some(rest) = sel.strip_prefix("pid:") {
         let pid: u32 = rest.parse().map_err(|_| anyhow!("bad pid '{rest}'"))?;
         let cands: Vec<WinInfo> = list_windows(true).into_iter().filter(|w| w.pid == pid).collect();

@@ -24,6 +24,9 @@ if (-not $env:CUA_TEST_TESTPAD) {
 if (-not $env:CUA_DATA_DIR) {
     $env:CUA_DATA_DIR = Join-Path $env:TEMP ("cua-e2e-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
 }
+# A human using the mouse would otherwise abort batch steps mid-suite; the
+# long suites need determinism. Set CUA_BATCH_ABORT_ON_MOUSE=1 to exercise it.
+if (-not $env:CUA_BATCH_ABORT_ON_MOUSE) { $env:CUA_BATCH_ABORT_ON_MOUSE = "0" }
 New-Item -ItemType Directory -Force -Path $env:CUA_DATA_DIR | Out-Null
 Write-Host ("== cli    : {0}" -f $env:CUA_TEST_BIN) -ForegroundColor Cyan
 Write-Host ("== sha256 : {0}" -f (Get-FileHash $env:CUA_TEST_BIN -Algorithm SHA256).Hash) -ForegroundColor Cyan
