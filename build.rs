@@ -51,9 +51,40 @@ fn main() {
     println!("cargo:rustc-link-arg-bins={}", res_file.display());
 }
 
-/// Locate the SDK's resource compiler without assuming one machine's layout:
-/// CUA_RC_PATH wins, then the usual SDK roots (CI ships the SDK under
-/// Program Files (x86)), then whatever `rc.exe` PATH resolves to.
+/// SDK root from `HKLM\SOFTWARE\Microsoft\Windows Kits\Installed Roots`.
+/// `reg.exe` keeps this dependency-free; a missing key just falls through to
+/// the other probes. This is also the only probe that finds an SDK installed on
+/// a drive other than the system one without guessing drive letters.
+fn kits_root_from_registry() -> Option<PathBuf> {
+    for key in [
+        r"HKLM\SOFTWARE\Microsoft\Windows Kits\Installed Roots",
+        r"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows Kits\Installed Roots",
+    ] {
+        let Ok(output) = Command::new("reg")
+            .args(["query", key, "/v", "KitsRoot10"])
+            .output()
+        else {
+            continue;
+        };
+        if !output.status.success() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        for line in text.lines() {
+            if let Some(index) = line.find("REG_SZ") {
+                let root = PathBuf::from(line[index + "REG_SZ".len()..].trim());
+                if root.is_dir() {
+                    return Some(root);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Locate the SDK's resource compiler without assuming any machine's layout:
+/// `CUA_RC_PATH` wins, then the installed SDK (registry, `WindowsSdkDir`, the
+/// Program Files roots), then whatever `rc.exe` PATH resolves to.
 fn find_rc() -> Option<PathBuf> {
     if let Some(set) = env::var_os("CUA_RC_PATH").map(PathBuf::from) {
         if set.is_file() {
@@ -61,12 +92,17 @@ fn find_rc() -> Option<PathBuf> {
         }
     }
     let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(kits) = kits_root_from_registry() {
+        roots.push(kits.join("bin"));
+    }
+    if let Some(kits) = env::var_os("WindowsSdkDir").map(PathBuf::from) {
+        roots.push(kits.join("bin"));
+    }
     for var in ["ProgramFiles(x86)", "ProgramFiles"] {
         if let Some(dir) = env::var_os(var) {
             roots.push(PathBuf::from(dir).join("Windows Kits").join("10").join("bin"));
         }
     }
-    roots.push(PathBuf::from(r"D:\Windows Kits\10\bin"));
     // Newest SDK version that ships an x64 rc.exe wins.
     let mut found: Vec<(Vec<u64>, PathBuf)> = Vec::new();
     for root in roots {
