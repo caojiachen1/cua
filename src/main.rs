@@ -50,6 +50,7 @@ mod shot_index;
 mod skills;
 mod startapps;
 mod stream;
+mod surface;
 mod traj;
 mod uia;
 mod user_watch;
@@ -1908,6 +1909,9 @@ fn main() {
             if let Some(code) = rfb::maybe_rfb(&raw) {
                 return code;
             }
+            if let Some(code) = surface::intercept(&mut raw) {
+                return code;
+            }
             let cli = Cli::parse_from(&raw);
             util::apply_brief_flag(cli.brief);
             if cli_host::should_proxy(&cli.cmd) {
@@ -1946,7 +1950,9 @@ pub(crate) fn run_cli_argv(argv: &[String]) -> i32 {
     util::clear_revision_override();
     guard::clear_mode();
     util::set_brief(false);
-    let cli = match Cli::try_parse_from(argv) {
+    let mut raw = argv.to_vec();
+    surface::rewrite_group(&mut raw);
+    let cli = match Cli::try_parse_from(&raw) {
         Ok(cli) => cli,
         Err(e) => {
             let _ = e.print();

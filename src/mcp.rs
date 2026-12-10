@@ -1,19 +1,37 @@
 // mcp.rs — desktop MCP server.
 //
 // `cua mcp` speaks newline-delimited JSON-RPC 2.0 on stdin/stdout and exposes a
-// small, stable tool surface. Every tool runs the real CLI as a child process
+// small, stable tool surface. Typed tools run the real CLI as a child process
 // with `--brief`, so the MCP world and the CLI world cannot drift: a tool call
 // produces exactly the receipt/observation a shell user would see, and the
 // subprocess boundary keeps stdout clean for the protocol.
 //
-// Tools are intentionally fewer than the CLI: the agent-facing core loop
-// (apps/state/act/verify) plus batch, python, recording and doctor.
+// Tools are intentionally fewer than the CLI: the agent-facing core loop plus
+// vision/perception/locator/window helpers. `cua_cli` is the escape hatch that
+// runs any CLI command verbatim, so reachability is 79/79 without making every
+// command a tool; it does not inject `--brief`.
+use base64::Engine as _;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::io::{BufRead, Write as _};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const PROTOCOL: &str = "2025-06-18";
+const SUPPORTED_PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+
+/// Answer with the client's version when supported, otherwise with our latest.
+/// The spec forbids silently echoing a version we do not implement.
+fn negotiate_protocol(requested: Option<&str>) -> &'static str {
+    requested
+        .and_then(|v| SUPPORTED_PROTOCOLS.iter().find(|x| **x == v).copied())
+        .unwrap_or(PROTOCOL)
+}
+
+fn id_key(id: &Value) -> String {
+    id.to_string()
+}
 
 fn mutating_tool(name: &str) -> bool {
     matches!(
@@ -29,6 +47,9 @@ fn mutating_tool(name: &str) -> bool {
             | "cua_batch"
             | "cua_python"
             | "cua_rec"
+            | "cua_cli"
+            | "cua_window"
+            | "cua_locator"
     )
 }
 
@@ -61,8 +82,11 @@ fn mcp_host_pid() -> u32 {
 pub fn serve_stdio() -> ! {
     eprintln!("[cua-mcp] cua {} stdio server started", env!("CARGO_PKG_VERSION"));
     let stdin = std::io::stdin();
-    let stdout = std::io::stdout();
-    let mut out = stdout.lock();
+    let out = Arc::new(Mutex::new(std::io::stdout()));
+    // request id -> cancellation token, so `notifications/cancelled` can stop a
+    // running tool instead of waiting for its deadline.
+    let cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> = Arc::new(Mutex::new(HashMap::new()));
+    let mut workers: Vec<std::thread::JoinHandle<()>> = Vec::new();
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
         if line.trim().is_empty() {
@@ -76,24 +100,49 @@ pub fn serve_stdio() -> ! {
             }
         };
         let id = msg.get("id").cloned().unwrap_or(Value::Null);
-        if id.is_null() {
-            continue; // notification
-        }
         let method = msg
             .get("method")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
         let params = msg.get("params").cloned().unwrap_or(json!({}));
-        let reply = match dispatch(&method, &params) {
-            Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
-            Err((code, message)) => json!({
-                "jsonrpc": "2.0", "id": id,
-                "error": {"code": code, "message": message, "data": Value::Null},
-            }),
-        };
-        let _ = writeln!(out, "{reply}");
-        let _ = out.flush();
+        if id.is_null() {
+            if method == "notifications/cancelled" {
+                if let Some(key) = params.get("requestId").map(id_key) {
+                    if let Some(token) = cancels.lock().unwrap().get(&key).cloned() {
+                        token.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+            continue; // other notifications need no answer
+        }
+        let key = id_key(&id);
+        let token = Arc::new(AtomicBool::new(false));
+        cancels.lock().unwrap().insert(key.clone(), token.clone());
+        let out = Arc::clone(&out);
+        let cancels = Arc::clone(&cancels);
+        // One worker per request: the read loop must stay free to receive
+        // cancellations while a long tool (state/batch/python) is running.
+        workers.push(std::thread::spawn(move || {
+            let reply = match dispatch(&method, &params, &token) {
+                Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+                Err((code, message)) => json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "error": {"code": code, "message": message, "data": Value::Null},
+                }),
+            };
+            cancels.lock().unwrap().remove(&key);
+            if let Ok(mut w) = out.lock() {
+                let _ = writeln!(w, "{reply}");
+                let _ = w.flush();
+            }
+        }));
+    }
+    // A piped client may close stdin right after its last request (the
+    // `--verify` handshake does). Drain in-flight work so those replies are not
+    // lost to process::exit.
+    for worker in workers {
+        let _ = worker.join();
     }
     eprintln!("[cua-mcp] stdin closed; exiting");
     std::process::exit(0);
@@ -101,17 +150,20 @@ pub fn serve_stdio() -> ! {
 
 type RpcError = (i64, String);
 
-fn dispatch(method: &str, params: &Value) -> Result<Value, RpcError> {
+fn dispatch(method: &str, params: &Value, cancel: &Arc<AtomicBool>) -> Result<Value, RpcError> {
     match method {
-        "initialize" => Ok(json!({
-            "protocolVersion": params.get("protocolVersion").cloned().unwrap_or(json!(PROTOCOL)),
-            "capabilities": {"tools": {"listChanged": false}},
-            "serverInfo": {"name": "cua", "version": env!("CARGO_PKG_VERSION")},
-            "instructions": "Drive the local Windows desktop. Observe with cua_state, act with cua_click/cua_type/cua_key, confirm with cua_verify. Prefer element indices over coordinates; pass the observation's revision back as `revision` on the next action.",
-        })),
+        "initialize" => {
+            let requested = params.get("protocolVersion").and_then(|v| v.as_str());
+            Ok(json!({
+                "protocolVersion": negotiate_protocol(requested),
+                "capabilities": {"tools": {"listChanged": false}},
+                "serverInfo": {"name": "cua", "version": env!("CARGO_PKG_VERSION")},
+                "instructions": "Drive the local Windows desktop. Observe with cua_state, act with cua_click/cua_type/cua_key, confirm with cua_verify. Prefer element indices over coordinates; pass the observation's revision back as `revision` on the next action. cua_cli runs any CLI command with structured output.",
+            }))
+        }
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({"tools": catalog()})),
-        "tools/call" => tools_call(params),
+        "tools/call" => tools_call(params, cancel),
         _ => Err((-32601, format!("method \"{method}\" not found"))),
     }
 }
@@ -393,11 +445,136 @@ pub(crate) fn catalog() -> Vec<Value> {
             }),
         ),
         tool(
+            "cua_shot",
+            "Capture a window, the screen, or a region to a PNG/JPEG file and return it as image content.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "window": {"type": "string"},
+                    "screen": {"type": "boolean", "description": "capture the whole virtual screen instead of one window"},
+                    "region": {"type": "string", "description": "crop as x,y,w,h in captured-image pixels"},
+                    "jpeg": {"type": "boolean"},
+                    "quality": {"type": "integer", "minimum": 1, "maximum": 100},
+                    "out": {"type": "string", "description": "output path; a temp .png is used when omitted"}
+                },
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "cua_ocr",
+            "Run local OCR over a window, the screen, or an image file; returns lines with boxes.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "window": {"type": "string"},
+                    "screen": {"type": "boolean"},
+                    "file": {"type": "string"},
+                    "max_lines": {"type": "integer", "minimum": 1},
+                    "regex": {"type": "string"},
+                    "backend": {"type": "string", "enum": ["windows", "ppocr"]},
+                    "min_confidence": {"type": "number", "minimum": 0, "maximum": 1}
+                },
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "cua_ground",
+            "Resolve a text query to UIA element indices and screen coordinates.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "window": {"type": "string"},
+                    "query": {"type": "string"}
+                },
+                "required": ["window", "query"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "cua_window",
+            "Window lifecycle: close, resize, minimize, maximize or restore.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["close", "resize", "minimize", "maximize", "restore"]},
+                    "window": {"type": "string"},
+                    "width": {"type": "integer", "minimum": 50},
+                    "height": {"type": "integer", "minimum": 50},
+                    "x": {"type": "integer"},
+                    "y": {"type": "integer"},
+                    "confirm": {"type": "boolean", "description": "required for close (Always-Confirm level)"}
+                },
+                "required": ["action", "window"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "cua_locator",
+            "Save, resolve, inspect or act through a stable element locator.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["save", "list", "show", "delete", "click", "set_value", "get_value", "toggle", "select", "expand"]},
+                    "name": {"type": "string"},
+                    "window": {"type": "string", "description": "save only"},
+                    "index": {"type": "integer", "minimum": 0, "description": "save only"},
+                    "value": {"type": "string", "description": "set_value only"},
+                    "clear": {"type": "boolean", "description": "set_value only"},
+                    "double": {"type": "boolean"},
+                    "right": {"type": "boolean"},
+                    "middle": {"type": "boolean"},
+                    "background": {"type": "boolean"},
+                    "on": {"type": "boolean", "description": "toggle only: force on"},
+                    "off": {"type": "boolean", "description": "toggle only: force off"},
+                    "collapse": {"type": "boolean", "description": "expand action only: collapse instead"}
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "cua_cli",
+            "Run any CUA CLI command and return its parsed receipt. Equivalent to invoking cua.exe directly; use `cua help --json` for the command table.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "argv": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "command and flags, e.g. [\"ocr\",\"--window\",\"Notepad\"]"},
+                    "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 300000},
+                    "stdin": {"type": "string", "description": "optional text piped to the command's stdin"}
+                },
+                "required": ["argv"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
             "cua_doctor",
             "One-call health report with canonical checks (binary, UIA, capture, lease, browser, child session, skills).",
             json!({"type": "object", "properties": {}, "additionalProperties": false}),
         ),
     ]
+}
+
+fn read_only_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "cua_apps"
+            | "cua_state"
+            | "cua_text"
+            | "cua_doctor"
+            | "cua_verify"
+            | "cua_settle"
+            | "cua_wait"
+            | "cua_shot"
+            | "cua_ocr"
+            | "cua_ground"
+    )
+}
+
+fn destructive_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "cua_key" | "cua_set_value" | "cua_launch" | "cua_window" | "cua_batch" | "cua_python" | "cua_cli"
+    )
 }
 
 fn tool(name: &str, description: &str, mut input_schema: Value) -> Value {
@@ -422,7 +599,21 @@ fn tool(name: &str, description: &str, mut input_schema: Value) -> Value {
             }),
         );
     }
-    json!({"name": name, "description": description, "inputSchema": input_schema})
+    let read_only = read_only_tool(name);
+    let cmd = name.strip_prefix("cua_").unwrap_or(name);
+    let title = crate::surface::about(cmd).unwrap_or(description);
+    json!({
+        "name": name,
+        "title": title,
+        "description": description,
+        "annotations": {
+            "readOnlyHint": read_only,
+            "destructiveHint": destructive_tool(name),
+            "idempotentHint": read_only,
+            "openWorldHint": matches!(name, "cua_cli" | "cua_launch" | "cua_batch" | "cua_python"),
+        },
+        "inputSchema": input_schema
+    })
 }
 
 fn profile_kind(client: &str) -> Option<&'static str> {
@@ -693,8 +884,20 @@ fn handshake(command: &str, args: &[String]) -> (bool, bool, usize, String) {
                             })
                         {
                             tool_count = names.len();
-                            let required = ["cua_state", "cua_click", "cua_type", "cua_verify", "cua_text"];
-                            tools_ok = tool_count >= 18
+                            let required = [
+                                "cua_state",
+                                "cua_click",
+                                "cua_type",
+                                "cua_verify",
+                                "cua_text",
+                                "cua_cli",
+                                "cua_shot",
+                                "cua_ocr",
+                                "cua_ground",
+                                "cua_window",
+                                "cua_locator",
+                            ];
+                            tools_ok = tool_count >= 24
                                 && required.iter().all(|r| names.iter().any(|n| n == r));
                             if !tools_ok {
                                 detail = format!(
@@ -831,12 +1034,32 @@ fn write_with_backup(path: &std::path::Path, text: &str) -> Result<(), String> {
 }
 
 
-fn tools_call(params: &Value) -> Result<Value, RpcError> {
+fn tools_call(params: &Value, cancel: &Arc<AtomicBool>) -> Result<Value, RpcError> {
     let name = params
         .get("name")
         .and_then(|v| v.as_str())
         .ok_or((-32602, "tools/call requires name".to_string()))?;
-    let args = params.get("arguments").cloned().unwrap_or(json!({}));
+    let mut args = match params.get("arguments") {
+        None | Some(Value::Null) => json!({}),
+        Some(v) if v.is_object() => v.clone(),
+        // Indexing a non-object (the default-`out` write below) panics, which
+        // would lose the reply for this id; wrong-typed arguments is a
+        // protocol error, not a crash.
+        Some(_) => return Err((-32602, "arguments must be a JSON object".to_string())),
+    };
+    // A screenshot tool without `out` still needs a file to hand back as image
+    // content; generate the path here so the receipt and the image agree.
+    if name == "cua_shot" && s(&args, "out").is_none() {
+        let path = std::env::temp_dir().join(format!(
+            "cua-shot-{}-{}.png",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        ));
+        args["out"] = json!(path.to_string_lossy());
+    }
     let operation_id = args
         .get("operation_id")
         .and_then(|v| v.as_str())
@@ -872,19 +1095,32 @@ fn tools_call(params: &Value) -> Result<Value, RpcError> {
 
     let argv = build_argv(name, &args).map_err(|e| (-32602, e))?;
     let timeout_ms = tool_timeout_ms(name, &args);
-    let run = run_cua(&argv, timeout_ms, name == "cua_batch").map_err(|e| (-32000, e))?;
-    if run.code == 124 {
+    let stdin_text = s(&args, "stdin");
+    let run = run_cua(
+        &argv,
+        timeout_ms,
+        name == "cua_batch",
+        stdin_text.as_deref(),
+        cancel,
+    )
+    .map_err(|e| (-32000, e))?;
+    if run.code == 124 || run.code == 130 {
+        let (error, text) = if run.code == 124 {
+            ("MCP_TOOL_TIMEOUT", run.stderr)
+        } else {
+            ("MCP_TOOL_CANCELLED", run.stderr)
+        };
         let result = json!({
-            "content": [{"type": "text", "text": run.stderr}],
+            "content": [{"type": "text", "text": text}],
             "structuredContent": {
-                "error": "MCP_TOOL_TIMEOUT",
+                "error": error,
                 "timeout_ms": timeout_ms,
                 "dispatched": "unknown",
-                "suggestion": "observe the target before retrying; a timed-out action may have landed"
+                "suggestion": "observe the target before retrying; a timed-out or cancelled action may have landed"
             },
             "isError": true,
         });
-        // Cache the timeout too: retrying the same operation_id must not
+        // Cache the timeout/cancel too: retrying the same operation_id must not
         // deliver the action a second time when the first may have landed.
         if let (Some(cache), Some(id), Some(fp)) = (&cache, &operation_id, &fp) {
             if let Err(e) = cache.store(id, fp, &result) {
@@ -903,6 +1139,16 @@ fn tools_call(params: &Value) -> Result<Value, RpcError> {
     if !run.stderr.trim().is_empty() {
         content.push(json!({"type": "text", "text": run.stderr}));
     }
+    if !parsed.is_null() {
+        attach_images(&mut content, &parsed);
+    }
+    if name == "cua_shot" {
+        if let Some(out) = s(&args, "out") {
+            if !parsed["path"].as_str().map(|p| p == out).unwrap_or(false) {
+                attach_image(&mut content, &out);
+            }
+        }
+    }
     let result = json!({
         "content": content,
         "structuredContent": if parsed.is_null() { json!({"stdout": run.stdout, "stderr": run.stderr}) } else { parsed },
@@ -919,6 +1165,61 @@ fn tools_call(params: &Value) -> Result<Value, RpcError> {
         }
     }
     Ok(result)
+}
+
+/// Screenshots and other image artifacts become MCP image blocks, not base64
+/// text. Finding them by convention means every tool (including cua_cli) can
+/// hand back pixels without a bespoke branch.
+fn attach_images(content: &mut Vec<Value>, value: &Value) {
+    let mut seen = std::collections::HashSet::new();
+    for ptr in ["/screenshot/path", "/path", "/image", "/png", "/out"] {
+        if let Some(p) = value.pointer(ptr).and_then(Value::as_str) {
+            if seen.insert(p.to_string()) {
+                attach_image(content, p);
+            }
+        }
+    }
+    if let Some(items) = value.get("outputs").and_then(Value::as_array) {
+        for item in items {
+            if let Some(p) = item.as_str().or_else(|| item.get("path").and_then(Value::as_str)) {
+                if seen.insert(p.to_string()) {
+                    attach_image(content, p);
+                }
+            }
+        }
+    }
+}
+
+fn attach_image(content: &mut Vec<Value>, path: &str) {
+    let lower = path.to_ascii_lowercase();
+    if !(lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".webp"))
+    {
+        return;
+    }
+    let Ok(meta) = std::fs::metadata(path) else { return };
+    // Keep the payload bounded; a huge screenshot is still available by path.
+    if meta.len() > 4_000_000 {
+        content.push(json!({
+            "type": "text",
+            "text": format!("image omitted from content: {path} is {} bytes (limit 4000000)", meta.len())
+        }));
+        return;
+    }
+    let Ok(bytes) = std::fs::read(path) else { return };
+    let mime = if bytes.starts_with(b"\x89PNG") {
+        "image/png"
+    } else if bytes.starts_with(b"\xff\xd8") {
+        "image/jpeg"
+    } else if bytes.len() > 12 && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else {
+        return;
+    };
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+    content.push(json!({"type": "image", "data": data, "mimeType": mime}));
 }
 
 fn tool_error(message: &str) -> Value {
@@ -952,7 +1253,13 @@ fn dedup_result(mut result: Value, operation_id: &str, age_ms: u64) -> Value {
     result
 }
 
-fn run_cua(argv: &[String], timeout_ms: u64, kill_tree: bool) -> Result<Run, String> {
+fn run_cua(
+    argv: &[String],
+    timeout_ms: u64,
+    kill_tree: bool,
+    stdin_text: Option<&str>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<Run, String> {
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let mut cmd = Command::new(exe);
     cmd.env("CUA_MCP", "1");
@@ -971,8 +1278,24 @@ fn run_cua(argv: &[String], timeout_ms: u64, kill_tree: bool) -> Result<Run, Str
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    // Never inherit the MCP server's stdin: that pipe carries JSON-RPC, and a
+    // tool that reads it would swallow the next request.
+    cmd.stdin(if stdin_text.is_some() { Stdio::piped() } else { Stdio::null() });
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| format!("spawn cua: {e}"))?;
+    if let Some(text) = stdin_text {
+        if let Some(mut pipe) = child.stdin.take() {
+            // Write from a detached thread: a child that never reads its stdin
+            // must not wedge this worker before the timeout loop below starts.
+            // The deadline/cancel paths kill the child; the pipe then breaks
+            // and the writer ends on its own.
+            let owned = text.to_string();
+            std::thread::spawn(move || {
+                let _ = pipe.write_all(owned.as_bytes());
+                let _ = pipe.flush();
+            });
+        }
+    }
     // Drain both pipes while waiting: a batch echoes step stdout to stderr, and
     // a full pipe would deadlock the child before it can exit.
     let mut child_out = child.stdout.take();
@@ -996,6 +1319,20 @@ fn run_cua(argv: &[String], timeout_ms: u64, kill_tree: bool) -> Result<Run, Str
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
+                if cancel.load(Ordering::SeqCst) {
+                    if kill_tree {
+                        crate::process::terminate_tree(child.id());
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Ok(Run {
+                        code: 130,
+                        stdout: String::new(),
+                        stderr: "MCP_TOOL_CANCELLED: the client cancelled this call; \
+                                 the action may have landed — observe the target before retrying."
+                            .to_string(),
+                    });
+                }
                 if std::time::Instant::now() >= deadline {
                     // A batch step is a grandchild; kill the tree so it cannot
                     // keep delivering input after the tool call timed out.
@@ -1043,7 +1380,7 @@ fn run_cua(argv: &[String], timeout_ms: u64, kill_tree: bool) -> Result<Run, Str
 /// commands get more room; an explicit wait/timeout argument extends it.
 fn tool_timeout_ms(name: &str, args: &Value) -> u64 {
     let base = match name {
-        "cua_python" => args
+        "cua_python" | "cua_cli" => args
             .get("timeout_ms")
             .and_then(|v| v.as_u64())
             .map(|v| v.saturating_add(15_000))
@@ -1056,7 +1393,8 @@ fn tool_timeout_ms(name: &str, args: &Value) -> u64 {
         "cua_state" => 180_000,
         "cua_batch" => 180_000,
         "cua_doctor" => 30_000,
-        "cua_launch" | "cua_rec" => 60_000,
+        "cua_launch" | "cua_rec" | "cua_shot" | "cua_ocr" => 60_000,
+        "cua_ground" | "cua_window" | "cua_locator" => 30_000,
         _ => 20_000,
     };
     std::env::var("CUA_MCP_TOOL_TIMEOUT_MS")
@@ -1104,7 +1442,36 @@ fn push_num(argv: &mut Vec<String>, v: &Value, key: &str, flag: &str) {
     }
 }
 
+fn build_cli_argv(a: &Value) -> Result<Vec<String>, String> {
+    let arr = a
+        .get("argv")
+        .and_then(Value::as_array)
+        .ok_or("cua_cli requires argv")?;
+    let mut argv = Vec::with_capacity(arr.len());
+    for v in arr {
+        argv.push(
+            v.as_str()
+                .ok_or("cua_cli argv entries must be strings")?
+                .to_string(),
+        );
+    }
+    let first = argv.first().ok_or("cua_cli argv is empty")?;
+    if crate::surface::command(first).is_none()
+        && crate::surface::group(first).is_none()
+        && first != "child"
+    {
+        return Err(format!(
+            "unknown command '{first}'; run `cua help --json` for the command table"
+        ));
+    }
+    Ok(argv)
+}
+
 fn build_argv(name: &str, a: &Value) -> Result<Vec<String>, String> {
+    // cua_cli is a verbatim CLI invocation: no --brief injection, no rewrite.
+    if name == "cua_cli" {
+        return build_cli_argv(a);
+    }
     let mut out: Vec<String> = if b(a, "full") {
         Vec::new()
     } else {
@@ -1317,6 +1684,108 @@ fn build_argv(name: &str, a: &Value) -> Result<Vec<String>, String> {
                 push_num(&mut out, a, "max_seconds", "--max-seconds");
             }
         }
+        "cua_shot" => {
+            out.push("shot".into());
+            push_opt(&mut out, a, "window", "--window");
+            push_flag(&mut out, a, "screen", "--screen");
+            push_opt(&mut out, a, "region", "--region");
+            push_flag(&mut out, a, "jpeg", "--jpeg");
+            push_num(&mut out, a, "quality", "--quality");
+            let path = s(a, "out").ok_or("cua_shot requires out")?;
+            out.push("--out".into());
+            out.push(path);
+        }
+        "cua_ocr" => {
+            out.push("ocr".into());
+            push_opt(&mut out, a, "window", "--window");
+            push_flag(&mut out, a, "screen", "--screen");
+            push_opt(&mut out, a, "file", "--file");
+            push_num(&mut out, a, "max_lines", "--max-lines");
+            push_opt(&mut out, a, "regex", "--regex");
+            push_opt(&mut out, a, "backend", "--backend");
+            if let Some(v) = a.get("min_confidence").and_then(Value::as_f64) {
+                out.push("--min-confidence".into());
+                out.push(v.to_string());
+            }
+        }
+        "cua_ground" => {
+            out.push("grounding".into());
+            push_opt(&mut out, a, "window", "--window");
+            let query = s(a, "query").ok_or("cua_ground requires query")?;
+            out.push("--query".into());
+            out.push(query);
+        }
+        "cua_window" => {
+            let action = s(a, "action").ok_or("cua_window requires action")?;
+            match action.as_str() {
+                "close" => {
+                    out.push("close".into());
+                    push_opt(&mut out, a, "window", "--window");
+                    push_flag(&mut out, a, "confirm", "--confirm");
+                }
+                "resize" => {
+                    out.push("resize".into());
+                    push_opt(&mut out, a, "window", "--window");
+                    push_num(&mut out, a, "width", "--width");
+                    push_num(&mut out, a, "height", "--height");
+                    push_num(&mut out, a, "x", "--x");
+                    push_num(&mut out, a, "y", "--y");
+                }
+                "minimize" | "maximize" | "restore" => {
+                    out.push(action);
+                    push_opt(&mut out, a, "window", "--window");
+                }
+                other => return Err(format!("unknown cua_window action \"{other}\"")),
+            }
+        }
+        "cua_locator" => {
+            out.push("locator".into());
+            let action = s(a, "action").ok_or("cua_locator requires action")?;
+            let cli = match action.as_str() {
+                "set_value" => "set-value",
+                "get_value" => "get-value",
+                other => other,
+            };
+            out.push(cli.into());
+            match cli {
+                "list" => {}
+                "save" => {
+                    push_opt(&mut out, a, "window", "--window");
+                    push_num(&mut out, a, "index", "--index");
+                    push_opt(&mut out, a, "name", "--name");
+                }
+                "click" => {
+                    let name = s(a, "name").ok_or("locator click requires name")?;
+                    out.push(name);
+                    push_flag(&mut out, a, "double", "--double");
+                    push_flag(&mut out, a, "right", "--right");
+                    push_flag(&mut out, a, "middle", "--middle");
+                    push_flag(&mut out, a, "background", "--background");
+                }
+                "set-value" => {
+                    let name = s(a, "name").ok_or("locator set_value requires name")?;
+                    out.push(name);
+                    push_opt(&mut out, a, "value", "--value");
+                    push_flag(&mut out, a, "clear", "--clear");
+                }
+                "toggle" => {
+                    let name = s(a, "name").ok_or("locator toggle requires name")?;
+                    out.push(name);
+                    push_flag(&mut out, a, "on", "--on");
+                    push_flag(&mut out, a, "off", "--off");
+                }
+                "expand" => {
+                    let name = s(a, "name").ok_or("locator expand requires name")?;
+                    out.push(name);
+                    push_flag(&mut out, a, "collapse", "--collapse");
+                }
+                "show" | "delete" | "select" | "get-value" => {
+                    let name = s(a, "name").ok_or_else(|| format!("locator {cli} requires name"))?;
+                    out.push(name);
+                }
+                other => return Err(format!("unknown cua_locator action \"{other}\"")),
+            }
+        }
         "cua_doctor" => {
             out.push("doctor".into());
             out.push("--json".into());
@@ -1346,12 +1815,34 @@ mod tests {
         let cat = catalog();
         let names: Vec<&str> = cat.iter().filter_map(|t| t["name"].as_str()).collect();
         assert!(names.contains(&"cua_text"));
-        assert_eq!(names.len(), 18);
+        assert_eq!(names.len(), 24);
         let by_name = |n: &str| cat.iter().find(|t| t["name"] == n).unwrap();
         assert!(by_name("cua_type")["inputSchema"]["properties"]["operation_id"].is_object());
         assert!(by_name("cua_click")["inputSchema"]["properties"]["operation_id"].is_object());
         assert!(by_name("cua_state")["inputSchema"]["properties"]["operation_id"].is_null());
         assert!(by_name("cua_text")["inputSchema"]["properties"]["operation_id"].is_null());
+        assert_eq!(by_name("cua_state")["annotations"]["readOnlyHint"], true);
+        assert_eq!(by_name("cua_set_value")["annotations"]["destructiveHint"], true);
+        assert_eq!(by_name("cua_cli")["annotations"]["openWorldHint"], true);
+        assert!(by_name("cua_state")["title"].as_str().unwrap().len() > 3);
+    }
+
+    #[test]
+    fn cli_tool_accepts_any_registered_command_and_rejects_unknown() {
+        let ok = build_argv("cua_cli", &json!({"argv": ["ocr", "--window", "X"]})).unwrap();
+        assert_eq!(ok, vec!["ocr", "--window", "X"]);
+        let grouped = build_argv("cua_cli", &json!({"argv": ["see", "state"]})).unwrap();
+        assert_eq!(grouped, vec!["see", "state"]);
+        assert!(build_argv("cua_cli", &json!({"argv": ["nope"]})).is_err());
+        assert!(build_argv("cua_cli", &json!({"argv": []})).is_err());
+    }
+
+    #[test]
+    fn protocol_negotiation_never_echoes_an_unknown_version() {
+        assert_eq!(negotiate_protocol(Some("2024-11-05")), "2024-11-05");
+        assert_eq!(negotiate_protocol(Some("2025-06-18")), "2025-06-18");
+        assert_eq!(negotiate_protocol(Some("1999-01-01")), PROTOCOL);
+        assert_eq!(negotiate_protocol(None), PROTOCOL);
     }
 
     #[test]
@@ -1379,6 +1870,43 @@ mod tests {
         .unwrap();
         assert!(b.iter().any(|a| a == "--no-preflight"));
         assert!(b.iter().any(|a| a == "--no-abort-on-mouse"));
+    }
+
+    #[test]
+    fn cli_runner_accepts_every_registry_command() {
+        for name in crate::surface::names() {
+            let argv = json!({"argv": [name, "--help"]});
+            assert!(
+                build_argv("cua_cli", &argv).is_ok(),
+                "cua_cli rejected registered command {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn tools_call_rejects_non_object_arguments() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        // A wrong-typed `arguments` used to panic in the cua_shot default-`out`
+        // path (IndexMut on a non-object), which lost the reply for that id.
+        let err = tools_call(&json!({"name": "cua_shot", "arguments": 42}), &cancel).unwrap_err();
+        assert_eq!(err.0, -32602);
+    }
+
+    #[test]
+    fn image_paths_become_mcp_image_blocks() {
+        let path = temp_file("pixel").with_extension("png");
+        // 1x1 transparent PNG.
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
+            .unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let mut content = Vec::new();
+        attach_images(&mut content, &json!({"path": path.to_string_lossy()}));
+        assert_eq!(content.len(), 1);
+        assert_eq!(content[0]["type"], "image");
+        assert_eq!(content[0]["mimeType"], "image/png");
+        assert!(content[0]["data"].as_str().unwrap().len() > 20);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
