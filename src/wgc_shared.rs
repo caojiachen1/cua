@@ -163,10 +163,26 @@ pub fn start(hwnd: isize, fps: u32) -> Result<StreamInfo> {
         })
         .context("spawn wgc publisher")?;
 
-    let (path, width, height, origin_x, origin_y) = ready_rx
+    let ready = ready_rx
         .recv_timeout(Duration::from_secs(8))
-        .map_err(|_| anyhow!("WGC publisher did not become ready"))?
-        .map_err(|e| anyhow!(e))?;
+        .map_err(|_| "WGC publisher did not become ready".to_string())
+        .and_then(|r| r);
+    let (path, width, height, origin_x, origin_y) = match ready {
+        Ok(v) => v,
+        Err(e) => {
+            // The publisher thread is still alive (slow D3D init, bad GPU, RDP
+            // session): signal stop and reap it off-thread so the caller is not
+            // held past the deadline and the thread + backing file are not
+            // orphaned with no handle to stop them.
+            stop_flag.store(true, Ordering::Release);
+            let cleanup_path = path.clone();
+            thread::spawn(move || {
+                let _ = join.join();
+                let _ = std::fs::remove_file(&cleanup_path);
+            });
+            return Err(anyhow!(e));
+        }
+    };
 
     let mut guard = match registry().lock() {
         Ok(g) => g,
@@ -480,6 +496,17 @@ fn printwindow_frame(hwnd: HWND, width: u32, height: u32, dst: *mut u8, stride: 
     Ok(())
 }
 
+/// Stops the duplication helpers when the publisher returns for any reason —
+/// an error used to leave the capture thread polling DXGI for the life of the
+/// process, because only `stop()` ever set the flag.
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 fn run_duplication(
     mut duplication: DeskDuplication,
     hwnd: HWND,
@@ -490,6 +517,7 @@ fn run_duplication(
     stop: Arc<AtomicBool>,
     _fps: u32,
 ) -> Result<()> {
+    let _stop_on_drop = StopOnDrop(stop.clone());
     wgc_debug(&format!(
         "desktop duplication enter hwnd={} {width}x{height}",
         hwnd.0 as isize
@@ -644,13 +672,16 @@ fn run_printwindow(
         if seq % 2 == 0 {
             seq += 1;
         }
+        // Publish the buffer that was just written, not the one being retired:
+        // the flip has to happen before the header write or every frame seen by
+        // the consumer is one behind (and the first frame is the zeroed one).
+        active = inactive;
         unsafe {
             (view.add(8) as *mut u32).write_volatile(seq);
             (view.add(12) as *mut u32).write_volatile(active);
             (view.add(24) as *mut i32).write_volatile(origin.0);
             (view.add(28) as *mut i32).write_volatile(origin.1);
         }
-        active = inactive;
         seq = seq.wrapping_add(1);
         next_emit = Instant::now() + period;
     }

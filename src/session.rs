@@ -801,7 +801,15 @@ pub fn cmd_viewer_native(
     let mut detached_legacy_host = false;
     if pipe.is_none() {
         if let Some(state) = load_state() {
-            if state.host_pid > 0 {
+            // The pid in a leftover state file is only a hint: the host may
+            // have died long ago and the pid been reused by anything at all.
+            // Terminating on the number alone is how a stale session.json ends
+            // up killing the user's explorer or another cua instance.
+            let is_host = state.host_pid > 0
+                && crate::win::process_name(state.host_pid)
+                    .map(|name| name.eq_ignore_ascii_case("cua-session-host.exe"))
+                    .unwrap_or(false);
+            if is_host {
                 let host = unsafe { OpenProcess(PROCESS_TERMINATE, false, state.host_pid) };
                 if let Ok(handle) = host {
                     unsafe {

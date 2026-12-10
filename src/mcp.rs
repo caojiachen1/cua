@@ -109,8 +109,10 @@ pub fn serve_stdio() -> ! {
         if id.is_null() {
             if method == "notifications/cancelled" {
                 if let Some(key) = params.get("requestId").map(id_key) {
-                    if let Some(token) = cancels.lock().unwrap().get(&key).cloned() {
-                        token.store(true, Ordering::SeqCst);
+                    if let Ok(map) = cancels.lock() {
+                        if let Some(token) = map.get(&key) {
+                            token.store(true, Ordering::SeqCst);
+                        }
                     }
                 }
             }
@@ -118,20 +120,41 @@ pub fn serve_stdio() -> ! {
         }
         let key = id_key(&id);
         let token = Arc::new(AtomicBool::new(false));
-        cancels.lock().unwrap().insert(key.clone(), token.clone());
+        if let Ok(mut map) = cancels.lock() {
+            map.insert(key.clone(), token.clone());
+        }
         let out = Arc::clone(&out);
         let cancels = Arc::clone(&cancels);
         // One worker per request: the read loop must stay free to receive
         // cancellations while a long tool (state/batch/python) is running.
+        // Finished workers are reaped here so a long-lived server does not
+        // accumulate one handle per request forever.
+        workers.retain(|worker| !worker.is_finished());
         workers.push(std::thread::spawn(move || {
-            let reply = match dispatch(&method, &params, &token) {
-                Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
-                Err((code, message)) => json!({
+            // A panic in a tool must still answer its id: without this, the
+            // worker dies mid-dispatch and the client waits out its own
+            // timeout with no error to show for it.
+            let reply = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                dispatch(&method, &params, &token)
+            })) {
+                Ok(Ok(result)) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+                Ok(Err((code, message))) => json!({
                     "jsonrpc": "2.0", "id": id,
                     "error": {"code": code, "message": message, "data": Value::Null},
                 }),
+                Err(_) => json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "error": {"code": -32603, "message": "internal error: the tool panicked; the action may have landed", "data": Value::Null},
+                }),
             };
-            cancels.lock().unwrap().remove(&key);
+            if let Ok(mut map) = cancels.lock() {
+                // A retried id installs a new token; the old worker must not
+                // remove the entry the newer request depends on.
+                let ours = map.get(&key).map(|t| Arc::ptr_eq(t, &token)).unwrap_or(false);
+                if ours {
+                    map.remove(&key);
+                }
+            }
             if let Ok(mut w) = out.lock() {
                 let _ = writeln!(w, "{reply}");
                 let _ = w.flush();

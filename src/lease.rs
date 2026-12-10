@@ -249,6 +249,16 @@ fn live_scoped(except: Option<isize>) -> Option<Holder> {
     None
 }
 
+/// Age of the lease file. A holder that just won `create_new` has not written
+/// its JSON yet; only a file that stays unreadable is a dead holder's.
+fn lease_age(path: &Path) -> Duration {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| SystemTime::now().duration_since(t).ok())
+        .unwrap_or(Duration::from_secs(0))
+}
+
 fn acquire_at(path: &PathBuf, holder: Holder, _hwnd: Option<isize>) -> Result<Lease, LeaseError> {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -273,6 +283,15 @@ fn acquire_at(path: &PathBuf, holder: Holder, _hwnd: Option<isize>) -> Result<Le
                         return Err(LeaseError::Busy(current));
                     }
                     None => {
+                        // A holder creates the file before writing it, so an
+                        // unreadable lease is either that sub-millisecond window
+                        // or a crashed writer. Aging the former out would let
+                        // both processes believe they own the desktop; only a
+                        // file that stays unreadable is stale.
+                        if lease_age(&path) < Duration::from_secs(2) {
+                            std::thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
                         // Unreadable/half-written lease: age it out.
                         let _ = std::fs::remove_file(&path);
                     }

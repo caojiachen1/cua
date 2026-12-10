@@ -263,6 +263,13 @@ fn wheel_events(dx: i32, dy: i32) -> Vec<(bool, u32)> {
 }
 
 pub fn scroll(x: i32, y: i32, dx: i32, dy: i32) -> Result<()> {
+    // One INPUT per notch. A caller that passes i32::MAX (the MCP layer forwards
+    // whatever number it is given) would allocate billions of structures and
+    // exhaust memory before any deadline could fire.
+    const MAX_NOTCHES: i64 = 100;
+    if (dx as i64).abs() > MAX_NOTCHES || (dy as i64).abs() > MAX_NOTCHES {
+        bail!("scroll notches out of range (max {MAX_NOTCHES} per axis)");
+    }
     check_escape()?;
     move_to(x, y)?;
     std::thread::sleep(std::time::Duration::from_millis(30));

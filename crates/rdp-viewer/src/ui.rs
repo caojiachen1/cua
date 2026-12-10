@@ -36,7 +36,7 @@ use windows::Win32::Graphics::Gdi::{
     SelectObject, SetBkMode, SetStretchBltMode, SetTextColor, StretchDIBits, TRANSPARENT,
     ScreenToClient, UpdateWindow, SetWindowRgn,
 };
-use windows::Win32::Media::timeBeginPeriod;
+use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
@@ -5639,6 +5639,11 @@ impl Drop for ViewerApp {
         self.shutdown();
         self.release_backbuffer();
         self.release_pointer_cache();
+        unsafe {
+            // The 1 ms timer resolution requested in WmCreate is process-wide;
+            // a tray icon is long-lived, so it has to be handed back.
+            let _ = timeEndPeriod(1);
+        }
         unsafe {
             for font in [self.font_title, self.font_body, self.font_small, self.font_menu, self.font_tiny, self.font_icon] {
                 if !font.0.is_null() {

@@ -135,13 +135,26 @@ fn label_for(nodes: &[uia::Node], field: &uia::Node) -> String {
     if !field.name.trim().is_empty() && !looks_like_value(&field.name) {
         return field.name.clone();
     }
-    let (fx, fy, fw, fh) = (field.rect[0], field.rect[1], field.rect[2], field.rect[3]);
-    let mut best: Option<(&uia::Node, i32)> = None;
+    // i64: UIA rectangles are doubled into i32 and a hostile provider can put
+    // the extremes there; the sums/differences below would otherwise wrap
+    // (release) or panic (debug) and mis-score the label.
+    let (fx, fy, fw, fh) = (
+        field.rect[0] as i64,
+        field.rect[1] as i64,
+        field.rect[2] as i64,
+        field.rect[3] as i64,
+    );
+    let mut best: Option<(&uia::Node, i64)> = None;
     for n in nodes {
         if n.i == field.i || !is_label(n) {
             continue;
         }
-        let (nx, ny, nw, nh) = (n.rect[0], n.rect[1], n.rect[2], n.rect[3]);
+        let (nx, ny, nw, nh) = (
+            n.rect[0] as i64,
+            n.rect[1] as i64,
+            n.rect[2] as i64,
+            n.rect[3] as i64,
+        );
         let vertical_overlap = ny < fy + fh && ny + nh > fy;
         let left_same_row = vertical_overlap && nx + nw <= fx + 8 && fx - (nx + nw) < 220;
         let above = (fy - (ny + nh)).abs() < 60 && nx < fx + fw && nx + nw > fx;

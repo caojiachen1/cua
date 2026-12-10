@@ -407,9 +407,12 @@ fn serve(pipe: Option<String>, token: Option<String>) -> Result<i32> {
             let response = if !authorized {
                 json!({"ok": false, "code": 2, "error": "unauthorized"})
             } else {
-                match host.handle(&request) {
-                    Ok(v) => v,
-                    Err(e) => {
+                // One panicking op must not take down the resident host and
+                // every cell connected to it; the CLI host guards its dispatch
+                // the same way.
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| host.handle(&request))) {
+                    Ok(Ok(v)) => v,
+                    Ok(Err(e)) => {
                         let mut v = json!({"ok": false, "code": 1, "error": e.to_string()});
                         // A physical Esc during a real-input action is a user
                         // stop, not a host failure: make it machine-readable.
@@ -419,6 +422,11 @@ fn serve(pipe: Option<String>, token: Option<String>) -> Result<i32> {
                         }
                         v
                     }
+                    Err(_) => json!({
+                        "ok": false,
+                        "code": 1,
+                        "error": "internal error: the host op panicked; the host is still alive",
+                    }),
                 }
             };
             host.audit(&request, &response);

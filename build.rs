@@ -30,15 +30,14 @@ fn main() {
     fs::write(&rc_file, "1 ICON \"app.ico\"\r\n").unwrap();
     let res_file = out.join("app.res");
 
-    let rc = env::var_os("CUA_RC_PATH")
-        .map(PathBuf::from)
-        .filter(|p| p.is_file())
-        .or_else(|| {
-            let p = PathBuf::from(r"D:\Windows Kits\10\bin\10.0.22621.0\x64\rc.exe");
-            p.is_file().then_some(p)
-        });
-    let Some(rc) = rc else {
-        panic!("rc.exe not found (set CUA_RC_PATH to the Windows SDK x64 rc.exe)");
+    let Some(rc) = find_rc() else {
+        // Same posture as crates/rdp-viewer/build.rs: a missing resource
+        // compiler costs the icon, not the build. Hard-coding one machine's SDK
+        // path used to panic every other clone and the Windows CI runner.
+        println!(
+            "cargo:warning=rc.exe not found; skipping icon resource (set CUA_RC_PATH to the Windows SDK x64 rc.exe)"
+        );
+        return;
     };
     let status = Command::new(rc)
         .args(["/nologo", "/fo"])
@@ -50,4 +49,48 @@ fn main() {
         panic!("rc.exe failed to compile the icon resource");
     }
     println!("cargo:rustc-link-arg-bins={}", res_file.display());
+}
+
+/// Locate the SDK's resource compiler without assuming one machine's layout:
+/// CUA_RC_PATH wins, then the usual SDK roots (CI ships the SDK under
+/// Program Files (x86)), then whatever `rc.exe` PATH resolves to.
+fn find_rc() -> Option<PathBuf> {
+    if let Some(set) = env::var_os("CUA_RC_PATH").map(PathBuf::from) {
+        if set.is_file() {
+            return Some(set);
+        }
+    }
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for var in ["ProgramFiles(x86)", "ProgramFiles"] {
+        if let Some(dir) = env::var_os(var) {
+            roots.push(PathBuf::from(dir).join("Windows Kits").join("10").join("bin"));
+        }
+    }
+    roots.push(PathBuf::from(r"D:\Windows Kits\10\bin"));
+    // Newest SDK version that ships an x64 rc.exe wins.
+    let mut found: Vec<(Vec<u64>, PathBuf)> = Vec::new();
+    for root in roots {
+        let Ok(entries) = fs::read_dir(&root) else { continue };
+        for entry in entries.flatten() {
+            let candidate = entry.path().join("x64").join("rc.exe");
+            if !candidate.is_file() {
+                continue;
+            }
+            let version = entry
+                .file_name()
+                .to_string_lossy()
+                .split('.')
+                .map(|part| part.parse::<u64>().unwrap_or(0))
+                .collect::<Vec<_>>();
+            found.push((version, candidate));
+        }
+    }
+    found.sort();
+    if let Some((_, best)) = found.pop() {
+        return Some(best);
+    }
+    let path = env::var_os("PATH")?;
+    env::split_paths(&path)
+        .map(|dir| dir.join("rc.exe"))
+        .find(|p| p.is_file())
 }

@@ -313,6 +313,10 @@ fn run_cell(args: &Args) -> Result<i32> {
         }
     };
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    // PIDs are reused: the session pid was alive when this cell connected, so a
+    // kill at the end of the cell is only allowed for that same process
+    // instance. `sandbox.rs` and `rec.rs` guard their kills the same way.
+    let session_created = crate::win::process_creation_time(info.pid);
     let request = json!({
         "token": info.token,
         "op": "exec",
@@ -338,8 +342,16 @@ fn run_cell(args: &Args) -> Result<i32> {
         Ok(v) => v,
         Err(e) if e.to_string() == "cell timed out" => {
             // Python cannot safely interrupt an arbitrary call; kill the
-            // worker and drop its metadata so the next cell is fresh.
-            let killed = crate::win::kill_process_tree(info.pid);
+            // worker and drop its metadata so the next cell is fresh. Only the
+            // process that served this cell may die: a recycled pid belongs to
+            // somebody else and killing its tree is not recoverable.
+            let same_process = session_created.is_some()
+                && crate::win::process_creation_time(info.pid) == session_created;
+            let killed = if same_process {
+                crate::win::kill_process_tree(info.pid)
+            } else {
+                0
+            };
             let _ = std::fs::remove_file(session_path());
             json!({
                 "ok": false,
@@ -347,20 +359,29 @@ fn run_cell(args: &Args) -> Result<i32> {
                 "stderr": "",
                 "events": [],
                 "images": [],
-                "error": format!(
-                    "cell timed out after {} ms; the Python session was killed ({} process(es)) and the next cell starts with a fresh namespace",
-                    args.timeout_ms, killed
-                ),
+                "error": if same_process {
+                    format!(
+                        "cell timed out after {} ms; the Python session was killed ({} process(es)) and the next cell starts with a fresh namespace",
+                        args.timeout_ms, killed
+                    )
+                } else {
+                    format!(
+                        "cell timed out after {} ms; the session pid {} no longer names the process that served this cell, so it was left alone — run `cua python --reset` if the next cell cannot connect",
+                        args.timeout_ms, info.pid
+                    )
+                },
             })
         }
         Err(e) => {
             // A closed pipe means the worker died mid-cell (os._exit, crash).
             // If it is somehow still alive with a broken pipe, stop it so the
             // next cell can bind the same pipe name.
+            let same_process = session_created.is_some()
+                && crate::win::process_creation_time(info.pid) == session_created;
             let python_like = crate::win::process_name(info.pid)
                 .map(|n| n.to_ascii_lowercase().starts_with("python"))
                 .unwrap_or(false);
-            if python_like {
+            if same_process && python_like {
                 crate::win::kill_process_tree(info.pid);
             }
             let _ = std::fs::remove_file(session_path());

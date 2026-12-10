@@ -12,25 +12,35 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
 };
 
-struct Com;
+struct Com {
+    /// Whether this guard owns an apartment reference. `RPC_E_CHANGED_MODE`
+    /// means the thread already had a different apartment and the call did not
+    /// increment anything; dropping a reference we never took would tear down
+    /// somebody else's apartment.
+    initialized: bool,
+}
 impl Com {
     fn init() -> Result<Self> {
         unsafe {
             let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            // S_FALSE means already initialized on this thread; both are usable.
+            // S_FALSE means already initialized on this thread; both are usable
+            // and both are balanced by CoUninitialize.
             if hr.is_err() {
                 // RPC_E_CHANGED_MODE is acceptable when the caller already chose MTA.
                 if hr.0 != 0x8001_0106u32 as i32 {
                     return Err(anyhow!("CoInitializeEx failed: {hr:?}"));
                 }
+                return Ok(Self { initialized: false });
             }
-            Ok(Self)
+            Ok(Self { initialized: true })
         }
     }
 }
 impl Drop for Com {
     fn drop(&mut self) {
-        unsafe { CoUninitialize() };
+        if self.initialized {
+            unsafe { CoUninitialize() };
+        }
     }
 }
 

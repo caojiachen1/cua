@@ -100,7 +100,15 @@ pub fn shot_screen(all_monitors: bool) -> Result<Shot> {
         let bmp = CreateCompatibleBitmap(hdc, w, h);
         let obj: windows::Win32::Graphics::Gdi::HGDIOBJ = bmp.into();
         let old = SelectObject(mem, obj);
-        BitBlt(mem, 0, 0, w, h, hdc, x, y, SRCCOPY).map_err(|e| anyhow::anyhow!("BitBlt screen: {e}"))?;
+        if let Err(e) = BitBlt(mem, 0, 0, w, h, hdc, x, y, SRCCOPY) {
+            // Release the screen DC before bailing: it is a scarce GDI user
+            // object and this path runs on every failed capture.
+            let _ = SelectObject(mem, old);
+            let _ = DeleteObject(obj);
+            let _ = DeleteDC(mem);
+            let _ = ReleaseDC(windows::Win32::Foundation::HWND::default(), hdc);
+            return Err(anyhow::anyhow!("BitBlt screen: {e}"));
+        }
         let _ = SelectObject(mem, old);
         let mut shot = blit_to_rgba(mem, bmp, w, h);
         let _ = DeleteObject(obj);

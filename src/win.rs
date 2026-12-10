@@ -688,11 +688,15 @@ pub fn activate_window(hwnd: HWND) -> Result<bool> {
         } else {
             GetWindowThreadProcessId(fg, Some(&mut fpid))
         };
-        let mut attached = false;
+        // Each attachment is tracked separately: the old code attempted the
+        // second attach regardless and then gated both detaches on the first
+        // one's result, so a half-attached pair could stay attached.
+        let mut attached_target = false;
+        let mut attached_fg = false;
         if target_thread != 0 && target_thread != cur {
-            attached = AttachThreadInput(cur, target_thread, true).as_bool();
+            attached_target = AttachThreadInput(cur, target_thread, true).as_bool();
             if fg_thread != 0 && fg_thread != target_thread {
-                let _ = AttachThreadInput(cur, fg_thread, true);
+                attached_fg = AttachThreadInput(cur, fg_thread, true).as_bool();
             }
         }
         let mut ok = SetForegroundWindow(hwnd).as_bool();
@@ -715,11 +719,11 @@ pub fn activate_window(hwnd: HWND) -> Result<bool> {
                 std::thread::sleep(std::time::Duration::from_millis(40));
             }
         }
-        if attached {
+        if attached_fg {
+            let _ = AttachThreadInput(cur, fg_thread, false);
+        }
+        if attached_target {
             let _ = AttachThreadInput(cur, target_thread, false);
-            if fg_thread != 0 && fg_thread != target_thread {
-                let _ = AttachThreadInput(cur, fg_thread, false);
-            }
         }
         std::thread::sleep(std::time::Duration::from_millis(60));
         Ok(GetForegroundWindow() == hwnd)

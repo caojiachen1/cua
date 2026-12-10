@@ -10,15 +10,15 @@ use std::thread;
 use anyhow::{Context, Result, bail};
 use tracing::{debug, info};
 use windows::Win32::Foundation::{
-    ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_IO_PENDING, FILETIME, HANDLE, WAIT_OBJECT_0,
-    WAIT_TIMEOUT,
+    CloseHandle, ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_IO_PENDING, FILETIME, HANDLE,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
     FILE_SHARE_MODE, OPEN_EXISTING, ReadFile, WriteFile,
 };
 use windows::Win32::Foundation::{BOOL, HANDLE as WtsHandle};
-use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::RemoteDesktop::{
     WTSEnableChildSessions, WTSGetChildSessionId, WTSIsChildSessionsEnabled, WTSLogoffSession,
 };
@@ -293,10 +293,38 @@ impl Write for PipeStream {
     }
 }
 
+/// Owns the manual-reset read event and closes it on every exit path; the
+/// reader thread is recreated on each viewer reconnect, so a leaked handle
+/// here accumulates for the life of the process.
+struct EventHandle(HANDLE);
+
+impl Drop for EventHandle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// A pending overlapped read keeps `overlapped` (stack) and the read buffer
+/// (heap) alive until the I/O manager completes it. Returning with the read
+/// still in flight frees both while the kernel can still write into them, so
+/// every early exit cancels first and waits for the completion.
+fn cancel_pending_read(handle: HANDLE, event: HANDLE, overlapped: &OVERLAPPED) {
+    unsafe {
+        let _ = CancelIoEx(handle, Some(overlapped as *const OVERLAPPED));
+        // CancelIoEx only asks the driver to cancel; the completion (and the
+        // final write into OVERLAPPED) is signalled through the event.
+        let _ = WaitForSingleObject(event, 5_000);
+    }
+}
+
 fn reader_loop(shared: Arc<PipeShared>) {
-    let event = unsafe { CreateEventW(None, true, false, None) }.expect("create pipe read event");
+    let event =
+        EventHandle(unsafe { CreateEventW(None, true, false, None) }.expect("create pipe read event"));
+    let event_raw = event.0;
     let mut overlapped = OVERLAPPED {
-        hEvent: event,
+        hEvent: event_raw,
         ..Default::default()
     };
     let handle = HANDLE(shared.file.as_raw_handle());
@@ -307,7 +335,7 @@ fn reader_loop(shared: Arc<PipeShared>) {
             break;
         }
         unsafe {
-            let _ = windows::Win32::System::Threading::ResetEvent(event);
+            let _ = windows::Win32::System::Threading::ResetEvent(event_raw);
         }
 
         let mut read = 0u32;
@@ -333,17 +361,19 @@ fn reader_loop(shared: Arc<PipeShared>) {
             Err(error) if error.code() == ERROR_IO_PENDING.to_hresult() => {
                 debug!("child session ReadFile pending");
                 loop {
-                    let wait = unsafe { WaitForSingleObject(event, 500) };
+                    let wait = unsafe { WaitForSingleObject(event_raw, 500) };
                     if wait == WAIT_OBJECT_0 {
                         break;
                     }
                     if wait == WAIT_TIMEOUT {
                         if shared.stop.load(Ordering::SeqCst) {
+                            cancel_pending_read(handle, event_raw, &overlapped);
                             return;
                         }
                         continue;
                     }
                     debug!(?wait, "child session read wait failed");
+                    cancel_pending_read(handle, event_raw, &overlapped);
                     shared.mark_closed();
                     return;
                 }

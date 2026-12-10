@@ -4539,8 +4539,12 @@ fn cmd_hover(
                     }
                 }
             } else {
-                let (px, py) = (x.unwrap(), y.unwrap());
-                hover_at(px, py, "")
+                // --window without --index and without a full --x/--y pair used
+                // to reach an unwrap here; a missing half is a usage error.
+                match (x, y) {
+                    (Some(px), Some(py)) => hover_at(px, py, ""),
+                    _ => bail!("hover needs --index, or both --x and --y"),
+                }
             }
         },
     )

@@ -103,14 +103,30 @@ struct SendAutomation(UIAutomation);
 unsafe impl Send for SendAutomation {}
 unsafe impl Sync for SendAutomation {}
 
-pub fn automation() -> Result<UIAutomation> {
+/// COM apartments are per-thread, while the cached automation object is
+/// process-wide. Initializing once for the whole process leaves every thread
+/// after the first without an apartment, and the MCP/host worker threads do
+/// reach UIA; initialize per thread instead.
+fn ensure_thread_com() {
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
-    static COM_ONCE: OnceLock<()> = OnceLock::new();
-    COM_ONCE.get_or_init(|| unsafe {
-        // S_FALSE / RPC_E_CHANGED_MODE are fine: the thread already has a
-        // compatible apartment, and UIAutomation::new() tolerates both.
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    thread_local! {
+        static INITIALIZED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    INITIALIZED.with(|flag| {
+        if flag.get() {
+            return;
+        }
+        unsafe {
+            // S_FALSE (already initialized) and RPC_E_CHANGED_MODE (the thread
+            // already has an apartment) both leave the thread usable.
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        flag.set(true);
     });
+}
+
+pub fn automation() -> Result<UIAutomation> {
+    ensure_thread_com();
     let cell = AUTOMATION.get_or_init(|| std::sync::Mutex::new(None));
     let mut guard = cell.lock().map_err(|_| anyhow!("uia automation mutex poisoned"))?;
     if guard.is_none() {

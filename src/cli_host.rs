@@ -142,13 +142,19 @@ fn clear_info_owned_by(pid: u32) {
 }
 
 fn pid_alive(pid: u32) -> bool {
-    use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, STILL_ACTIVE};
     use windows::Win32::System::Threading::{
         GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     unsafe {
-        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return false;
+        let h = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(h) => h,
+            // Access denied means the process exists but lives at a higher
+            // integrity level (the elevated executor). Reading that as "dead"
+            // would clear its advertisement and spawn a second, unelevated host
+            // that answers later commands with less privilege than requested.
+            Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => return true,
+            Err(_) => return false,
         };
         let mut code = 0u32;
         let ok = GetExitCodeProcess(h, &mut code).is_ok();
@@ -830,7 +836,9 @@ pub(crate) fn forward(argv: &[String]) -> Option<i32> {
     }
     let info = read_info()?;
     if !pid_alive(info.pid) {
-        clear_info();
+        // Only erase the advertisement this pid owns: a newer host may have
+        // replaced it while this command was starting.
+        clear_info_owned_by(info.pid);
         return None;
     }
     let request = json!({

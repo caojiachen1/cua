@@ -1,8 +1,8 @@
 // process.rs — read-only process inventory plus an explicitly confirmed kill.
 //
 // There is no implicit "kill by name" path. A kill needs --confirm and a pid;
-// system-critical names, the current process, the resident executor, the python
-// host and the browser daemon are refused before TerminateProcess.
+// system-critical names, the current process, the resident executor and the
+// python host are refused before TerminateProcess.
 use anyhow::{bail, Result};
 use serde::Serialize;
 use serde_json::json;
@@ -170,7 +170,7 @@ pub fn terminate_tree(root: u32) {
 
 fn protected_pids() -> Vec<u32> {
     let mut pids = vec![std::process::id()];
-    for name in ["cli-host.json", "host.json", "browser-daemon.json"] {
+    for name in ["cli-host.json", "python-host.json"] {
         let path = crate::util::data_dir().join(name);
         if let Ok(raw) = std::fs::read(path) {
             if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&raw) {

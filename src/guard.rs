@@ -153,11 +153,15 @@ pub fn check(hwnd: isize, idx: usize, cached: &Value) -> Result<Option<Value>, A
                 reasons.push("type_changed");
             }
             if rect.len() == 4 {
+                // UIA rectangles are doubles saturated into i32; a hostile
+                // provider can hand us i32::MIN/MAX corners. i64 keeps the
+                // subtraction from wrapping (release) or panicking (debug) into
+                // a false "rect unchanged".
                 let (dx, dy, dw, dh) = (
-                    (n.rect[0] - rect[0]).abs(),
-                    (n.rect[1] - rect[1]).abs(),
-                    (n.rect[2] - rect[2]).abs(),
-                    (n.rect[3] - rect[3]).abs(),
+                    (n.rect[0] as i64 - rect[0] as i64).abs(),
+                    (n.rect[1] as i64 - rect[1] as i64).abs(),
+                    (n.rect[2] as i64 - rect[2] as i64).abs(),
+                    (n.rect[3] as i64 - rect[3] as i64).abs(),
                 );
                 if dx > 8 || dy > 8 || dw > 8 || dh > 8 {
                     reasons.push("rect_changed");

@@ -388,8 +388,17 @@ fn run_command(
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    let out = stdout.join().unwrap_or_default();
-    let err = stderr.join().unwrap_or_default();
+    // A timed-out step can leave a grandchild holding the pipe's write end;
+    // `read_pipe` is read_to_end, so joining here would block past the deadline
+    // the step was given. Dropping the handles detaches those readers instead.
+    let (out, err) = if timed_out {
+        (Vec::new(), Vec::new())
+    } else {
+        (
+            stdout.join().unwrap_or_default(),
+            stderr.join().unwrap_or_default(),
+        )
+    };
     let stdout_s = String::from_utf8_lossy(&out).trim().to_string();
     let stderr_s = String::from_utf8_lossy(&err).trim().to_string();
     let parsed = serde_json::from_str::<Value>(&stdout_s).unwrap_or_else(|_| Value::String(stdout_s.clone()));
