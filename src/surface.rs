@@ -1,7 +1,7 @@
 //! Agent-facing CLI surface: one command registry, grouped help, and argv rewrite.
 //!
 //! The parser stays flat (`cua state ...` keeps working), but agents see nine
-//! groups and a compact JSON table instead of 81 top-level commands. `intercept`
+//! groups and a compact JSON table instead of 84 top-level commands. `intercept`
 //! runs before clap, so it can answer `--help`, `help --json` and group spellings
 //! without touching the dispatch enum.
 
@@ -38,6 +38,8 @@ pub const COMMANDS: &[Cmd] = &[
     Cmd { name: "ocr", group: "see", about: "Local OCR over a window, the screen, or an image" },
     Cmd { name: "perception", group: "see", about: "PaddleOCR, icon detection, captions, lookup" },
     Cmd { name: "grounding", group: "see", about: "Resolve a text query to element indices and points" },
+    Cmd { name: "find", group: "see", about: "Filtered elements, one compact line each" },
+    Cmd { name: "advise", group: "see", about: "Classify a window and print how to drive it" },
     Cmd { name: "element-at", group: "see", about: "UIA element at a screen coordinate (passive)" },
     Cmd { name: "cursor", group: "see", about: "Pointer position and the window under it" },
     Cmd { name: "msaa", group: "see", about: "Native MSAA/oleacc tree for legacy controls" },
@@ -50,6 +52,7 @@ pub const COMMANDS: &[Cmd] = &[
     Cmd { name: "drag", group: "do", about: "Drag from (x1,y1) to (x2,y2)" },
     Cmd { name: "drag-path", group: "do", about: "Drag along an explicit multi-point path" },
     Cmd { name: "set-value", group: "do", about: "Set an element value via ValuePattern" },
+    Cmd { name: "set-text", group: "do", about: "Replace a control's text via WM_SETTEXT (no focus)" },
     Cmd { name: "get-value", group: "do", about: "Read an element value via ValuePattern" },
     Cmd { name: "toggle", group: "do", about: "Toggle a checkbox or radio via TogglePattern" },
     Cmd { name: "select", group: "do", about: "Select a list/tab/tree item" },
@@ -378,7 +381,7 @@ mod tests {
 
     #[test]
     fn registry_is_complete_and_grouped() {
-        assert_eq!(COMMANDS.len(), 81);
+        assert_eq!(COMMANDS.len(), 84);
         let mut seen = std::collections::HashSet::new();
         for c in COMMANDS {
             assert!(seen.insert(c.name), "duplicate command {}", c.name);
@@ -444,7 +447,7 @@ mod tests {
 
     #[test]
     fn registry_matches_every_clap_subcommand() {
-        // `Cli::command()` builds the whole 81-command clap tree and needs more
+        // `Cli::command()` builds the whole 84-command clap tree and needs more
         // than the default test-thread stack. Keep the check in a dedicated
         // thread instead of requiring RUST_MIN_STACK for the suite.
         std::thread::Builder::new()

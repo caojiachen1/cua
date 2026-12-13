@@ -21,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetForegroundWindow, GetSystemMetrics, GetWindow,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, GetWindowRect,
     IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    SetForegroundWindow, ShowWindow, BringWindowToTop, GW_ENABLEDPOPUP, SW_RESTORE, SM_CXSCREEN,
+    SetForegroundWindow, ShowWindow, BringWindowToTop, GW_ENABLEDPOPUP, GW_OWNER, SW_RESTORE, SM_CXSCREEN,
     SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
@@ -362,6 +362,31 @@ pub fn blocking_modal(hwnd: HWND) -> Option<(HWND, String)> {
 }
 
 // ---- selection ----
+
+/// Visible popups that belong to `hwnd`: owner-linked dialogs, menus and tips,
+/// plus same-process `#32770` dialogs that Windows does not owner-link.
+///
+/// A screenshot of a window does not contain these (they are separate
+/// top-level windows), so an agent that only looks at the target's pixels can
+/// miss the dialog that is actually holding the task.
+pub fn owned_popups(hwnd: HWND) -> Vec<WinInfo> {
+    let Some(root) = snapshot_window(hwnd) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for w in list_windows(false) {
+        if w.hwnd == root.hwnd || !w.visible || w.desktop_area {
+            continue;
+        }
+        let h = HWND(w.hwnd as *mut _);
+        let owned = unsafe { GetWindow(h, GW_OWNER) }.map(|o| o.0 == hwnd.0).unwrap_or(false);
+        let same_process_dialog = w.pid == root.pid && w.class == "#32770";
+        if owned || same_process_dialog {
+            out.push(w);
+        }
+    }
+    out
+}
 
 pub fn resolve_window(sel: &str) -> Result<HWND> {
     let sel = sel.trim();

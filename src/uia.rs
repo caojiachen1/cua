@@ -535,6 +535,56 @@ fn window_root(automation: &UIAutomation, hwnd: HWND) -> Result<UIElement> {
     bail!("UIA element_from_handle failed and no desktop-root child owns hwnd {:#x} (window may be a non-UIA surface)", target)
 }
 
+/// The provider's framework id ("Win32", "Chrome", "WPF", "Qt", ...). Empty when
+/// the provider refuses the call; the advisor treats unknown as "no signal".
+pub fn framework_of(hwnd: HWND) -> String {
+    let Ok(automation) = automation() else {
+        return String::new();
+    };
+    window_root(&automation, hwnd)
+        .and_then(|root| root.get_framework_id().map_err(|e| anyhow!("framework id: {e}")))
+        .unwrap_or_default()
+}
+
+/// How long a read may spend inside a provider before it is abandoned.
+/// Zero disables the deadline (`CUA_UIA_READ_TIMEOUT_MS=0`).
+pub fn read_timeout_ms() -> u64 {
+    std::env::var("CUA_UIA_READ_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(20_000)
+}
+
+/// Run a tree walk with a deadline.
+///
+/// A UIA provider runs inside the target app: a modal loop, a debugger, or a
+/// busy document can hold a property read forever, and an unbounded read wedges
+/// the daemon for every later request. The walk runs on a throwaway thread; on
+/// timeout that thread is abandoned (it holds no shared lock — the automation
+/// handle is cloned, not borrowed) and the caller gets a typed error it can
+/// surface as "the app is not answering" instead of hanging.
+pub fn walk_with_deadline(hwnd: HWND, opts: WalkOptions, timeout_ms: u64) -> Result<Tree> {
+    if timeout_ms == 0 {
+        return walk_window_opts(hwnd, opts);
+    }
+    let target = hwnd.0 as isize;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("cua-uia-read".into())
+        .spawn(move || {
+            let hwnd = HWND(target as *mut _);
+            let _ = tx.send(walk_window_opts(hwnd, opts));
+        })
+        .map_err(|e| anyhow!("spawn read worker: {e}"))?;
+    match rx.recv_timeout(std::time::Duration::from_millis(timeout_ms)) {
+        Ok(result) => result,
+        Err(_) => bail!(
+            "UIA_READ_TIMEOUT: the provider did not answer within {timeout_ms} ms; the read was abandoned \
+             (the window may be hung, modal, or blocked by a higher-integrity process)"
+        ),
+    }
+}
+
 /// Output-only redaction. The action cache must keep the real names so a
 /// no-runtime-id element can still be re-located by name after `--redact`.
 pub fn redacted_nodes(nodes: &[Node]) -> Vec<Node> {
@@ -1798,8 +1848,17 @@ fn truncate_for_error(s: &str) -> String {
     out
 }
 
-pub fn get_value_element(hwnd: HWND, rid: &[i32]) -> Result<String> {
-    let el = find_by_rid(hwnd, rid)?;
+/// The native window handle behind an element, when the provider publishes one.
+/// Needed by message-level paths (WM_SETTEXT still addresses an HWND).
+pub fn native_hwnd_of(hwnd: HWND, rid: &[i32]) -> Option<isize> {
+    let el = find_by_rid(hwnd, rid).ok()?;
+    el.get_native_window_handle()
+        .ok()
+        .map(|h| -> isize { h.into() })
+        .filter(|h| *h != 0)
+}
+
+pub fn get_value_element(hwnd: HWND, rid: &[i32]) -> Result<String> {    let el = find_by_rid(hwnd, rid)?;
     let p = el
         .get_pattern::<UIValuePattern>()
         .map_err(|_| anyhow!("element does not support UIA ValuePattern"))?;
@@ -1924,17 +1983,117 @@ pub fn scroll_offsets(hwnd: HWND) -> Option<(f64, f64)> {
 
 /// Read a bounded TextPattern document range. Returns (text, truncated).
 pub fn text_element(hwnd: HWND, rid: &[i32], max_chars: usize) -> Result<(String, bool)> {
+    let (text, _, truncated) = text_element_with_source(hwnd, rid, max_chars)?;
+    Ok((text, truncated))
+}
+
+/// Read an element's text, falling back the way a person would: the document
+/// range first, then the value pattern, then the control's own window text
+/// (WinForms labels often keep the visible string in the native control while
+/// the accessible name says "Status"), then the accessible name.
+/// Returns (text, source, truncated).
+pub fn text_element_with_source(
+    hwnd: HWND,
+    rid: &[i32],
+    max_chars: usize,
+) -> Result<(String, &'static str, bool)> {
     let el = find_by_rid(hwnd, rid)?;
-    let p = el
-        .get_pattern::<UITextPattern>()
-        .map_err(|_| anyhow!("element does not expose UIA TextPattern"))?;
-    let range = p.get_document_range().map_err(|e| anyhow!("document range: {e}"))?;
     let max = max_chars.clamp(1, 1_000_000);
-    let raw = range
-        .get_text((max as i32).saturating_add(1))
-        .map_err(|e| anyhow!("get_text: {e}"))?;
-    let truncated = raw.chars().count() > max;
-    Ok((raw.chars().take(max).collect(), truncated))
+    let password = el.is_password().unwrap_or(false);
+    if let Ok(p) = el.get_pattern::<UITextPattern>() {
+        if let Ok(range) = p.get_document_range() {
+            if let Ok(raw) = range.get_text((max as i32).saturating_add(1)) {
+                if !raw.trim().is_empty() {
+                    let truncated = raw.chars().count() > max;
+                    return Ok((raw.chars().take(max).collect(), "text-pattern", truncated));
+                }
+            }
+        }
+    }
+    if !password {
+        if let Ok(p) = el.get_pattern::<UIValuePattern>() {
+            if let Ok(v) = p.get_value() {
+                if !v.trim().is_empty() {
+                    let truncated = v.chars().count() > max;
+                    return Ok((v.chars().take(max).collect(), "value", truncated));
+                }
+            }
+        }
+        if let Ok(h) = el.get_native_window_handle() {
+            let native: isize = h.into();
+            if native != 0 {
+                let t = crate::win::window_text(HWND(native as *mut _));
+                if !t.trim().is_empty() {
+                    let truncated = t.chars().count() > max;
+                    return Ok((t.chars().take(max).collect(), "native-text", truncated));
+                }
+            }
+        }
+    }
+    if password {
+        bail!("element is a password field; its text is not read");
+    }
+    let name = el.get_name().unwrap_or_default();
+    if !name.trim().is_empty() {
+        let truncated = name.chars().count() > max;
+        return Ok((name.chars().take(max).collect(), "name", truncated));
+    }
+    bail!("element exposes no text (no TextPattern, value, native text or name)")
+}
+
+/// Whole-window text, document first.
+///
+/// A browser page or an editor body answers one TextPattern call; walking the
+/// tree and joining Text/Edit nodes is the fallback for windows whose document
+/// is not exposed (chat panes, split logs). Returns
+/// (text, source, node_count, truncated, tree_truncated).
+pub fn window_text(
+    hwnd: HWND,
+    max_chars: usize,
+    depth: usize,
+) -> Result<(String, &'static str, usize, bool, bool)> {
+    let max = max_chars.clamp(1, 1_000_000);
+    if let Ok(automation) = automation() {
+        if let Ok(root) = window_root(&automation, hwnd) {
+            if let Ok(p) = root.get_pattern::<UITextPattern>() {
+                if let Ok(range) = p.get_document_range() {
+                    if let Ok(raw) = range.get_text((max as i32).saturating_add(1)) {
+                        if !raw.trim().is_empty() {
+                            let truncated = raw.chars().count() > max;
+                            return Ok((raw.chars().take(max).collect(), "document", 0, truncated, false));
+                        }
+                    }
+                }
+            }
+            let cond = automation.create_property_condition(
+                UIProperty::ControlType,
+                Variant::from(ControlType::Document as i32),
+                None,
+            );
+            if let Ok(cond) = cond {
+                if let Ok(doc) = root.find_first(TreeScope::Descendants, &cond) {
+                    if let Ok(p) = doc.get_pattern::<UITextPattern>() {
+                        if let Ok(range) = p.get_document_range() {
+                            if let Ok(raw) = range.get_text((max as i32).saturating_add(1)) {
+                                if !raw.trim().is_empty() {
+                                    let truncated = raw.chars().count() > max;
+                                    return Ok((
+                                        raw.chars().take(max).collect(),
+                                        "document-descendant",
+                                        0,
+                                        truncated,
+                                        false,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let (text, nodes, truncated, tree_truncated) = window_text_tail(hwnd, max, depth)?;
+    Ok((text, "tree", nodes, truncated, tree_truncated))
 }
 
 /// Read the window's text-bearing controls (Text/Edit/Document), dedupe exact

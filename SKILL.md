@@ -38,7 +38,7 @@ Nine groups; the flat legacy spellings still work:
 | `sys` | health, policy, settings, skill/MCP, schema |
 | `help` | `cua help <cmd>` for flags; `cua help --json` for all names |
 
-Table lists common verbs; `cua help <group>` lists its verbs, `cua help --all` all 79.
+Table lists common verbs; `cua help <group>` lists its verbs, `cua help --all` all 84.
 
 For agents add `--brief` (`CUA_BRIEF=1`): compact JSON, decision fields kept. Exit codes:
 0 ok, 2 refused by safety, 1 failed.
@@ -67,6 +67,27 @@ cua see state --window "Notepad"                     # refresh
   shortcuts still need foreground; XAML/DirectUI ignores messages — use a11y there.
 - `type` for arbitrary text, `key` for chords/navigation. `type --paste --verify` uses a
   private clipboard transaction and reads the field back.
+
+## Text-first path
+
+Cheapest loop: ask `advise` what the window supports, list only the controls you need, act by
+index, read text — no screenshot, no tree dump.
+
+```bash
+cua see advise --window "<sel>"                        # kind + signals + plan, no input
+cua see find --window "<sel>" --role button --name "Save"   # one line per hit
+cua see find --window "<sel>" --interactive --limit 12
+cua do set-text --window "<sel>" --index N --text "hi" --verify   # WM_SETTEXT, read back
+cua see text --window "<sel>"                          # document text first
+```
+
+`find` output is `i role "name" @[x,y,w,h] value="…" on selected collapsed disabled`; use
+`--all` to keep unnamed containers, `--limit` to cap (default 40). Its hits are cached, so
+`click --index N` works immediately. `set-text` is a whole-field replace
+(`route:"wm_settext"`, `outcome:"confirmed"` when verified); fall back to `type` if the app
+ignores it. `state`/`find`/`advise` list owned popups and the blocking `modal`, and indexed
+actions on a blocked owner are refused with `MODAL_BLOCKED` — retarget the popup hwnd.
+`shot --max-size 1568` (or `--max-pixels`) keeps screenshots inside a token budget.
 
 ## Observe
 
@@ -171,11 +192,12 @@ timeout resets the namespace.
 
 ## MCP
 
-`cua mcp` exposes 24 tools: the core loop, `cua_shot/ocr/ground/window/locator`, and
-**`cua_cli`** — any registered CLI command verbatim, parsed receipt back. MCP and CLI are
-equivalent. `cua_state` is controls-only unless `view:"image"`;
-`cua_shot` returns real image blocks. Mutating tools dedup by `operation_id`; calls time
-out; `notifications/cancelled` kills the child. Install or verify with
+`cua mcp` exposes 27 tools: the core loop, `cua_shot/ocr/ground/window/locator/find/advise`,
+`cua_set_text`, and **`cua_cli`** — any registered CLI command verbatim, parsed receipt back.
+MCP and CLI are
+equivalent. `cua_state` is controls-only unless `view:"image"`; `cua_shot` defaults to a
+1568 px long edge and returns real image blocks. Mutating tools dedup by `operation_id`; calls
+time out; `notifications/cancelled` kills the child. Install or verify with
 `cua mcp --install|--verify --client <name>`.
 
 ## Discipline

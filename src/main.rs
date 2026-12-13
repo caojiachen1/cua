@@ -5,7 +5,9 @@ mod rfb;
 mod action;
 mod activity;
 mod admission;
+mod advise;
 mod consent;
+mod finder;
 mod held;
 mod job;
 mod watch;
@@ -788,6 +790,12 @@ enum Cmd {
         /// Image-pixel crop x,y,w,h (after capture; no coordinate guard for the crop)
         #[arg(long)]
         region: Option<String>,
+        /// Downscale so the long edge is at most this many pixels (0 keeps native)
+        #[arg(long, default_value_t = 0)]
+        max_size: u32,
+        /// Downscale so the image has at most this many pixels (0 = no cap)
+        #[arg(long, default_value_t = 0)]
+        max_pixels: u32,
         /// Save JPEG instead of PNG (also inferred from a .jpg/.jpeg --out)
         #[arg(long)]
         jpeg: bool,
@@ -802,6 +810,42 @@ enum Cmd {
         window: String,
         #[arg(long)]
         query: String,
+    },
+    /// Find elements and print one compact line each (token-lean locator)
+    Find {
+        #[arg(long)]
+        window: String,
+        /// case-insensitive substring of the accessible name
+        #[arg(long)]
+        name: Option<String>,
+        /// control type or alias: button, edit, menu item, listitem, pane, ...
+        #[arg(long)]
+        role: Option<String>,
+        #[arg(long)]
+        aid: Option<String>,
+        #[arg(long)]
+        class: Option<String>,
+        /// case-insensitive substring of the name or the value
+        #[arg(long)]
+        text: Option<String>,
+        /// only control types an agent can act on
+        #[arg(long)]
+        interactive: bool,
+        /// keep unnamed Pane/Group/Custom nodes
+        #[arg(long)]
+        all: bool,
+        /// include offscreen elements
+        #[arg(long)]
+        offscreen: bool,
+        #[arg(long, default_value_t = crate::finder::DEFAULT_LIMIT)]
+        limit: usize,
+        #[arg(long, default_value_t = 24)]
+        depth: usize,
+    },
+    /// Classify a window and print the plan for driving it
+    Advise {
+        #[arg(long)]
+        window: String,
     },
     /// Which UIA element sits at a screen coordinate (ElementFromPoint refined to
     /// the innermost control on control+raw views; passive — no pointer/focus change)
@@ -1009,6 +1053,24 @@ enum Cmd {
         value: Option<String>,
         #[arg(long, help = "set the field to an empty string")]
         clear: bool,
+        #[arg(long)]
+        record: Option<String>,
+        #[arg(long)]
+        sandbox: bool,
+    },
+    /// Replace a control's whole text with WM_SETTEXT (instant, no focus change)
+    #[command(name = "set-text")]
+    SetText {
+        #[arg(long)]
+        window: String,
+        /// target this element's own field instead of the first edit-like child
+        #[arg(long)]
+        index: Option<usize>,
+        #[arg(long, default_value = "")]
+        text: String,
+        /// read the text back and fail when it does not match
+        #[arg(long)]
+        verify: bool,
         #[arg(long)]
         record: Option<String>,
         #[arg(long)]
@@ -2415,10 +2477,14 @@ fn dispatch(cmd: Cmd) -> i32 {
                 Ok(0)
             }
             Cmd::Perception { op } => cmd_perception(op),
-            Cmd::Shot { window, screen, region, jpeg, quality, out } => {
-                cmd_shot(window, screen, region.as_deref(), jpeg, quality, &out)
+            Cmd::Shot { window, screen, region, max_size, max_pixels, jpeg, quality, out } => {
+                cmd_shot(window, screen, region.as_deref(), max_size, max_pixels, jpeg, quality, &out)
             }
             Cmd::Grounding { window, query } => cmd_grounding(&window, &query),
+            Cmd::Find { window, name, role, aid, class, text, interactive, all, offscreen, limit, depth } => {
+                cmd_find(&window, name, role, aid, class, text, interactive, all, offscreen, limit, depth)
+            }
+            Cmd::Advise { window } => cmd_advise(&window),
             Cmd::ElementAt { x, y } => cmd_element_at(x, y),
             Cmd::Cursor => cmd_cursor(),
             Cmd::Ocr { window, screen, file, max_lines, regex, backend, min_confidence } => {
@@ -2483,6 +2549,9 @@ fn dispatch(cmd: Cmd) -> i32 {
                 cmd_set_value(&window, index, &v, record, sandbox)
             }
             Cmd::GetValue { window, index, sandbox } => cmd_get_value(&window, index, sandbox),
+            Cmd::SetText { window, index, text, verify, record, sandbox } => {
+                cmd_set_text(&window, index, &text, verify, record, sandbox)
+            }
             Cmd::Toggle { window, index, on, off, record, sandbox } => {
                 cmd_toggle(&window, index, if on { Some(true) } else if off { Some(false) } else { None }, record, sandbox)
             }
@@ -3550,7 +3619,7 @@ fn cmd_state(
         with_patterns: patterns,
         view: if raw { uia::WalkView::Raw } else { uia::WalkView::Control },
     };
-    let mut tree = uia::walk_window_opts(t.hwnd, opts)?;
+    let mut tree = uia::walk_with_deadline(t.hwnd, opts, uia::read_timeout_ms())?;
     let mut warmup_retry = false;
     let root_class = tree.nodes.first().map(|n| n.class.clone()).unwrap_or_default();
     let chromium_shell = root_class.contains("Chrome_WidgetWin") && tree.nodes.len() < 40;
@@ -3560,7 +3629,7 @@ fn cmd_state(
         // 14-node one). One warmup retry makes the first `cua state` on an
         // Electron app return the real tree.
         std::thread::sleep(std::time::Duration::from_millis(400));
-        if let Ok(second) = uia::walk_window_opts(t.hwnd, opts) {
+        if let Ok(second) = uia::walk_with_deadline(t.hwnd, opts, uia::read_timeout_ms().min(5_000)) {
             if second.nodes.len() > tree.nodes.len() {
                 tree = second;
                 warmup_retry = true;
@@ -3572,6 +3641,9 @@ fn cmd_state(
     } else {
         tree.nodes.clone()
     };
+    // Owned popups are separate top-level windows, so neither the tree nor the
+    // screenshot of this window contains them: report them beside it.
+    let (popups, modal) = popup_report(t.hwnd);
     // Revision check: the caller already knows this tree. Returning early is
     // the difference between 40 KB of identical nodes and a two-field answer.
     if let Some(prev) = since.filter(|s| !s.is_empty()) {
@@ -3584,6 +3656,8 @@ fn cmd_state(
                 "node_count": tree.nodes.len(),
                 "truncated": tree.truncated,
                 "since": prev,
+                "popups": popups,
+                "modal": modal,
             });
             util::print_json(&v);
             return Ok(0);
@@ -3697,6 +3771,8 @@ fn cmd_state(
         "nodes": elems,
         "screenshot": shot_path,
         "observation": obs_path.to_string_lossy(),
+        "popups": popups,
+        "modal": modal,
         "diff": diff_v,
     });
     util::print_json(&v);
@@ -3713,8 +3789,38 @@ fn save_jpeg(shot: &capture::Shot, path: &std::path::Path, quality: u8) -> Resul
     Ok(())
 }
 
-fn crop_shot(shot: &capture::Shot, region: [f32; 4]) -> Result<(capture::Shot, [f32; 4])> {
-    let x = region[0].max(0.0) as u32;
+/// Downscale a capture to a pixel budget. Vision models bill by image tokens:
+/// a 2560x1440 desktop shot is ~5x the tokens of a 1568-wide one with no extra
+/// information for "where is the button". `scale` is returned so the caller can
+/// map image pixels back to screen pixels.
+fn fit_shot(mut shot: capture::Shot, max_size: u32, max_pixels: u32) -> (capture::Shot, f32) {
+    let (w, h) = (shot.width as f32, shot.height as f32);
+    if w <= 0.0 || h <= 0.0 {
+        return (shot, 1.0);
+    }
+    let mut scale = 1.0f32;
+    if max_size > 0 {
+        scale = scale.min(max_size as f32 / w.max(h));
+    }
+    if max_pixels > 0 {
+        scale = scale.min((max_pixels as f32 / (w * h)).sqrt());
+    }
+    if scale >= 0.999 {
+        return (shot, 1.0);
+    }
+    let nw = ((w * scale).round() as u32).max(1);
+    let nh = ((h * scale).round() as u32).max(1);
+    let Some(img) = image::RgbaImage::from_raw(shot.width, shot.height, shot.rgba.clone()) else {
+        return (shot, 1.0);
+    };
+    let resized = image::imageops::resize(&img, nw, nh, image::imageops::FilterType::Triangle);
+    shot.width = nw;
+    shot.height = nh;
+    shot.rgba = resized.into_raw();
+    (shot, nw as f32 / w)
+}
+
+fn crop_shot(shot: &capture::Shot, region: [f32; 4]) -> Result<(capture::Shot, [f32; 4])> {    let x = region[0].max(0.0) as u32;
     let y = region[1].max(0.0) as u32;
     let w = (region[2] as u32).min(shot.width.saturating_sub(x));
     let h = (region[3] as u32).min(shot.height.saturating_sub(y));
@@ -3744,6 +3850,8 @@ fn cmd_shot(
     window: Option<String>,
     screen: bool,
     region: Option<&str>,
+    max_size: u32,
+    max_pixels: u32,
     jpeg: bool,
     quality: u8,
     out: &str,
@@ -3762,6 +3870,8 @@ fn cmd_shot(
         shot = cropped;
         actual_region = Some(actual);
     }
+    let source_size = [shot.width, shot.height];
+    let (shot, scale) = fit_shot(shot, max_size, max_pixels);
     let region = actual_region;
     let path = std::path::PathBuf::from(out);
     let wants_jpeg = jpeg
@@ -3791,6 +3901,9 @@ fn cmd_shot(
         "path": path.to_string_lossy(),
         "width": shot.width,
         "height": shot.height,
+        "source_width": source_size[0],
+        "source_height": source_size[1],
+        "scale": scale,
         "format": if wants_jpeg { "jpeg" } else { "png" },
         "region": region,
         "rendered": shot.rendered,
@@ -3799,6 +3912,12 @@ fn cmd_shot(
         "capture_route": if screen { "inproc" } else if crate::capture_helper::last_used_helper() { "helper" } else { "inproc" },
     });
     let mut v = v;
+    if scale < 0.999 {
+        v["note"] = json!(format!(
+            "downscaled to {}x{} (source {}x{}); image pixels are not screen pixels — click with --x-pct/--y-pct or divide image pixels by {:.3}",
+            shot.width, shot.height, source_size[0], source_size[1], scale
+        ));
+    }
     if let Some(o) = crate::shot_index::fresh(
         &state_id,
         &path.to_string_lossy(),
@@ -3856,6 +3975,272 @@ fn cmd_grounding(sel: &str, query: &str) -> Result<i32> {
     });
     util::print_json(&v);
     Ok(0)
+}
+
+/// One compact line per element, filtered before printing.
+///
+/// The tree is still walked whole (the provider has no server-side name
+/// filter) and still published as the element cache, so `click --index` and
+/// the act-time guard keep working exactly as after `state`.
+#[allow(clippy::too_many_arguments)]
+fn cmd_find(
+    sel: &str,
+    name: Option<String>,
+    role: Option<String>,
+    aid: Option<String>,
+    class: Option<String>,
+    text: Option<String>,
+    interactive: bool,
+    all: bool,
+    offscreen: bool,
+    limit: usize,
+    depth: usize,
+) -> Result<i32> {
+    let t = resolve_target(sel)?;
+    let query = finder::Query {
+        name,
+        role,
+        aid,
+        class,
+        text,
+        interactive,
+        offscreen,
+        all,
+        limit: Some(limit),
+    };
+    let opts = uia::WalkOptions {
+        max_depth: depth.clamp(1, 40),
+        max_nodes: 4000,
+        redact: false,
+        with_patterns: false,
+        view: uia::WalkView::Control,
+    };
+    let tree = uia::walk_with_deadline(t.hwnd, opts, uia::read_timeout_ms())?;
+    let (matched, shown) = finder::select(&tree, &query);
+    let cache_value = json!(uia::nodes_json(&tree.nodes));
+    util::save_elements(t.info.hwnd, &cache_value);
+    let obs_id = util::new_state_id();
+    let obs_path = util::save_observation(&obs_id, t.info.hwnd, &tree.sig, tree.truncated, &cache_value, None)?;
+    util::save_last_observation(t.info.hwnd, &obs_id);
+    let lines: Vec<String> = shown.iter().map(|n| finder::line(n)).collect();
+    let truncated = matched > lines.len();
+    let (popups, modal) = popup_report(t.hwnd);
+    let mut v = json!({
+        "schema": "cua-find-v1",
+        "window": target_json(&t),
+        "matched": matched,
+        "returned": lines.len(),
+        "truncated": truncated,
+        "elements": lines,
+        "revision": tree.sig,
+        "node_count": tree.nodes.len(),
+        "elements_cached": true,
+        "observation_id": obs_id,
+        "observation": obs_path.to_string_lossy(),
+        "note": "one line per element: i role \"name\" @[x,y,w,h]; act with click --index <i>",
+    });
+    if truncated {
+        v["hint"] = json!(format!(
+            "showing {} of {} matches; narrow --name/--role or raise --limit (max {})",
+            lines.len(),
+            matched,
+            finder::MAX_LIMIT
+        ));
+    } else if matched == 0 {
+        v["hint"] = json!("no match; try --all, --role, --offscreen, or `cua shot` for a picture");
+    }
+    if !popups.is_empty() {
+        v["popups"] = json!(popups);
+        v["modal"] = modal;
+        let popup_hint = "a popup is open; actions on this window are refused while it is modal — target it with --window hwnd:<modal>";
+        let merged = v
+            .get("hint")
+            .and_then(|h| h.as_str())
+            .map(|h| format!("{h} {popup_hint}"))
+            .unwrap_or_else(|| popup_hint.to_string());
+        v["hint"] = json!(merged);
+    }
+    util::print_json(&v);
+    Ok(0)
+}
+
+/// Owned popups as printed by state/advise, plus the modal blocker when the
+/// target itself is disabled.
+fn popup_report(hwnd: windows::Win32::Foundation::HWND) -> (Vec<Value>, Value) {
+    let modal_hwnd = crate::win::blocking_modal(hwnd).map(|(h, _)| h.0 as isize);
+    let popups: Vec<Value> = crate::win::owned_popups(hwnd)
+        .into_iter()
+        .map(|p| {
+            json!({
+                "hwnd": p.hwnd,
+                "title": p.title,
+                "class": p.class,
+                "rect": p.rect,
+                "modal": modal_hwnd == Some(p.hwnd),
+            })
+        })
+        .collect();
+    let modal = match modal_hwnd {
+        Some(h) if h != 0 => json!({
+            "hwnd": h,
+            "title": crate::win::window_text(windows::Win32::Foundation::HWND(h as *mut _)),
+        }),
+        _ => Value::Null,
+    };
+    (popups, modal)
+}
+
+/// Classify the window and print the plan: cheaper than discovering the app's
+/// nature through failed actions.
+fn cmd_advise(sel: &str) -> Result<i32> {
+    let t = resolve_target(sel)?;
+    let framework = uia::framework_of(t.hwnd);
+    let (popups, modal) = popup_report(t.hwnd);
+    let opts = uia::WalkOptions {
+        max_depth: 10,
+        max_nodes: 1200,
+        redact: false,
+        with_patterns: false,
+        view: uia::WalkView::Control,
+    };
+    let walked = uia::walk_with_deadline(t.hwnd, opts, uia::read_timeout_ms().min(8_000));
+    let (stats, read_error) = match walked {
+        Ok(mut tree) => {
+            // Chromium/Electron builds its tree on the first client query; the
+            // first answer can be a 20-node shell. One warm-up retry is the
+            // difference between "accessible" and a bogus "no_tree" verdict.
+            if tree.nodes.len() <= 3
+                || (t.info.class.to_ascii_lowercase().contains("chrome_widgetwin") && tree.nodes.len() < 40)
+            {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                if let Ok(second) = uia::walk_with_deadline(t.hwnd, opts, uia::read_timeout_ms().min(5_000)) {
+                    if second.nodes.len() > tree.nodes.len() {
+                        tree = second;
+                    }
+                }
+            }
+            let named = tree.nodes.iter().filter(|n| !n.name.trim().is_empty()).count();
+            let interactive = tree.nodes.iter().filter(|n| finder::is_interactive(&n.ctype)).count();
+            ((tree.nodes.len(), named, interactive), None)
+        }
+        Err(e) => ((0, 0, 0), Some(e.to_string())),
+    };
+    let target_perm = perm::process(t.info.pid);
+    let me = perm::self_info();
+    let blocked = perm::blocked_reason(&target_perm, &me);
+    let base = json!({
+        "schema": "cua-advise-v1",
+        "window": target_json(&t),
+        "framework": framework,
+        "popups": popups,
+        "modal": modal,
+    });
+    if let Some(err) = read_error {
+        let mut v = base;
+        v["kind"] = json!("unreadable");
+        v["signals"] = json!({"class": t.info.class, "process": t.info.process, "read_error": err});
+        v["plan"] = json!([
+            "The provider did not answer the tree walk: the window may be hung, modal, or blocked by a higher-integrity process.",
+            "Check `cua apps --all` for a hung flag, dismiss any popup listed above, then retry `cua state` once.",
+            "If it stays unreadable, drive it as a picture: `cua shot --window W --max-size 1568` and coordinate clicks."
+        ]);
+        util::print_json(&v);
+        return Ok(0);
+    }
+    let (elements, named, interactive) = stats;
+    let advice = advise::classify(
+        &t.info,
+        &framework,
+        elements,
+        named,
+        interactive,
+        blocked,
+        popups_count(&popups),
+    );
+    let mut v = base;
+    v["kind"] = json!(advice.kind.as_str());
+    v["signals"] = advice.signals;
+    v["plan"] = json!(advice.plan);
+    if let Some(reason) = blocked {
+        v["blocked"] = json!(reason);
+        v["remedy"] = json!(perm::advice(reason));
+    }
+    util::print_json(&v);
+    Ok(0)
+}
+
+fn popups_count(popups: &[Value]) -> usize {
+    popups.len()
+}
+
+fn cmd_set_text(
+    sel: &str,
+    index: Option<usize>,
+    text: &str,
+    verify: bool,
+    record: Option<String>,
+    sandbox: bool,
+) -> Result<i32> {
+    if sandbox {
+        bail!("--sandbox is not supported for set-text: message delivery runs in the active session");
+    }
+    let argv = record_argv(&record);
+    let text = text.to_string();
+    guarded_action_req(
+        ActionRequest::new("set-text", argv, &record, InputMode::Auto),
+        || resolve_target(sel),
+        |cfg, t| safety_gate(cfg, t),
+        |t| {
+            let target = match index {
+                Some(i) => {
+                    let rid = rid_for_index(t.info.hwnd, i)?;
+                    let native = uia::native_hwnd_of(t.hwnd, &rid).ok_or_else(|| {
+                        anyhow!(
+                            "index {i} has no native window handle; WM_SETTEXT needs one — use `cua set-value` (ValuePattern) or `cua type --index {i}`"
+                        )
+                    })?;
+                    windows::Win32::Foundation::HWND(native as *mut _)
+                }
+                None => input::find_input_target(t.hwnd),
+            };
+            if target == t.hwnd {
+                bail!(
+                    "no edit-like child control found in this window; pass --index <field> from `cua find --role edit`"
+                );
+            }
+            let ok = input::set_text_message(target, &text)?;
+            if !ok {
+                bail!(
+                    "WM_SETTEXT was refused by hwnd {:#x} (UIPI, a control that only accepts typing, or a destroyed handle)",
+                    target.0 as isize
+                );
+            }
+            let readback = input::get_text_message(target, text.chars().count().max(64) + 64);
+            let matched = readback.as_deref() == Some(text.as_str());
+            if verify && !matched {
+                bail!(
+                    "ACTION_FAILED: WM_SETTEXT reported success but the field reads {:?} (expected {:?})",
+                    readback.as_deref().unwrap_or("<unreadable>"),
+                    text
+                );
+            }
+            let suffix = match (matched, readback.is_some()) {
+                (true, _) => " (verified)",
+                (false, true) => " (readback differs: the control normalized or truncated the text)",
+                (false, false) => " (readback unavailable)",
+            };
+            Ok(ActionReport::new(
+                format!(
+                    "replaced text ({} chars) via WM_SETTEXT on hwnd {:#x}{suffix}",
+                    text.chars().count(),
+                    target.0 as isize
+                ),
+                Some(util::new_state_id()),
+            )
+            .with_route("wm_settext")
+            .with_effect(if matched { "verified" } else { "unverifiable" }))
+        },
+    )
 }
 
 /// `cua element-at --x --y`: which UIA element is at this screen point?
@@ -6016,22 +6401,24 @@ fn cmd_text(
     let t = resolve_target(sel)?;
     if let Some(index) = index {
         let rid = rid_for_index(t.info.hwnd, index)?;
-        let (text, truncated) = uia::text_element(t.hwnd, &rid, max_chars)?;
+        let (text, source, truncated) = uia::text_element_with_source(t.hwnd, &rid, max_chars)?;
         util::print_json(&json!({
             "schema": "cua-text-v1",
             "window": target_json(&t),
             "index": index,
+            "source": source,
             "chars": text.chars().count(),
             "truncated": truncated,
             "text": text,
         }));
     } else {
-        let (text, node_count, truncated, tree_truncated) =
-            uia::window_text_tail(t.hwnd, max_chars, depth)?;
+        let (text, source, node_count, truncated, tree_truncated) =
+            uia::window_text(t.hwnd, max_chars, depth)?;
         util::print_json(&json!({
             "schema": "cua-text-v1",
             "window": target_json(&t),
             "index": Value::Null,
+            "source": source,
             "node_count": node_count,
             "chars": text.chars().count(),
             "truncated": truncated,

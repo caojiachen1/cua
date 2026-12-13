@@ -5,11 +5,13 @@
 pub mod action;
 pub mod activity;
 pub mod admission;
+pub mod advise;
 pub mod bench;
 pub mod capture;
 pub mod capture_helper;
 pub mod capture_wgc;
 pub mod consent;
+pub mod finder;
 pub mod form;
 pub mod held;
 pub mod job;

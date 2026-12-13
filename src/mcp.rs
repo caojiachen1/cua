@@ -8,7 +8,7 @@
 //
 // Tools are intentionally fewer than the CLI: the agent-facing core loop plus
 // vision/perception/locator/window helpers. `cua_cli` is the escape hatch that
-// runs any CLI command verbatim, so reachability is 79/79 without making every
+// runs any CLI command verbatim, so reachability is 84/84 without making every
 // command a tool; it does not inject `--brief`.
 use base64::Engine as _;
 use serde_json::{json, Value};
@@ -40,6 +40,7 @@ fn mutating_tool(name: &str) -> bool {
             | "cua_type"
             | "cua_key"
             | "cua_set_value"
+            | "cua_set_text"
             | "cua_scroll"
             | "cua_drag_path"
             | "cua_launch"
@@ -181,7 +182,7 @@ fn dispatch(method: &str, params: &Value, cancel: &Arc<AtomicBool>) -> Result<Va
                 "protocolVersion": negotiate_protocol(requested),
                 "capabilities": {"tools": {"listChanged": false}},
                 "serverInfo": {"name": "cua", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": "Drive the local Windows desktop. Observe with cua_state, act with cua_click/cua_type/cua_key, confirm with cua_verify. Prefer element indices over coordinates; pass the observation's revision back as `revision` on the next action. cua_cli runs any CLI command with structured output.",
+                "instructions": "Drive the local Windows desktop cheaply: prefer text over pixels. `cua_find` returns one line per element (index, role, name, rect) and its indices feed `cua_click`; `cua_text` reads a document/field without a screenshot; `cua_advise` says how a window wants to be driven before you try. `cua_batch` runs a whole step list in one call, which is the main token saver. Fall back to `cua_state` (view=image) only when the tree is empty, and pass `revision`/`shot_id` back on the next action.",
             }))
         }
         "ping" => Ok(json!({})),
@@ -438,6 +439,53 @@ pub(crate) fn catalog() -> Vec<Value> {
             }),
         ),
         tool(
+            "cua_find",
+            "Find elements and return one compact line each: index, role, name, rect, and value/state when present. The cheap locator: use it before cua_state, then pass the returned index to cua_click.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "window": {"type": "string", "description": "title substring, title:Exact, process:name.exe, class:X, pid:N, or hwnd"},
+                    "name": {"type": "string", "description": "case-insensitive substring of the accessible name"},
+                    "role": {"type": "string", "description": "control type or alias: button, edit, menu item, listitem, pane, ..."},
+                    "aid": {"type": "string", "description": "case-insensitive substring of the automation id"},
+                    "class": {"type": "string", "description": "case-insensitive substring of the window class"},
+                    "text": {"type": "string", "description": "substring of the name or the value"},
+                    "interactive": {"type": "boolean", "description": "only control types an agent can act on"},
+                    "all": {"type": "boolean", "description": "keep unnamed Pane/Group/Custom nodes"},
+                    "offscreen": {"type": "boolean", "description": "include offscreen elements"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 40},
+                    "depth": {"type": "integer", "minimum": 1, "maximum": 40, "description": "tree depth (default 24)"}
+                },
+                "required": ["window"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "cua_advise",
+            "Classify a window (accessible, sparse_tree, no_tree, tk_app, game, browser, elevated) and return the plan for driving it, plus owned popups.",
+            json!({
+                "type": "object",
+                "properties": {"window": {"type": "string"}},
+                "required": ["window"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "cua_set_text",
+            "Replace a control's whole text with WM_SETTEXT: one call, no focus change, and it works for classic edits that expose no ValuePattern.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "window": {"type": "string"},
+                    "index": {"type": "integer", "minimum": 0, "description": "target this element's own field; omit for the first edit-like child"},
+                    "text": {"type": "string"},
+                    "verify": {"type": "boolean", "description": "read the text back and fail when it does not match"}
+                },
+                "required": ["window", "text"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
             "cua_python",
             "Run one Python cell against the persistent interpreter and control host.",
             json!({
@@ -476,6 +524,8 @@ pub(crate) fn catalog() -> Vec<Value> {
                     "window": {"type": "string"},
                     "screen": {"type": "boolean", "description": "capture the whole virtual screen instead of one window"},
                     "region": {"type": "string", "description": "crop as x,y,w,h in captured-image pixels"},
+                    "max_size": {"type": "integer", "minimum": 0, "description": "downscale so the long edge is at most this many pixels (default 1568; 0 keeps native)"},
+                    "max_pixels": {"type": "integer", "minimum": 0, "description": "downscale so the image has at most this many pixels"},
                     "jpeg": {"type": "boolean"},
                     "quality": {"type": "integer", "minimum": 1, "maximum": 100},
                     "out": {"type": "string", "description": "output path; a temp .png is used when omitted"}
@@ -1084,6 +1134,12 @@ fn tools_call(params: &Value, cancel: &Arc<AtomicBool>) -> Result<Value, RpcErro
         ));
         args["out"] = json!(path.to_string_lossy());
     }
+    // Screenshots are billed as image tokens: default to a 1568-pixel long edge
+    // so a 4K window does not cost 4x a useful one. Callers can opt out with
+    // max_size=0 (native) or set their own budget.
+    if name == "cua_shot" && args.get("max_size").is_none() && args.get("max_pixels").is_none() {
+        args["max_size"] = json!(1568);
+    }
     let operation_id = args
         .get("operation_id")
         .and_then(|v| v.as_str())
@@ -1576,6 +1632,34 @@ fn build_argv(name: &str, a: &Value) -> Result<Vec<String>, String> {
             push_flag(&mut out, a, "background", "--background");
             push_flag(&mut out, a, "confirm", "--confirm");
         }
+        "cua_find" => {
+            out.push("find".into());
+            push_opt(&mut out, a, "window", "--window");
+            push_opt(&mut out, a, "name", "--name");
+            push_opt(&mut out, a, "role", "--role");
+            push_opt(&mut out, a, "aid", "--aid");
+            push_opt(&mut out, a, "class", "--class");
+            push_opt(&mut out, a, "text", "--text");
+            push_flag(&mut out, a, "interactive", "--interactive");
+            push_flag(&mut out, a, "all", "--all");
+            push_flag(&mut out, a, "offscreen", "--offscreen");
+            push_num(&mut out, a, "limit", "--limit");
+            push_num(&mut out, a, "depth", "--depth");
+        }
+        "cua_advise" => {
+            out.push("advise".into());
+            push_opt(&mut out, a, "window", "--window");
+        }
+        "cua_set_text" => {
+            out.push("set-text".into());
+            push_opt(&mut out, a, "window", "--window");
+            push_num(&mut out, a, "index", "--index");
+            if let Some(t) = s(a, "text") {
+                out.push("--text".into());
+                out.push(t);
+            }
+            push_flag(&mut out, a, "verify", "--verify");
+        }
         "cua_set_value" => {
             out.push("set-value".into());
             push_opt(&mut out, a, "window", "--window");
@@ -1716,6 +1800,8 @@ fn build_argv(name: &str, a: &Value) -> Result<Vec<String>, String> {
             push_opt(&mut out, a, "window", "--window");
             push_flag(&mut out, a, "screen", "--screen");
             push_opt(&mut out, a, "region", "--region");
+            push_num(&mut out, a, "max_size", "--max-size");
+            push_num(&mut out, a, "max_pixels", "--max-pixels");
             push_flag(&mut out, a, "jpeg", "--jpeg");
             push_num(&mut out, a, "quality", "--quality");
             let path = s(a, "out").ok_or("cua_shot requires out")?;
@@ -1842,7 +1928,9 @@ mod tests {
         let cat = catalog();
         let names: Vec<&str> = cat.iter().filter_map(|t| t["name"].as_str()).collect();
         assert!(names.contains(&"cua_text"));
-        assert_eq!(names.len(), 24);
+        assert!(names.contains(&"cua_find"));
+        assert!(names.contains(&"cua_advise"));
+        assert_eq!(names.len(), 27);
         let by_name = |n: &str| cat.iter().find(|t| t["name"] == n).unwrap();
         assert!(by_name("cua_type")["inputSchema"]["properties"]["operation_id"].is_object());
         assert!(by_name("cua_click")["inputSchema"]["properties"]["operation_id"].is_object());
@@ -1883,8 +1971,40 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_restore_and_batch_switches_reach_the_cli() {
-        let t = build_argv(
+    #[test]
+    fn find_advise_and_set_text_reach_the_cli() {
+        let f = build_argv(
+            "cua_find",
+            &json!({"window": "X", "name": "Save", "role": "button", "interactive": true, "limit": 5}),
+        )
+        .unwrap();
+        assert_eq!(
+            f,
+            vec![
+                "--brief", "find", "--window", "X", "--name", "Save", "--role", "button", "--interactive",
+                "--limit", "5"
+            ]
+        );
+        let a = build_argv("cua_advise", &json!({"window": "X"})).unwrap();
+        assert!(a.iter().any(|x| x == "advise"));
+        let s = build_argv("cua_set_text", &json!({"window": "X", "text": "hi", "verify": true})).unwrap();
+        assert!(s.iter().any(|x| x == "set-text"));
+        assert!(s.iter().any(|x| x == "--verify"));
+    }
+
+    #[test]
+    fn screenshot_pixel_budget_maps_to_the_cli() {
+        let a = build_argv(
+            "cua_shot",
+            &json!({"window": "X", "out": "C:/t.png", "max_size": 1568, "max_pixels": 1150000}),
+        )
+        .unwrap();
+        assert!(a.windows(2).any(|w| w[0] == "--max-size" && w[1] == "1568"));
+        assert!(a.windows(2).any(|w| w[0] == "--max-pixels" && w[1] == "1150000"));
+    }
+
+    #[test]
+    fn clipboard_restore_and_batch_switches_reach_the_cli() {        let t = build_argv(
             "cua_type",
             &json!({"text": "hi", "paste": true, "clipboard_restore": false}),
         )

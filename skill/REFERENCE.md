@@ -53,14 +53,45 @@ interpolated into argv; `last.<path>` reads the previous step value. `plan` and
 
 ```
 cua batch --file steps.json [--continue-on-error] [--no-preflight] [--no-abort-on-mouse]
-cua text --window <sel> [--max-chars 4000] [--depth 24]   # readable-text tail
+cua text --window <sel> [--max-chars 4000] [--depth 24]   # document text, else tree tail
 cua text --window <sel> --index <i> [--max-chars 4000]    # TextPattern range
 ```
+
+`text` reports `source` (`document`, `document-descendant` or `tree`) and `node_count`, so a
+document read is distinguishable from a control dump.
 
 `batch` parses every static step before running any of them (steps containing
 `${...}` are checked at execution), then stops before the next step when a real
 (non-injected) mouse movement is seen. The result includes `preflight`,
 `user_move_watch` (`armed|unavailable|off`) and, on abort, `interrupted_by_user`.
+
+## Text-first locating
+
+```
+cua advise --window <sel>                               # kind, signals, plan; no input
+cua find --window <sel> [--name S] [--role R] [--aid S] [--class S] [--text S]
+                        [--interactive] [--all] [--offscreen] [--limit 40] [--depth 24]
+cua set-text --window <sel> [--index N] --text "..." [--verify] [--record] [--sandbox]
+```
+
+`advise` kinds: `accessible_app`, `chromium_app`, `browser`, `sparse_tree`, `no_tree`,
+`tk_app`, `game`, `elevated`, `unreadable` (read timed out). `find` emits one line per hit,
+`i role "name" @[x,y,w,h] value="…" on selected collapsed disabled`, and caches the hits as
+an observation. Role aliases: `btn/button`, `textbox/edit`, `menu item`, `list item`, `tab`,
+`check`, `radio`, `combo`, `link`, `img`, `pane`, `group`, `window`, `text`. Unnamed
+Pane/Group/Custom/Window nodes are dropped unless `--all` or an explicit filter is given.
+`--limit` is 1–500 (default 40), `--depth` 1–48 (default 24).
+
+`set-text` sends `WM_SETTEXT` with `SendMessageTimeoutW` (2 s, abort if hung), reads the
+field back and reports `route:"wm_settext"`, `effect:"verified"` and `outcome:"confirmed"`.
+Without `--index` it targets the first editable control (`find_input_target`); controls with
+no native HWND are refused with a hint to use `set-value`/`type`. `type` is the fallback for
+apps that ignore `WM_SETTEXT`.
+
+`state`, `find` and `advise` include `popups` (windows owned by the target plus same-process
+`#32770` dialogs) and `modal` (the blocking one). Actions on a blocked owner are refused with
+`MODAL_BLOCKED`; retarget the popup hwnd. UIA walks are deadline-bounded by
+`CUA_UIA_READ_TIMEOUT_MS` (default 20000, `0` disables) and fail with `UIA_READ_TIMEOUT`.
 
 ## Action receipts and stable errors
 
@@ -134,6 +165,7 @@ pass `view:"image"`/`"both"` for a screenshot. Tool calls are hard-capped
 
 ```
 cua shot --window <sel> --out shot.png [--region x,y,w,h] [--jpeg --quality 85]
+cua shot --window <sel> --out shot.png --max-size 1568 [--max-pixels 1150000]
 cua traj start --name run1
 # ... actions ...
 cua traj report --name run1 --out report.html

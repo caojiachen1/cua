@@ -2,6 +2,33 @@
 
 Short recipes; exact flags live in `REFERENCE.md`.
 
+## Cheapest first look at a window
+
+```
+cua advise --window <sel>                       # which path: text, pixels, or blocked
+cua find --window <sel> --interactive --limit 12
+cua click --window <sel> --index <i>
+cua text --window <sel>
+```
+
+No screenshot and no tree dump. Only take `shot` when `advise` says `game`/`no_tree`, or
+when `find` came back empty and coordinates are the only route.
+
+## Replace a field without focus
+
+```
+cua find --window <sel> --role edit --limit 5
+cua set-text --window <sel> --index <i> --text "..." --verify
+```
+
+`WM_SETTEXT` is one message: no focus change, no keystrokes, no clipboard. If the receipt
+fails or the readback differs, the control ignores it — use `set-value`, then `type`.
+
+## Unexpected dialog
+
+`state`/`find`/`advise` list `popups` and the blocking `modal`. An action on the owner is
+refused with `MODAL_BLOCKED`; retarget `--window hwnd:<modal>` instead of clicking through it.
+
 ## Stable button across UI shifts
 
 1. `cua state --window <sel>` and find the control index.

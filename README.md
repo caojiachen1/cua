@@ -62,6 +62,12 @@ Uninstall: `powershell -ExecutionPolicy Bypass -File uninstall.ps1`.
 cua apps                                               # windows + foreground window
 cua state --window Notepad --patterns                  # UIA tree + screenshot + state_id
 cua state --window "VSCode" --depth 22 --raw           # raw view: IsControlElement=false nodes too
+cua advise --window App                                # what path fits this window? plan, no actions
+cua find --window App --role button --name "Save"      # one line per element, no tree dump
+cua find --window App --interactive --limit 12         # first actionable controls
+cua find --window App --name "foo" --all               # keep unnamed container noise
+cua set-text --window App --index 6 --text "hello"     # WM_SETTEXT, read back, verified
+cua set-text --window App --text "hello" --verify      # first editable field, verified
 cua element-at --x 500 --y 238                         # which element is at this point? (passive)
 cua set-value --window Notepad --index 6 --value hi    # Value > RangeValue > Legacy
 cua click --window Notepad --index 4 --right           # right/double always use real events
@@ -145,7 +151,7 @@ the caller: an MCP server, revision-aware observation, typed verification, traje
 task benchmarks and machine-readable schemas.
 
 ```powershell
-cua mcp                                  # stdio MCP server (18 tools, each takes full:true)
+cua mcp                                  # stdio MCP server (27 tools, each takes full:true)
 cua mcp --config --client <name>          # print a client snippet (desktop/agent/claude/codex/cursor/antigravity/windsurf/generic)
 cua mcp --install --client <name>         # write the client config (backs up the file, re-reads to validate)
 cua mcp --verify --client <name>          # config wiring + initialize/tools-list handshake; no tools are called
@@ -212,6 +218,53 @@ Brief mode omits audit fields (`schema`, `tool`, `ts`, `dispatched`, `elapsed_ms
 full historical JSON. `cua --brief apps` lists only visible named/foreground windows; add
 `--all` to include every HWND. `cua --brief browser list` reduces the catalog to
 names/categories. This is a rendering view, not a smaller command set.
+
+### Text-first surface
+
+Screenshots and full trees are the expensive path. A short command set covers the cheap one,
+and `advise` tells you which path a window supports before you spend a token on it.
+
+```powershell
+cua advise --window App      # kind + signals + a concrete plan; no input, no screenshot
+cua find --window App --role button --name "Save" --limit 40
+cua text --window App        # document text first (source: document|document-descendant|tree)
+cua set-text --window App --index 6 --text "hello" --verify
+```
+
+`advise` classifies the target as `accessible_app`, `chromium_app`, `browser`, `sparse_tree`,
+`no_tree`, `tk_app`, `game`, `elevated` or `unreadable`, and returns `elements/named/interactive`
+counts plus `popups`/`modal`. The plan is deliberately concrete: for an accessible window it
+says text+indices; for a game it says pixels; for an elevated target it names the block.
+
+`find` prints one line per hit — `i role "name" @[x,y,w,h] value="…" on selected collapsed
+disabled` — and nothing else: 3 hits cost 3 lines, not a 300-node tree. Role
+aliases are normalised (`btn`, `textbox`, `menu item`, …), `--interactive` keeps actionable
+controls only, unnamed Pane/Group/Custom noise is dropped unless `--all`, and `--limit` caps
+output (default 40, max 500). Hits are cached as an observation, so `click --index N` works
+straight from the output.
+
+`text` reads the window's document range first (TextPattern on the window, then the first
+Document descendant) and only falls back to a tree walk when the app exposes neither; the
+receipt names the `source` so an agent can tell real page text from a control dump.
+
+`set-text` replaces a whole field via `WM_SETTEXT` — one message, no focus, no keystrokes,
+no clipboard — then reads the value back: `route:"wm_settext"`, `effect:"verified"`,
+`outcome:"confirmed"`, or a failure when the text did not stick. Use it for search boxes,
+address bars and form fields; use `type` when the app ignores `WM_SETTEXT`, and `set-value`
+when the control exposes ValuePattern.
+
+`state` (also `--no-shot`, also `find`/`advise`) reports windows owned by the target and
+same-process `#32770` dialogs as `popups`, with the blocking one in `modal`. Indexed actions
+on the owner are refused with `MODAL_BLOCKED` and a targeting suggestion, so an unexpected
+dialog cannot silently eat a click.
+
+Screenshots keep a token budget: `cua shot --max-size 1568` (long edge) or
+`--max-pixels 1150000` downscales in-process and reports `source_width/source_height/scale`
+plus a note; `cua_shot` under MCP defaults to `--max-size 1568`.
+
+UIA reads are bounded: walks run on a dedicated thread with a deadline
+(`CUA_UIA_READ_TIMEOUT_MS`, default 20000, `0` disables) and a stuck provider fails with
+`UIA_READ_TIMEOUT` instead of hanging the CLI; `advise` then recommends the pixel path.
 
 ```powershell
 cua daemon status        # 0 = running, 1 = not running (it does not start anything)

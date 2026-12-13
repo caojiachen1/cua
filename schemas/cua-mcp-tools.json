@@ -715,6 +715,149 @@
     }
   },
   {
+    "name": "cua_find",
+    "title": "Filtered elements, one compact line each",
+    "description": "Find elements and return one compact line each: index, role, name, rect, and value/state when present. The cheap locator: use it before cua_state, then pass the returned index to cua_click.",
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "description": "title substring, title:Exact, process:name.exe, class:X, pid:N, or hwnd"
+        },
+        "name": {
+          "type": "string",
+          "description": "case-insensitive substring of the accessible name"
+        },
+        "role": {
+          "type": "string",
+          "description": "control type or alias: button, edit, menu item, listitem, pane, ..."
+        },
+        "aid": {
+          "type": "string",
+          "description": "case-insensitive substring of the automation id"
+        },
+        "class": {
+          "type": "string",
+          "description": "case-insensitive substring of the window class"
+        },
+        "text": {
+          "type": "string",
+          "description": "substring of the name or the value"
+        },
+        "interactive": {
+          "type": "boolean",
+          "description": "only control types an agent can act on"
+        },
+        "all": {
+          "type": "boolean",
+          "description": "keep unnamed Pane/Group/Custom nodes"
+        },
+        "offscreen": {
+          "type": "boolean",
+          "description": "include offscreen elements"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500,
+          "default": 40
+        },
+        "depth": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 40,
+          "description": "tree depth (default 24)"
+        },
+        "full": {
+          "type": "boolean",
+          "description": "return the full receipt/observation instead of the compact --brief view"
+        }
+      },
+      "required": [
+        "window"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "cua_advise",
+    "title": "Classify a window and print how to drive it",
+    "description": "Classify a window (accessible, sparse_tree, no_tree, tk_app, game, browser, elevated) and return the plan for driving it, plus owned popups.",
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string"
+        },
+        "full": {
+          "type": "boolean",
+          "description": "return the full receipt/observation instead of the compact --brief view"
+        }
+      },
+      "required": [
+        "window"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "cua_set_text",
+    "title": "Replace a control's whole text with WM_SETTEXT: one call, no focus change, and it works for classic edits that expose no ValuePattern.",
+    "description": "Replace a control's whole text with WM_SETTEXT: one call, no focus change, and it works for classic edits that expose no ValuePattern.",
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string"
+        },
+        "index": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "target this element's own field; omit for the first edit-like child"
+        },
+        "text": {
+          "type": "string"
+        },
+        "verify": {
+          "type": "boolean",
+          "description": "read the text back and fail when it does not match"
+        },
+        "operation_id": {
+          "type": "string",
+          "description": "idempotency key: replaying the same id with the same arguments returns the cached result instead of delivering input twice"
+        },
+        "full": {
+          "type": "boolean",
+          "description": "return the full receipt/observation instead of the compact --brief view"
+        }
+      },
+      "required": [
+        "window",
+        "text"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
     "name": "cua_python",
     "title": "Run Python cells against a persistent interpreter",
     "description": "Run one Python cell against the persistent interpreter and control host.",
@@ -827,6 +970,16 @@
         "region": {
           "type": "string",
           "description": "crop as x,y,w,h in captured-image pixels"
+        },
+        "max_size": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "downscale so the long edge is at most this many pixels (default 1568; 0 keeps native)"
+        },
+        "max_pixels": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "downscale so the image has at most this many pixels"
         },
         "jpeg": {
           "type": "boolean"

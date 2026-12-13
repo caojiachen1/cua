@@ -757,6 +757,76 @@ fn post(hwnd: HWND, msg: u32, w: usize, l: isize, what: &str) -> Result<()> {
         .map_err(|e| anyhow!("PostMessageW {what} ({msg:#x}) failed: {e}"))
 }
 
+/// Replace a control's whole text with WM_SETTEXT.
+///
+/// This is the message-level twin of typing: one call, no focus change, no
+/// per-character WM_CHAR stream, and it works for classic edits inside legacy
+/// dialogs that expose no ValuePattern at all. SendMessageTimeout keeps a hung
+/// app from holding the caller past the deadline.
+pub fn set_text_message(target: HWND, text: &str) -> Result<bool> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_SETTEXT,
+    };
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut result = 0usize;
+    let r = unsafe {
+        SendMessageTimeoutW(
+            target,
+            WM_SETTEXT,
+            WPARAM(0),
+            LPARAM(wide.as_ptr() as isize),
+            SMTO_ABORTIFHUNG,
+            2_000,
+            Some(&mut result),
+        )
+    };
+    Ok(r.0 != 0)
+}
+
+/// Read a control's text without changing focus (WM_GETTEXT). `None` when the
+/// control refuses or the read timed out, so callers can report "unverified"
+/// instead of inventing a value.
+pub fn get_text_message(target: HWND, max_chars: usize) -> Option<String> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_GETTEXTLENGTH,
+    };
+    let max = max_chars.clamp(1, 1_000_000);
+    let mut len = 0usize;
+    let r = unsafe {
+        SendMessageTimeoutW(
+            target,
+            WM_GETTEXTLENGTH,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            2_000,
+            Some(&mut len),
+        )
+    };
+    if r.0 == 0 {
+        return None;
+    }
+    let n = len.min(max);
+    let mut buf = vec![0u16; n + 1];
+    let mut copied = 0usize;
+    let r = unsafe {
+        SendMessageTimeoutW(
+            target,
+            windows::Win32::UI::WindowsAndMessaging::WM_GETTEXT,
+            WPARAM(buf.len()),
+            LPARAM(buf.as_mut_ptr() as isize),
+            SMTO_ABORTIFHUNG,
+            2_000,
+            Some(&mut copied),
+        )
+    };
+    if r.0 == 0 {
+        return None;
+    }
+    let end = copied.min(buf.len());
+    Some(String::from_utf16_lossy(&buf[..end]))
+}
+
 pub fn post_type(target: HWND, text: &str) -> Result<usize> {
     let mut n = 0usize;
     for ch in text.chars() {
