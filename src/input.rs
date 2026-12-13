@@ -158,7 +158,7 @@ fn mouse_input(flags: u32, dx: i32, dy: i32, data: u32) -> INPUT {
                 mouseData: data,
                 dwFlags: MOUSE_EVENT_FLAGS(flags | MOUSEEVENTF_MOVE.0),
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: crate::activity::AGENT_TAG,
             },
         },
     }
@@ -173,7 +173,7 @@ fn kb_input(vk: u16, scan: u16, flags: u32) -> INPUT {
                 wScan: scan,
                 dwFlags: KEYBD_EVENT_FLAGS(flags),
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: crate::activity::AGENT_TAG,
             },
         },
     }
@@ -198,7 +198,7 @@ pub fn move_to(x: i32, y: i32) -> Result<()> {
                 mouseData: 0,
                 dwFlags: MOUSE_EVENT_FLAGS(MOUSEEVENTF_MOVE.0 | MOUSEEVENTF_ABSOLUTE.0 | MOUSEEVENTF_VIRTUALDESK.0),
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: crate::activity::AGENT_TAG,
             },
         },
     };
@@ -223,6 +223,51 @@ fn send_inputs(inputs: &[INPUT], what: &str) -> Result<()> {
         bail!("SendInput {what} partial/failed ({n}/{})", inputs.len());
     }
     Ok(())
+}
+
+fn release_entries(entries: &[crate::held::Entry]) -> Result<usize> {
+    if entries.is_empty() {
+        return Ok(0);
+    }
+    let mut done = Vec::new();
+    let mut failed = 0usize;
+    for entry in entries {
+        let released = match entry.id.as_str() {
+            "mouse:left" => send_inputs(&[mouse_input(MouseFlags::UP_L, 0, 0, 0)], "held recovery"),
+            "mouse:right" => send_inputs(&[mouse_input(MouseFlags::UP_R, 0, 0, 0)], "held recovery"),
+            "mouse:middle" => send_inputs(&[mouse_input(MouseFlags::UP_M, 0, 0, 0)], "held recovery"),
+            other if other.starts_with("key:") => other[4..]
+                .parse::<u16>()
+                .map_err(|_| anyhow::anyhow!("bad held key id '{other}'"))
+                .and_then(|vk| send_inputs(&[kb_input(vk, 0, KEYEVENTF_KEYUP.0)], "held recovery")),
+            _ => Ok(()),
+        };
+        match released {
+            Ok(()) => done.push(entry.clone()),
+            Err(_) => failed += 1,
+        }
+    }
+    crate::held::forget(&done);
+    if failed > 0 {
+        bail!(
+            "{failed} of {} held inputs could not be released; the desktop state is unknown",
+            entries.len()
+        );
+    }
+    Ok(done.len())
+}
+
+/// Put the desktop back into a known state after a crashed cua process left a
+/// button or key down. The ledger is written before every long press; a live
+/// owner keeps its entries, a dead one is released here.
+pub fn recover_stale_held() -> Result<usize> {
+    release_entries(&crate::held::stale())
+}
+
+/// Release everything the ledger knows about, including entries owned by a
+/// live process. Only the `cua held release` command asks for this.
+pub fn release_all_held() -> Result<usize> {
+    release_entries(&crate::held::list())
 }
 
 pub fn click(x: i32, y: i32, btn: ClickBtn, double: bool) -> Result<()> {
@@ -284,7 +329,7 @@ pub fn scroll(x: i32, y: i32, dx: i32, dy: i32) -> Result<()> {
                     mouseData: data,
                     dwFlags: MOUSE_EVENT_FLAGS(if horizontal { MOUSEEVENTF_HWHEEL.0 } else { MOUSEEVENTF_WHEEL.0 }),
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: crate::activity::AGENT_TAG,
                 },
             },
         });
@@ -337,10 +382,12 @@ pub fn drag_path(points: &[(i32, i32)], timing: &DragTiming) -> Result<()> {
     move_to(points[0].0, points[0].1)?;
     std::thread::sleep(std::time::Duration::from_millis(timing.start_ms));
     check_escape()?;
+    crate::held::press("mouse:left", "mouse", "left", 0);
     send_inputs(&[mouse_input(MouseFlags::DOWN_L, 0, 0, 0)], "drag-path button down")?;
     let finish = |why: Option<anyhow::Error>| -> Result<()> {
         // Never leave the physical button held after a failed sample.
         let up = send_inputs(&[mouse_input(MouseFlags::UP_L, 0, 0, 0)], "drag-path button up");
+        crate::held::release("mouse:left");
         match why {
             Some(e) => Err(e),
             None => up,
@@ -365,10 +412,12 @@ pub fn drag(x1: i32, y1: i32, x2: i32, y2: i32) -> Result<()> {
     move_to(x1, y1)?;
     std::thread::sleep(std::time::Duration::from_millis(80));
     check_escape()?;
+    crate::held::press("mouse:left", "mouse", "left", 0);
     send_inputs(&[mouse_input(MouseFlags::DOWN_L, 0, 0, 0)], "drag button down")?;
     let finish = |why: Option<anyhow::Error>| -> Result<()> {
         // A failed step must not leave the physical button held down.
         let up = send_inputs(&[mouse_input(MouseFlags::UP_L, 0, 0, 0)], "drag button up");
+        crate::held::release("mouse:left");
         match why {
             Some(e) => Err(e),
             None => up,

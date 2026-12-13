@@ -246,6 +246,31 @@ Holding Esc during a real-input sequence (click, scroll, drag, type, key) stops 
 steps, releases any held mouse button and marks the receipt `interrupted_by_user: true` with
 `code: "interrupted_by_user"` (exit 1). Message-level `--background` input is not interrupted.
 
+## Admission, consent and held input
+
+Real input now waits for a quiet desktop instead of landing in the middle of the user's
+sentence. Keyboard actions need 900 ms of quiet (4 s budget), pointer and scroll 500 ms
+(1.5 s); if the desktop never gets quiet the action is refused with `USER_ACTIVE` (exit 2)
+and `admission` extras, before the lease is taken — and re-checked after it. The clock comes
+from a per-user `cua __activity-serve` observer registered for Raw Input, which ignores
+injected events (`hDevice == NULL`). Without that observer the `GetLastInputInfo` fallback
+cannot separate cua's own input from the user's, so the gate records `source: "last-input"`
+and does not block. `CUA_ADMIT=0`, `CUA_QUIET_MS` and `CUA_ADMIT_WAIT_MS` override the
+defaults; `--background` and a11y-only commands skip the gate. Per-application consent
+answers what the deny list cannot — did the user agree that an agent may drive this app:
+`cua consent status|list|allow|deny|revoke|mode` stores decisions under `control/consent.json`
+keyed by executable path (image name for protected processes, never pid or title). `shadow`
+(default) only records `consent` in the receipt; `enforce` refuses unknown apps with
+`APP_APPROVAL_REQUIRED` and denied ones with `APP_BLOCKED`.
+
+A drag holds the left button for the length of the gesture; a killed process leaves it down.
+`control/held.json` records every press before it is sent, each action releases entries whose
+owner died (`held_recovered` in the receipt), and `cua held status|release` shows or clears
+them by hand. A receipt may also carry `window_activity: {desktop_input_since_last_action}`,
+meaning the desktop saw input since cua last touched that window, so the tree it is about to
+act on may have moved. Helper and tool children are assigned to a kill-on-close job, so a
+killed daemon or MCP server cannot leave a half-finished input sequence behind.
+
 ## Action guards
 
 `cua apps` carries the facts an agent needs before choosing a target: `cloaked` (DWM ghost),

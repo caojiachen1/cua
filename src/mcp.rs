@@ -847,6 +847,7 @@ fn handshake(command: &str, args: &[String]) -> (bool, bool, usize, String) {
         Ok(c) => c,
         Err(e) => return (false, false, 0, format!("spawn failed: {e}")),
     };
+    let _ = crate::job::adopt(&child);
     let Some(mut stdin) = child.stdin.take() else {
         return (false, false, 0, "no stdin pipe".into());
     };
@@ -1306,6 +1307,9 @@ fn run_cua(
     cmd.stdin(if stdin_text.is_some() { Stdio::piped() } else { Stdio::null() });
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| format!("spawn cua: {e}"))?;
+    // Tool children die with the server: a killed MCP host must not leave a
+    // half-finished click sequence running against the desktop.
+    let _ = crate::job::adopt(&child);
     if let Some(text) = stdin_text {
         if let Some(mut pipe) = child.stdin.take() {
             // Write from a detached thread: a child that never reads its stdin

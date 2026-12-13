@@ -90,6 +90,9 @@ fn spawn() -> Result<Helper> {
         .creation_flags(0x0800_0000)
         .spawn()
         .context("spawn capture helper")?;
+    // A helper that outlives its parent would keep a capture session and a GPU
+    // resource alive with nobody reading it. The job makes the kernel clean up.
+    let _ = crate::job::adopt(&child);
     let stdin = child.stdin.take().ok_or_else(|| anyhow!("helper stdin"))?;
     let stdout = BufReader::new(child.stdout.take().ok_or_else(|| anyhow!("helper stdout"))?);
     RESTARTS.fetch_add(1, Ordering::Relaxed);

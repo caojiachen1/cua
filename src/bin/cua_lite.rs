@@ -23,6 +23,8 @@ const ACTIVE_ENV: &str = "CUA_CLI_HOST_ACTIVE";
 
 const SHORT_COMMANDS: &[&str] = &[
     "check",
+    "consent",
+    "held",
     "mode",
     "apps",
     "state",

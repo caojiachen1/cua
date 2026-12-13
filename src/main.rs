@@ -3,6 +3,12 @@
 // gates, action receipts, background capture, and a hidden-desktop executor.
 mod rfb;
 mod action;
+mod activity;
+mod admission;
+mod consent;
+mod held;
+mod job;
+mod watch;
 mod agent;
 mod aliases;
 mod apprisk;
@@ -521,13 +527,45 @@ enum LocatorOp {
 }
 
 #[derive(Subcommand)]
+enum ConsentOp {
+    /// Show the consent mode and the recorded applications
+    Status,
+    /// off | shadow | enforce
+    Mode { mode: String },
+    /// Approve an application for automation
+    Allow { selector: String },
+    /// Block an application
+    Deny { selector: String },
+    /// Remove an application decision
+    Revoke { selector: String },
+    /// List recorded applications
+    List,
+}
+
+#[derive(Subcommand)]
+enum HeldOp {
+    /// Show inputs a previous cua process pressed and never released
+    Status,
+    /// Release every ledger entry now
+    Release,
+}
+#[derive(Subcommand)]
 enum Cmd {
     /// Save and resolve stable desktop element locators
     Locator {
         #[command(subcommand)]
         op: LocatorOp,
     },
-    /// Install/sync the bundled SKILL.md into local agent runtimes
+    /// Per-application automation consent: mode, allow/deny/revoke
+    Consent {
+        #[command(subcommand)]
+        op: Option<ConsentOp>,
+    },
+    /// Inspect or release inputs a crashed cua process left pressed
+    Held {
+        #[command(subcommand)]
+        op: Option<HeldOp>,
+    },    /// Install/sync the bundled SKILL.md into local agent runtimes
     Skill {
         #[command(subcommand)]
         op: SkillOp,
@@ -1838,7 +1876,19 @@ enum SandboxOp {
 
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("__activity-serve") {
+        activity::serve();
+    }
     win::dpi_aware();
+    // Long-lived hosts own their children: when this process dies the job
+    // handle closes and the kernel takes every helper, browser host and tool
+    // child down with it, instead of leaving half-finished input behind.
+    if matches!(
+        std::env::args().nth(1).as_deref(),
+        Some("daemon") | Some("mcp")
+    ) {
+        job::adopt_self();
+    }
     if std::env::args().nth(1).as_deref() == Some("__capture-helper") {
         let code = capture_helper::serve().unwrap_or_else(|e| {
             eprintln!("capture helper: {e:#}");
@@ -2049,7 +2099,35 @@ fn dispatch(cmd: Cmd) -> i32 {
                     Ok(0)
                 }
             },
-            Cmd::Doctor { json } => {
+            Cmd::Consent { op } => {
+                let value = match op.unwrap_or(ConsentOp::Status) {
+                    ConsentOp::Status => consent::status(),
+                    ConsentOp::List => consent::list(),
+                    ConsentOp::Mode { mode } => consent::set_mode(&mode)?,
+                    ConsentOp::Allow { selector } => consent::decide(&selector, "allow")?,
+                    ConsentOp::Deny { selector } => consent::decide(&selector, "deny")?,
+                    ConsentOp::Revoke { selector } => consent::revoke(&selector)?,
+                };
+                util::print_json(&value);
+                Ok(0)
+            }
+            Cmd::Held { op } => {
+                let value = match op.unwrap_or(HeldOp::Status) {
+                    HeldOp::Status => json!({
+                        "schema": "cua-held-v1",
+                        "entries": held::list(),
+                    }),
+                    HeldOp::Release => {
+                        let released = input::release_all_held()?;
+                        json!({
+                            "schema": "cua-held-v1",
+                            "released": released,
+                        })
+                    }
+                };
+                util::print_json(&value);
+                Ok(0)
+            }            Cmd::Doctor { json } => {
                 let report = doctor::run()?;
                 if json {
                     util::print_json(&doctor::canonical(&report));
@@ -2762,6 +2840,53 @@ fn self_target_refusal(t: &Target) -> Option<ActionRefusal> {
     )
 }
 
+/// Everything the pre-dispatch checks learned, kept so the receipt can state
+/// it without re-reading the consent store or the activity clock.
+struct PreDispatch {
+    consent: Option<consent::Check>,
+    admission: Option<admission::Admission>,
+    watch: Option<Value>,
+    recovered: usize,
+}
+
+/// Consent, held-input recovery, the quiet-window gate, and the window watch,
+/// in that order. Runs before the input lease is taken: waiting for the user to
+/// stop typing while holding the desktop lease would block every other cua
+/// process for the length of their sentence.
+fn pre_dispatch(req: &ActionRequest, t: &Target) -> Result<PreDispatch, ActionRefusal> {
+    let consent = consent::check(&t.info);
+    if let Some((code, detail)) = consent.refused() {
+        let refusal = ActionRefusal::new(code, detail)
+            .with_extra("app", json!(consent.id))
+            .with_extra("app_label", json!(consent.label))
+            .with_extra("consent_mode", json!(consent.mode.as_str()))
+            .with_suggestion(format!(
+                "cua consent allow \"{}\" — or cua consent mode off to disable app approval",
+                consent.id
+            ));
+        return Err(refusal);
+    }
+    let consent = if consent.mode == consent::Mode::Off {
+        None
+    } else {
+        Some(consent)
+    };
+    let recovered = input::recover_stale_held().map_err(|e| {
+        ActionRefusal::new(
+            "held_release_failed",
+            format!("a previous cua process left input pressed and it could not be released: {e:#}"),
+        )
+        .with_suggestion("release the key/button manually (or run cua held release) and retry")
+    })?;
+    let admission = admission::gate(&req.cmd, req.input_mode)?;
+    let watch = watch::probe(t.info.hwnd, t.info.pid, &t.info.title);
+    Ok(PreDispatch {
+        consent,
+        admission,
+        watch,
+        recovered,
+    })
+}
 /// Run an action with receipt + optional recording. Returns exit code.
 pub(crate) fn guarded_action<F>(
     cmd_name: &str,
@@ -2798,6 +2923,7 @@ where
     let cfg = util::load_config();
     let mut report: Option<ActionReport> = None;
     let mut refusal: Option<ActionRefusal> = None;
+    let mut pre_ctx: Option<PreDispatch> = None;
     // Held until this action finishes; Drop releases the desktop for the next
     // session. Declared here so the guard outlives the `f` call below.
     let mut _lease_guard: Option<lease::Lease> = None;
@@ -2839,6 +2965,10 @@ where
                 (tj, outcome)
             } else if let Err(reason) = pre(&cfg, &t) {
                 (tj, ActionOutcome::refused(reason))
+            } else if let Err(r) = pre_dispatch(&req, &t).map(|ctx| pre_ctx = Some(ctx)) {
+                let outcome = ActionOutcome::refused(r.detail.clone());
+                refusal = Some(r);
+                (tj, outcome)
             } else {
                 let mut lease_error: Option<ActionRefusal> = None;
                 if lease::applies() {
@@ -2863,6 +2993,21 @@ where
                                 "lease_unavailable",
                                 format!("input lease unavailable: {e}; set CUA_NO_INPUT_LEASE=1 to bypass"),
                             ));
+                        }
+                    }
+                }
+                if lease_error.is_none() {
+                    if let Some(a) = pre_ctx.as_ref().and_then(|c| c.admission.as_ref()) {
+                        if !admission::still_quiet(a) {
+                            lease_error = Some(
+                                ActionRefusal::new(
+                                    "USER_ACTIVE",
+                                    "the user resumed typing while cua waited for the input lease",
+                                )
+                                .with_suggestion(
+                                    "retry when the desktop is quiet, or use --background / cua child",
+                                ),
+                            );
                         }
                     }
                 }
@@ -2927,6 +3072,30 @@ where
             }
         }
     };
+    if let Some(ctx) = pre_ctx.as_ref() {
+        let mut extras = serde_json::Map::new();
+        if let Some(c) = &ctx.consent {
+            extras.insert("consent".into(), c.to_json());
+        }
+        if let Some(a) = &ctx.admission {
+            extras.insert("admission".into(), a.to_json());
+        }
+        if let Some(w) = &ctx.watch {
+            extras.insert("window_activity".into(), w.clone());
+        }
+        if ctx.recovered > 0 {
+            extras.insert("held_recovered".into(), json!(ctx.recovered));
+        }
+        if let Some(r) = refusal.as_mut() {
+            for (k, v) in extras {
+                r.extra.entry(k).or_insert(v);
+            }
+        } else if let Some(r) = report.as_mut() {
+            for (k, v) in extras {
+                r.extra.entry(k).or_insert(v);
+            }
+        }
+    }
     let mut receipt = Receipt::new(&req.cmd);
     receipt.target = target;
     receipt.input_mode = Some(req.input_mode.as_str().to_string());

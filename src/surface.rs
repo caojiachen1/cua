@@ -1,7 +1,7 @@
 //! Agent-facing CLI surface: one command registry, grouped help, and argv rewrite.
 //!
 //! The parser stays flat (`cua state ...` keeps working), but agents see nine
-//! groups and a compact JSON table instead of 79 top-level commands. `intercept`
+//! groups and a compact JSON table instead of 81 top-level commands. `intercept`
 //! runs before clap, so it can answer `--help`, `help --json` and group spellings
 //! without touching the dispatch enum.
 
@@ -117,8 +117,9 @@ pub const COMMANDS: &[Cmd] = &[
     Cmd { name: "mcp", group: "sys", about: "MCP stdio server; --config, --install, --verify" },
     Cmd { name: "schema", group: "sys", about: "Emit JSON Schemas for receipts and observations" },
     Cmd { name: "self-update", group: "sys", about: "Verify a release archive and replace binaries" },
-    // meta
-    Cmd { name: "help", group: "help", about: "Grouped help, one command, or the JSON table" },
+    Cmd { name: "consent", group: "sys", about: "Per-app automation consent: status, allow, deny, mode" },
+    Cmd { name: "held", group: "sys", about: "Inputs a crashed process left pressed: status, release" },
+    // meta    Cmd { name: "help", group: "help", about: "Grouped help, one command, or the JSON table" },
 ];
 
 pub fn group(name: &str) -> Option<&'static Group> {
@@ -377,7 +378,7 @@ mod tests {
 
     #[test]
     fn registry_is_complete_and_grouped() {
-        assert_eq!(COMMANDS.len(), 79);
+        assert_eq!(COMMANDS.len(), 81);
         let mut seen = std::collections::HashSet::new();
         for c in COMMANDS {
             assert!(seen.insert(c.name), "duplicate command {}", c.name);
@@ -443,7 +444,7 @@ mod tests {
 
     #[test]
     fn registry_matches_every_clap_subcommand() {
-        // `Cli::command()` builds the whole 79-command clap tree and needs more
+        // `Cli::command()` builds the whole 81-command clap tree and needs more
         // than the default test-thread stack. Keep the check in a dedicated
         // thread instead of requiring RUST_MIN_STACK for the suite.
         std::thread::Builder::new()
