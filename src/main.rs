@@ -3,6 +3,7 @@
 // gates, action receipts, background capture, and a hidden-desktop executor.
 mod rfb;
 mod action;
+mod actions;
 mod activity;
 mod admission;
 mod advise;
@@ -67,7 +68,7 @@ mod verify;
 mod win;
 mod wgc_shared;
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
@@ -1166,6 +1167,59 @@ enum Cmd {
         record: Option<String>,
         #[arg(long)]
         sandbox: bool,
+    },
+    /// List the exact UIA pattern actions an element advertises
+    Actions {
+        #[arg(long)]
+        window: String,
+        #[arg(long)]
+        index: usize,
+    },
+    /// Print the JSON Schema for one generic UIA action
+    #[command(name = "action-schema")]
+    ActionSchema {
+        /// exact action name, e.g. Invoke, Scroll, SetDockPosition
+        name: String,
+    },
+    /// Perform one generic UIA pattern action with an optional JSON argument
+    Action {
+        #[arg(long)]
+        window: String,
+        #[arg(long)]
+        index: usize,
+        /// exact action name from `cua actions`
+        #[arg(long)]
+        name: String,
+        /// JSON argument, e.g. '{"x":10,"y":20}'; omit for no-argument actions
+        #[arg(long)]
+        argument: Option<String>,
+        /// required for the destructive Close action
+        #[arg(long)]
+        confirm: bool,
+        #[arg(long)]
+        record: Option<String>,
+    },
+    /// Select one literal text occurrence through UIA TextPattern
+    #[command(name = "select-text")]
+    SelectText {
+        #[arg(long)]
+        window: String,
+        #[arg(long)]
+        index: usize,
+        /// literal text to select; must be non-empty
+        #[arg(long)]
+        text: String,
+        /// text immediately before the occurrence, used to disambiguate
+        #[arg(long)]
+        prefix: Option<String>,
+        /// text immediately after the occurrence, used to disambiguate
+        #[arg(long)]
+        suffix: Option<String>,
+        /// text | cursor_before | cursor_after
+        #[arg(long, default_value = "text", value_parser = ["text", "cursor_before", "cursor_after"])]
+        selection_type: String,
+        #[arg(long)]
+        record: Option<String>,
     },
     /// Set a slider/spinner value via UIA RangeValuePattern
     #[command(name = "set-range")]
@@ -2571,6 +2625,22 @@ fn dispatch(cmd: Cmd) -> i32 {
             }
             Cmd::Expand { window, index, record, sandbox } => cmd_expand(&window, index, record, sandbox),
             Cmd::Collapse { window, index, record, sandbox } => cmd_collapse(&window, index, record, sandbox),
+            Cmd::Actions { window, index } => cmd_actions(&window, index),
+            Cmd::ActionSchema { name } => cmd_action_schema(&name),
+            Cmd::Action { window, index, name, argument, confirm, record } => {
+                cmd_action(&window, index, &name, argument.as_deref(), confirm, record)
+            }
+            Cmd::SelectText { window, index, text, prefix, suffix, selection_type, record } => {
+                cmd_select_text(
+                    &window,
+                    index,
+                    &text,
+                    prefix.as_deref(),
+                    suffix.as_deref(),
+                    &selection_type,
+                    record,
+                )
+            }
             Cmd::SetRange { window, index, value, record, sandbox } => {
                 cmd_set_range(&window, index, value, record, sandbox)
             }
@@ -3914,10 +3984,15 @@ fn cmd_shot(
         "path": path.to_string_lossy(),
         "width": shot.width,
         "height": shot.height,
+        "pixelWidth": shot.width,
+        "pixelHeight": shot.height,
         "source_width": source_size[0],
         "source_height": source_size[1],
         "scale": scale,
         "format": if wants_jpeg { "jpeg" } else { "png" },
+        "mimeType": if wants_jpeg { "image/jpeg" } else { "image/png" },
+        "bounds": geom.map(|g| json!({"x": g[0], "y": g[1], "width": g[2], "height": g[3]})),
+        "coordinateSpace": "screenshot-pixels",
         "region": region,
         "rendered": shot.rendered,
         "status": shot.status,
@@ -5091,15 +5166,24 @@ fn cmd_hover(
             Ok(())
         },
         |t| {
-            let hover_at = |cx: i32, cy: i32, note: &str| -> Result<(String, Option<String>)> {
+            let hover_at = |cx: i32, cy: i32, note: &str| -> Result<ActionReport> {
                 if mode.is_background() {
                     let root = win::root_window(t.hwnd);
                     input::post_hover(root, cx, cy)?;
-                    return Ok((format!("{note}hovered ({cx},{cy}) via message-level input (background; pointer untouched)"), None));
+                    return Ok(ActionReport::new(
+                        format!("{note}hovered ({cx},{cy}) via message-level input (background; pointer untouched)"),
+                        None,
+                    )
+                    .with_route("window-message")
+                    .with_extra("hoverRoute", json!("window-message"))
+                    .with_extra("systemPointerMoved", json!(false)));
                 }
                 win::ensure_point_hits(t.hwnd, cx, cy)?;
                 input::move_to(cx, cy)?;
-                Ok((format!("{note}hovered at ({cx},{cy})"), None))
+                Ok(ActionReport::new(format!("{note}hovered at ({cx},{cy})"), None)
+                    .with_route("system-pointer")
+                    .with_extra("hoverRoute", json!("system-pointer"))
+                    .with_extra("systemPointerMoved", json!(true)))
             };
             if let Some(idx) = index {
                 match target_for_index(t.info.hwnd, idx)? {
@@ -6270,6 +6354,89 @@ fn cmd_collapse(sel: &str, index: usize, record: Option<String>, sandbox: bool) 
             let rid = rid_for_index(t.info.hwnd, index)?;
             let (d, state) = uia::collapse_element(t.hwnd, &rid)?;
             Ok((format!("{d} (now {state})"), Some(util::new_state_id())))
+        },
+    )
+}
+
+fn cmd_actions(sel: &str, index: usize) -> Result<i32> {
+    let t = resolve_target(sel)?;
+    let rid = rid_for_index(t.info.hwnd, index)?;
+    let names = actions::names(t.info.hwnd, &rid)?;
+    util::print_json(&json!({
+        "schema": "cua-actions-v1",
+        "window": target_json(&t),
+        "index": index,
+        "actions": names,
+    }));
+    Ok(0)
+}
+
+fn cmd_action_schema(name: &str) -> Result<i32> {
+    let schema = actions::schema(name)?;
+    util::print_json(&schema);
+    Ok(0)
+}
+
+fn cmd_action(
+    sel: &str,
+    index: usize,
+    name: &str,
+    argument: Option<&str>,
+    confirm: bool,
+    record: Option<String>,
+) -> Result<i32> {
+    if name == "Close" && !confirm {
+        let r = Receipt::new("action").refused(
+            json!({"window": sel, "index": index, "action": name}),
+            "refused: 'Close' is Always-Confirm level — pass --confirm",
+        );
+        r.print();
+        return Ok(r.exit_code());
+    }
+    let arg = match argument {
+        None => None,
+        Some(raw) => {
+            let body = if let Some(path) = raw.strip_prefix('@') {
+                std::fs::read_to_string(path)
+                    .with_context(|| format!("read action argument {path}"))?
+            } else {
+                raw.to_string()
+            };
+            let value: Value = serde_json::from_str(&body)
+                .with_context(|| format!("--argument must be JSON: {body}"))?;
+            Some(value)
+        }
+    };
+    let argv = record_argv(&record);
+    guarded_action_req(
+        ActionRequest::new("action", argv, &record, InputMode::A11y),
+        || resolve_target(sel),
+        |cfg, t| safety_gate(cfg, t),
+        |t| {
+            let rid = rid_for_index(t.info.hwnd, index)?;
+            let d = actions::perform(t.info.hwnd, &rid, name, arg.as_ref())?;
+            Ok((d, Some(util::new_state_id())))
+        },
+    )
+}
+
+fn cmd_select_text(
+    sel: &str,
+    index: usize,
+    text: &str,
+    prefix: Option<&str>,
+    suffix: Option<&str>,
+    selection_type: &str,
+    record: Option<String>,
+) -> Result<i32> {
+    let argv = record_argv(&record);
+    guarded_action_req(
+        ActionRequest::new("select-text", argv, &record, InputMode::A11y),
+        || resolve_target(sel),
+        |cfg, t| safety_gate(cfg, t),
+        |t| {
+            let rid = rid_for_index(t.info.hwnd, index)?;
+            uia::select_text_element(t.hwnd, &rid, text, prefix, suffix, selection_type)
         },
     )
 }

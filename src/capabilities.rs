@@ -153,16 +153,58 @@ pub fn report() -> Value {
         .map(|c| json!({"id": c["id"], "status": c["status"], "remedy": c["remedy"]}))
         .collect();
     let unavailable = caps.iter().any(|c| c["status"].as_str() == Some("unavailable"));
+    let uia_ready = caps
+        .iter()
+        .find(|c| c["id"] == "desktop.uia")
+        .and_then(|c| c["status"].as_str())
+        == Some("ready");
+    let browser_ready = crate::browser::daemon_alive() && extension_present();
+    // The method list mirrors the object-model vocabulary an agent can reach
+    // through the CLI. It is deliberately narrower than `help --json`: these
+    // are the operations a computer-use loop needs, not every maintenance verb.
+    let methods = [
+        "getCapabilities",
+        "listApps",
+        "findApps",
+        "getState",
+        "launch",
+        "activate",
+        "restore",
+        "screenshot",
+        "find",
+        "actions",
+        "actionSchema",
+        "action",
+        "selectText",
+        "click",
+        "type",
+        "key",
+        "setValue",
+        "hover",
+        "scroll",
+        "drag",
+        "windows",
+    ];
     json!({
-        "schema": "cua-capabilities-v1",
+        "schema": "cua-capabilities-v2",
         "ok": !unavailable,
         "platform": {
             "os": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
             "family": std::env::consts::FAMILY,
         },
-        "sessionLocked": crate::win::session_locked(),
+        "permissions": {
+            "accessibility": uia_ready,
+            "screenRecording": true,
+        },
+        "appLevelAccessibility": false,
+        "systemInput": true,
+        "keyboardScopes": ["window"],
         "keyboard": crate::admission::policy_snapshot(),
+        "sessionLocked": crate::win::session_locked(),
+        "methods": methods,
+        "coordinateSpace": "screen-pixels",
+        "browser": browser_ready,
         "capabilities": caps,
         "actionable": actionable,
     })

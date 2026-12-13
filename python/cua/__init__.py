@@ -1,6 +1,9 @@
 """Minimal cua Python SDK: one cell talks to a persistent local control host."""
 from .client import CuaError, HostClient
 from .api import (
+    action,
+    action_schema,
+    actions,
     activate,
     apps,
     browser,
@@ -28,6 +31,7 @@ from .api import (
     select,
     select_add,
     select_remove,
+    select_text,
     set_range,
     set_value,
     screenshot,
@@ -40,6 +44,9 @@ from .api import (
 __all__ = [
     "CuaError",
     "HostClient",
+    "action",
+    "action_schema",
+    "actions",
     "activate",
     "apps",
     "browser",
@@ -67,6 +74,7 @@ __all__ = [
     "select",
     "select_add",
     "select_remove",
+    "select_text",
     "set_range",
     "set_value",
     "screenshot",

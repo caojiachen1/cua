@@ -3,6 +3,7 @@
 // external tests and development probes can exercise them without spawning
 // the whole CLI.
 pub mod action;
+pub mod actions;
 pub mod activity;
 pub mod admission;
 pub mod advise;

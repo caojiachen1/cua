@@ -61,6 +61,10 @@ pub const COMMANDS: &[Cmd] = &[
     Cmd { name: "select-remove", group: "do", about: "Remove an item from a multi-select container" },
     Cmd { name: "expand", group: "do", about: "Expand a combo box, menu or tree item" },
     Cmd { name: "collapse", group: "do", about: "Collapse a combo box, menu or tree item" },
+    Cmd { name: "actions", group: "do", about: "List exact UIA pattern actions for one element" },
+    Cmd { name: "action-schema", group: "do", about: "Print the JSON Schema for one UIA action" },
+    Cmd { name: "action", group: "do", about: "Perform one generic UIA pattern action with JSON argument" },
+    Cmd { name: "select-text", group: "do", about: "Select one literal text occurrence through TextPattern" },
     Cmd { name: "set-range", group: "do", about: "Set a slider or spinner value" },
     Cmd { name: "get-range", group: "do", about: "Read a slider or spinner value" },
     Cmd { name: "grid", group: "do", about: "Read a UIA Grid/Table as a matrix, or act on a cell" },
@@ -568,7 +572,7 @@ mod tests {
 
     #[test]
     fn registry_is_complete_and_grouped() {
-        assert_eq!(COMMANDS.len(), 84);
+        assert_eq!(COMMANDS.len(), 88);
         let mut seen = std::collections::HashSet::new();
         for c in COMMANDS {
             assert!(seen.insert(c.name), "duplicate command {}", c.name);
@@ -634,7 +638,7 @@ mod tests {
 
     #[test]
     fn registry_matches_every_clap_subcommand() {
-        // `Cli::command()` builds the whole 84-command clap tree and needs more
+        // `Cli::command()` builds the whole 88-command clap tree and needs more
         // than the default test-thread stack. Keep the check in a dedicated
         // thread instead of requiring RUST_MIN_STACK for the suite.
         std::thread::Builder::new()

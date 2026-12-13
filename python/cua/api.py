@@ -270,6 +270,86 @@ def set_value(
     return response
 
 
+def actions(
+    index: int,
+    window: str | None = None,
+    hwnd: int | None = None,
+    observation_id: str | None = None,
+    **kwargs: Any,
+) -> list[str]:
+    """Return the exact UIA pattern actions this element advertises."""
+    response = _index_action("actions", index, window, hwnd, observation_id, **kwargs)
+    return list(response.get("actions") or [])
+
+
+def action_schema(name: str) -> dict:
+    """Return the JSON Schema for one generic UIA action."""
+    response = _host().call("action_schema", name=str(name))
+    return response.get("schema") or {}
+
+
+def action(
+    name: str,
+    index: int,
+    argument: Any = None,
+    confirm: bool = False,
+    window: str | None = None,
+    hwnd: int | None = None,
+    observation_id: str | None = None,
+    **kwargs: Any,
+) -> dict:
+    """Perform one exact UIA action, optionally with a direct JSON argument."""
+    obs_id = _obs_id(window, hwnd, observation_id)
+    req: dict[str, Any] = {
+        "name": str(name),
+        "index": int(index),
+        **_target(window, hwnd, {"observation_id": obs_id} if obs_id else None),
+        **kwargs,
+    }
+    if argument is not None:
+        req["argument"] = argument
+    if confirm:
+        req["confirm"] = True
+    if obs_id:
+        req["observation_id"] = obs_id
+    started = time.perf_counter()
+    response = _host().call("action", **req)
+    _record("action", {"index": index, "name": str(name)}, response, started)
+    return response
+
+
+def select_text(
+    text: str,
+    index: int,
+    prefix: str | None = None,
+    suffix: str | None = None,
+    selection_type: str = "text",
+    window: str | None = None,
+    hwnd: int | None = None,
+    observation_id: str | None = None,
+    **kwargs: Any,
+) -> dict:
+    """Select one literal occurrence, optionally placing the caret beside it."""
+    obs_id = _obs_id(window, hwnd, observation_id)
+    req: dict[str, Any] = {
+        "text": str(text),
+        "index": int(index),
+        "selection_type": str(selection_type),
+        **_target(window, hwnd, {"observation_id": obs_id} if obs_id else None),
+        **kwargs,
+    }
+    if prefix is not None:
+        req["prefix"] = str(prefix)
+    if suffix is not None:
+        req["suffix"] = str(suffix)
+    if obs_id:
+        req["observation_id"] = obs_id
+    started = time.perf_counter()
+    response = _host().call("select_text", **req)
+    _record("select_text", {"index": index, "chars": len(str(text))}, response, started)
+    return response
+
+
 def _index_action(
     op: str,
     index: int,

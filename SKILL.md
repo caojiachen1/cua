@@ -38,7 +38,7 @@ Nine groups; the flat legacy spellings still work:
 | `sys` | health, policy, settings, skill/MCP, schema |
 | `help` | `cua help <cmd>` for flags; `cua help --json` for all names |
 
-Table lists common verbs; `cua help <group>` lists its verbs, `cua help --all` all 84.
+Table lists common verbs; `cua help <group>` lists its verbs, `cua help --all` all 88.
 
 For agents add `--brief` (`CUA_BRIEF=1`): compact JSON, decision fields kept. Exit codes:
 0 ok, 2 refused by safety, 1 failed.
@@ -121,7 +121,13 @@ cua see state --window "<sel>" --perception auto --detail fast   # visual fallba
 it. Stale ids self-heal; ambiguous lookalikes are refused, never mis-clicked.
 
 Screenshots are files, not history: an `[earlier screenshot omitted]` placeholder is not
-evidence — take a new shot.
+evidence — take a new shot. `shot` reports `pixelWidth/pixelHeight`, window `bounds`,
+`mimeType` and `coordinateSpace:"screenshot-pixels"`; use `--b64` only when the transport
+needs inline bytes.
+
+`capabilities` is now the machine-readable feature gate: `permissions`, `appLevelAccessibility`,
+`systemInput`, `keyboardScopes`, `methods`, `coordinateSpace`, `browser`, plus the existing
+per-capability status/remedy list. Check it before assuming a verb exists on this build.
 
 ## Acts and windows
 
@@ -129,7 +135,10 @@ evidence — take a new shot.
 cua do click|type|key|scroll|drag|drag-path|hover ...
 cua do toggle|select|select-add|select-remove|expand|collapse --window W --index N
 cua do set-range|get-range --window W --index N
-cua do text|table|grid|find-item --window W --index N
+cua do text|table|grid|find-item|select-text --window W --index N
+cua do actions --window W --index N                 # exact pattern actions for this element
+cua do action-schema Scroll                         # JSON Schema for one action
+cua do action --window W --index N --name Scroll --argument '{"horizontalAmount":"NoAmount","verticalAmount":"LargeIncrement"}'
 cua win wait --window W [--gone|--foreground] [--timeout-ms 10000]
 cua win wait --window W --index N --value "text"
 cua win verify --window W --json '{"all":[{"element":{"index":6},"property":"value","equals":"Ready"}]}'
@@ -137,6 +146,15 @@ cua win settle --window W
 cua win locator save --window W --index N --name save-btn
 cua win locator show|click|set-value|get-value|toggle|select|expand <name>
 ```
+
+`actions` answers what the element advertises (`Invoke`, `Toggle`, `Select`, `Expand`,
+`Scroll`, `Move`, `Close`, …). `action-schema` returns a fixed JSON-Schema object with
+one optional `argument`; `action` dispatches the exact pattern action, and `SetValue`
+accepts a string or finite number so ValuePattern and RangeValuePattern both work.
+`action Close` is destructive and still needs `--confirm`. `select-text` finds one
+literal occurrence through TextPattern, using `--prefix`/`--suffix` to disambiguate and
+`--selection-type text|cursor_before|cursor_after` to select or place the caret; it reads
+the selection back and refuses `SELECTION_CHANGED` instead of claiming success.
 
 `wait --index` needs one of `--value/--toggle/--selected/--expanded/--enabled`; a plain
 window wait only checks existence (`--gone`, `--foreground`). Locators survive tree and
@@ -192,8 +210,9 @@ timeout resets the namespace.
 - Esc stops real-input sequences between steps; stop and ask before retry. Background
   message input is not interrupted.
 - Real input waits for a quiet desktop: `USER_ACTIVE` means the user is typing (keyboard
-  needs 900 ms of quiet, pointer and scroll 500 ms), and the gate re-checks after the lease
-  is taken. `--background` and a11y-only commands skip it. Receipts carry `admission`.
+  needs 900 ms of quiet, `activate` 1000 ms, pointer and scroll 500 ms), and the gate
+  re-checks after the lease is taken. `--background` and a11y-only commands skip it.
+  Receipts carry `admission`.
 - Per-app consent: `cua consent status|list|allow <exe|name>|deny|revoke|mode <off|shadow|enforce>`.
   `shadow` (default) only records the decision in the receipt; `enforce` refuses unapproved
   apps with `APP_APPROVAL_REQUIRED` or `APP_BLOCKED`.

@@ -58,6 +58,10 @@ fn disabled() -> bool {
 fn policy_for(cmd: &str) -> Option<Policy> {
     let (scope, quiet, wait) = match cmd {
         "type" | "key" | "paste" => (Scope::Keyboard, 900, 4_000),
+        // Focus transfer is its own disruption level: it can interrupt the
+        // user's typing even though it sends no keystrokes. Treat it like a
+        // keyboard-scoped action, with a slightly longer quiet window.
+        "activate" => (Scope::Keyboard, 1_000, 4_000),
         "click" | "hover" => (Scope::All, 500, 1_500),
         "scroll" | "drag" | "drag-path" => (Scope::All, 500, 1_500),
         _ => return None,
@@ -77,6 +81,7 @@ pub fn policy_snapshot() -> serde_json::Value {
         ("keyboard", "type", vec!["type", "key", "paste"]),
         ("pointer", "click", vec!["click", "hover"]),
         ("scroll", "scroll", vec!["scroll", "drag", "drag-path"]),
+        ("activation", "activate", vec!["activate"]),
     ] {
         if let Some(p) = policy_for(cmd) {
             groups.insert(
@@ -205,5 +210,12 @@ mod tests {
         let c = policy_for("click").unwrap();
         assert_eq!(t.scope, Scope::Keyboard);
         assert!(t.quiet_ms > c.quiet_ms);
+    }
+
+    #[test]
+    fn activation_is_a_keyboard_scope_interruption() {
+        let a = policy_for("activate").unwrap();
+        assert_eq!(a.scope, Scope::Keyboard);
+        assert_eq!(a.quiet_ms, 1_000);
     }
 }

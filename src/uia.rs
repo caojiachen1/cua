@@ -9,8 +9,12 @@ use uiautomation::patterns::{
     UIItemContainerPattern, UIRangeValuePattern, UIScrollItemPattern, UIScrollPattern,
     UISelectionItemPattern, UITableItemPattern, UITablePattern, UITextPattern, UITogglePattern,
     UITransformPattern, UIValuePattern, UIVirtualizedItemPattern,
+    UITextRange,
 };
-use uiautomation::types::{ExpandCollapseState, Handle, Rect, ToggleState, TreeScope, UIProperty};
+use uiautomation::types::{
+    ExpandCollapseState, Handle, Rect, SupportedTextSelection, TextPatternRangeEndpoint, TextUnit,
+    ToggleState, TreeScope, UIProperty,
+};
 use uiautomation::variants::Variant;
 use uiautomation::{UIAutomation, UIElement};
 
@@ -2049,6 +2053,213 @@ pub fn text_element_with_source(
     bail!("element exposes no text (no TextPattern, value, native text or name)")
 }
 
+/// Find one literal occurrence, optionally disambiguated by the text
+/// immediately before/after it. Returns the UTF-16 offset of the match start
+/// (TextPattern offsets are UTF-16 code units, not Rust chars).
+fn literal_offset(
+    document: &str,
+    needle: &str,
+    prefix: Option<&str>,
+    suffix: Option<&str>,
+) -> Result<usize> {
+    if needle.is_empty() {
+        bail!("select-text needs a non-empty --text");
+    }
+    let mut hits = Vec::new();
+    for (byte_start, m) in document.match_indices(needle) {
+        let byte_end = byte_start + m.len();
+        if let Some(p) = prefix.filter(|p| !p.is_empty()) {
+            if !document[..byte_start].ends_with(p) {
+                continue;
+            }
+        }
+        if let Some(s) = suffix.filter(|s| !s.is_empty()) {
+            if !document[byte_end..].starts_with(s) {
+                continue;
+            }
+        }
+        hits.push(byte_start);
+        if hits.len() > 1 {
+            break;
+        }
+    }
+    match hits.len() {
+        0 => bail!("literal text was not found{}", if prefix.is_some() || suffix.is_some() { " with the given prefix/suffix" } else { "" }),
+        1 => Ok(document[..hits[0]].encode_utf16().count()),
+        _ => bail!("literal text occurs more than once; pass --prefix/--suffix to disambiguate"),
+    }
+}
+
+/// Select one literal text occurrence through TextPattern, optionally placing
+/// the caret immediately before or after it. The selected range is read back
+/// before success is reported; a provider that changed its text in between
+/// gets SELECTION_CHANGED instead of a silent wrong selection.
+///
+/// `selection_type` is `text`, `cursor_before` or `cursor_after`.
+pub fn select_text_element(
+    hwnd: HWND,
+    rid: &[i32],
+    needle: &str,
+    prefix: Option<&str>,
+    suffix: Option<&str>,
+    selection_type: &str,
+) -> Result<(String, Option<String>)> {
+    if needle.is_empty() {
+        bail!("select-text needs a non-empty --text");
+    }
+    let mode = match selection_type {
+        "text" | "selection" => "text",
+        "cursor_before" | "before" => "cursor_before",
+        "cursor_after" | "after" => "cursor_after",
+        other => bail!("selection type must be text, cursor_before or cursor_after, not '{other}'"),
+    };
+    let el = find_by_rid(hwnd, rid)?;
+    if el.is_password().unwrap_or(false) {
+        bail!("element is a password field; its text cannot be selected");
+    }
+    let p = el
+        .get_pattern::<UITextPattern>()
+        .map_err(|_| anyhow!("element does not support UIA TextPattern"))?;
+    if p.get_supported_text_selection()
+        .map_err(|e| anyhow!("read SupportedTextSelection: {e}"))?
+        == SupportedTextSelection::None
+    {
+        bail!("UNSUPPORTED: the control does not support text selection");
+    }
+    let document = p
+        .get_document_range()
+        .map_err(|e| anyhow!("read document range: {e}"))?;
+    let max = 8_000_000usize;
+
+    let selected = if prefix.is_none() && suffix.is_none() {
+        // One find_text call is enough when the caller did not ask for context.
+        let found = document
+            .find_text(needle, false, false)
+            .map_err(|_| anyhow!("literal text '{needle}' was not found"))?;
+        let got = found
+            .get_text(max as i32)
+            .map_err(|e| anyhow!("read found range: {e}"))?;
+        if got != needle {
+            bail!("SELECTION_CHANGED: the control text changed while locating '{needle}'");
+        }
+        found
+    } else {
+        let full = document
+            .get_text(max as i32)
+            .map_err(|e| anyhow!("read document text: {e}"))?;
+        let target = literal_offset(&full, needle, prefix, suffix)?;
+        let mut search = document.clone();
+        let mut picked: Option<UITextRange> = None;
+        for _ in 0..4096 {
+            let Ok(found) = search.find_text(needle, false, false) else {
+                break;
+            };
+            let mut before = document.clone();
+            before
+                .move_endpoint_by_range(
+                    TextPatternRangeEndpoint::End,
+                    &found,
+                    TextPatternRangeEndpoint::Start,
+                )
+                .map_err(|e| anyhow!("measure match offset: {e}"))?;
+            let before_text = before
+                .get_text(max as i32)
+                .map_err(|e| anyhow!("read text before match: {e}"))?;
+            let offset = before_text.encode_utf16().count();
+            if offset == target {
+                let got = found
+                    .get_text(max as i32)
+                    .map_err(|e| anyhow!("read found range: {e}"))?;
+                if got != needle {
+                    bail!("SELECTION_CHANGED: the control text changed while locating '{needle}'");
+                }
+                picked = Some(found);
+                break;
+            }
+            search
+                .move_endpoint_by_range(
+                    TextPatternRangeEndpoint::Start,
+                    &found,
+                    TextPatternRangeEndpoint::Start,
+                )
+                .map_err(|e| anyhow!("advance text search: {e}"))?;
+            let moved = search
+                .move_endpoint_by_unit(TextPatternRangeEndpoint::Start, TextUnit::Character, 1)
+                .map_err(|e| anyhow!("advance text search by one character: {e}"))?;
+            if moved == 0 {
+                break;
+            }
+        }
+        picked.ok_or_else(|| anyhow!("SELECTION_CHANGED: the literal range moved before it could be selected"))?
+    };
+
+    match mode {
+        "cursor_before" => selected
+            .move_endpoint_by_range(
+                TextPatternRangeEndpoint::End,
+                &selected,
+                TextPatternRangeEndpoint::Start,
+            )
+            .map_err(|e| anyhow!("collapse selection before text: {e}"))?,
+        "cursor_after" => selected
+            .move_endpoint_by_range(
+                TextPatternRangeEndpoint::Start,
+                &selected,
+                TextPatternRangeEndpoint::End,
+            )
+            .map_err(|e| anyhow!("collapse selection after text: {e}"))?,
+        _ => {}
+    }
+    selected
+        .select()
+        .map_err(|e| anyhow!("select text range: {e}"))?;
+
+    // Read back the provider's actual selection. A range that reports success
+    // but selects something else is the failure mode this check exists for.
+    let actual = p
+        .get_selection()
+        .map_err(|e| anyhow!("read selection after select: {e}"))?;
+    if actual.len() != 1 {
+        bail!(
+            "SELECTION_CHANGED: control reports {} selected ranges, expected 1; read fresh state",
+            actual.len()
+        );
+    }
+    let actual = &actual[0];
+    let start_same = actual
+        .compare_endpoints(
+            TextPatternRangeEndpoint::Start,
+            &selected,
+            TextPatternRangeEndpoint::Start,
+        )
+        .map_err(|e| anyhow!("compare selection start: {e}"))?;
+    let end_same = actual
+        .compare_endpoints(
+            TextPatternRangeEndpoint::End,
+            &selected,
+            TextPatternRangeEndpoint::End,
+        )
+        .map_err(|e| anyhow!("compare selection end: {e}"))?;
+    if start_same != 0 || end_same != 0 {
+        bail!("SELECTION_CHANGED: the control did not retain the requested selection; read fresh state");
+    }
+    if mode == "text" {
+        let got = actual
+            .get_text(max as i32)
+            .map_err(|e| anyhow!("read selected text: {e}"))?;
+        if got != needle {
+            bail!("SELECTION_CHANGED: selected text reads '{got}' instead of '{needle}'");
+        }
+    }
+    let chars = needle.chars().count();
+    let detail = match mode {
+        "cursor_before" => format!("placed the caret before a {chars}-char literal via TextPattern (verified)"),
+        "cursor_after" => format!("placed the caret after a {chars}-char literal via TextPattern (verified)"),
+        _ => format!("selected a {chars}-char literal via TextPattern (verified)"),
+    };
+    Ok((detail, Some(crate::util::new_state_id())))
+}
+
 /// Whole-window text, document first.
 ///
 /// A browser page or an editor body answers one TextPattern call; walking the
@@ -2318,6 +2529,14 @@ fn isolated_invoke(hwnd: HWND, rid: &[i32], pid: u32) -> IsolatedInvoke {
             })
         }
     }
+}
+
+/// Public InvokePattern-only entrypoint for the generic action façade.
+/// `Ok(false)` is "no InvokePattern", not a failure; the caller decides whether
+/// another pattern can express its intent.
+pub fn invoke_element(hwnd: HWND, rid: &[i32]) -> Result<bool> {
+    let el = find_by_rid(hwnd, rid)?;
+    Ok(invoke_bounded(&el, hwnd, rid)?.is_some())
 }
 
 /// Bounded InvokePattern attempt. `Ok(None)` means the element exposes no
@@ -2912,5 +3131,32 @@ mod tests {
         assert!(tabstrip_like("Chrome_TabStrip"));
         assert!(tabstrip_like("Tab_Drag_Context"));
         assert!(!tabstrip_like("Button"));
+    }
+
+    #[test]
+    fn literal_offset_uses_utf16_units() {
+        let text = "a😀needle tail";
+        assert_eq!(literal_offset(text, "needle", None, None).unwrap(), 3);
+    }
+
+    #[test]
+    fn literal_offset_disambiguates_with_context() {
+        let text = "one two one three";
+        assert_eq!(
+            literal_offset(text, "one", Some("two "), None).unwrap(),
+            8
+        );
+        assert_eq!(
+            literal_offset(text, "one", None, Some(" three")).unwrap(),
+            8
+        );
+        assert!(literal_offset(text, "one", Some("nope"), None).is_err());
+        assert!(literal_offset(text, "one", None, None).is_err());
+    }
+
+    #[test]
+    fn literal_offset_reports_missing_text() {
+        let err = literal_offset("abc", "zzz", None, None).unwrap_err().to_string();
+        assert!(err.contains("not found"));
     }
 }

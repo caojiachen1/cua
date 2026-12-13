@@ -70,6 +70,11 @@ cua set-text --window App --index 6 --text "hello"     # WM_SETTEXT, read back, 
 cua set-text --window App --text "hello" --verify      # first editable field, verified
 cua element-at --x 500 --y 238                         # which element is at this point? (passive)
 cua set-value --window Notepad --index 6 --value hi    # Value > RangeValue > Legacy
+cua actions --window App --index 3                     # exact UIA pattern actions for one element
+cua action-schema Scroll                               # JSON Schema for one action's argument
+cua action --window App --index 3 --name Scroll \
+  --argument '{"horizontalAmount":"NoAmount","verticalAmount":"LargeIncrement"}'
+cua select-text --window App --index 6 --text "needle" --prefix "before "
 cua click --window Notepad --index 4 --right           # right/double always use real events
 cua toggle --window App --index 3                      # also: select / expand / collapse / set-range
 cua grid --window App --index 3 --row 2 --col 1         # GridPattern: address a table cell

@@ -352,6 +352,8 @@ fn is_control_op(op: &str) -> bool {
             | "scroll"
             | "drag"
             | "set_value"
+            | "action"
+            | "select_text"
             | "toggle"
             | "select"
             | "select_add"
@@ -498,6 +500,13 @@ impl Host {
                 "drag" => self.drag(request),
                 "drag_path" => self.drag_path(request),
                 "set_value" => self.set_value(request),
+                "actions" => self.actions(request),
+                "action" => self.action(request),
+                "action_schema" => {
+                    let name = request.get("name").and_then(Value::as_str).unwrap_or("");
+                    Ok(json!({"ok": true, "action": name, "schema": crate::actions::schema(name)?}))
+                }
+                "select_text" => self.select_text(request),
                 "get_value" => self.get_value(request),
                 "toggle" => self.toggle(request),
                 "select" => self.select(request),
@@ -1021,6 +1030,55 @@ impl Host {
         let rid = self.action_rid(request, hwnd, "set_value")?;
         let detail = crate::uia::set_value_element(hwnd, &rid, value)?;
         Ok(json!({"ok": true, "action": "set_value", "index": index, "detail": detail}))
+    }
+
+    fn actions(&self, request: &Value) -> Result<Value> {
+        let hwnd = self.target_hwnd(request)?;
+        let index = request.get("index").and_then(Value::as_u64).ok_or_else(|| anyhow!("index required"))?;
+        let rid = self.action_rid(request, hwnd, "actions")?;
+        let names = crate::actions::names(hwnd.0 as isize, &rid)?;
+        Ok(json!({"ok": true, "action": "actions", "index": index, "actions": names}))
+    }
+
+    fn action(&self, request: &Value) -> Result<Value> {
+        let hwnd = self.target_hwnd(request)?;
+        let index = request.get("index").and_then(Value::as_u64).ok_or_else(|| anyhow!("index required"))?;
+        let name = request
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("action name required"))?;
+        let argument = request.get("argument");
+        let rid = self.action_rid(request, hwnd, "action")?;
+        if name == "Close" && !request.get("confirm").and_then(Value::as_bool).unwrap_or(false) {
+            bail!("action Close requires confirm=true (Always-Confirm policy)");
+        }
+        let detail = crate::actions::perform(hwnd.0 as isize, &rid, name, argument)?;
+        Ok(json!({"ok": true, "action": "action", "name": name, "index": index, "detail": detail}))
+    }
+
+    fn select_text(&self, request: &Value) -> Result<Value> {
+        let hwnd = self.target_hwnd(request)?;
+        let index = request.get("index").and_then(Value::as_u64).ok_or_else(|| anyhow!("index required"))?;
+        let text = request
+            .get("text")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("text required"))?;
+        let prefix = request.get("prefix").and_then(Value::as_str);
+        let suffix = request.get("suffix").and_then(Value::as_str);
+        let selection_type = request
+            .get("selection_type")
+            .and_then(Value::as_str)
+            .unwrap_or("text");
+        let rid = self.action_rid(request, hwnd, "select_text")?;
+        let (detail, state_id) =
+            crate::uia::select_text_element(hwnd, &rid, text, prefix, suffix, selection_type)?;
+        Ok(json!({
+            "ok": true,
+            "action": "select_text",
+            "index": index,
+            "detail": detail,
+            "state_id": state_id,
+        }))
     }
 
     fn action_rid(&self, request: &Value, hwnd: HWND, action: &str) -> Result<Vec<i32>> {

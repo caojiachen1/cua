@@ -26,6 +26,47 @@ indexed actions already use; it is a convenience handle, not a durable identity.
 `state` is v1 (`nodes`); `state --perception auto` is v2 (`elements` plus
 `uia_nodes`). Both contain `i` and `rid`.
 
+## Generic UIA actions
+
+```
+cua actions --window <sel> --index N
+cua action-schema Invoke
+cua action --window <sel> --index N --name Invoke
+cua action --window <sel> --index N --name Scroll \
+  --argument '{"horizontalAmount":"NoAmount","verticalAmount":"LargeIncrement"}'
+cua action --window <sel> --index N --name SetWindowVisualState --argument '"Maximized"'
+```
+
+Action names are exact `Pattern.Action` names: `Invoke`, `Toggle`, `Select`,
+`AddToSelection`, `RemoveFromSelection`, `Expand`, `Collapse`, `ScrollIntoView`,
+`SetValue`, `Scroll`, `ScrollHorizontal`, `ScrollVertical`, `SetScrollPercent`,
+`Move`, `Resize`, `Rotate`, `Close`, `SetWindowVisualState`, `SetDockPosition`,
+`SetCurrentView`, `Realize`. `actions` returns only the names the element's
+patterns actually support. `action-schema` always returns the same outer object:
+`{type:"object", properties:{argument:…}, required:[…], additionalProperties:false}`;
+no-argument actions use `{"type":"null"}` and `required:[]`.
+
+`SetValue` accepts a string or a finite number: a ValuePattern control takes the
+string, a RangeValue control takes the number. `Close` is destructive and needs
+`--confirm`. `Move`/`Resize`/`Rotate` use screen pixels/degrees and do not move
+the pointer.
+
+## Text selection
+
+```
+cua select-text --window <sel> --index N --text "needle"
+cua select-text --window <sel> --index N --text "needle" --prefix "before " --suffix " after"
+cua select-text --window <sel> --index N --text "needle" --selection-type cursor_before
+```
+
+The literal must be non-empty. Without prefix/suffix the first occurrence is
+used; with context, exactly one occurrence must remain or the command refuses
+as ambiguous. `--selection-type` is `text` (select), `cursor_before` or
+`cursor_after` (collapse the range to a caret). The resulting selection is read
+back; a provider that changed its text or retained a different range fails with
+`SELECTION_CHANGED`. This is TextPattern-only and does not fall back to typing
+or pointer input.
+
 ## Durable desktop locators
 
 `cua state --window <sel>` first, then:
@@ -131,7 +172,9 @@ Semantic writes verify their postcondition: `set-value` reads back three times
 
 ```
 cua capabilities            # status + actionable + remedy per capability
-                            # also platform, sessionLocked, keyboard quiet policy
+                            # also permissions, appLevelAccessibility, systemInput,
+                            # keyboardScopes, methods, coordinateSpace, browser,
+                            # sessionLocked, keyboard quiet policy
 cua doctor --json           # canonical checks plus capabilities/actionable
 cua aliases                 # user aliases + built-in Start-menu names
 cua process list [--filter text]
