@@ -6,6 +6,7 @@
 //! without touching the dispatch enum.
 
 use serde_json::{json, Value};
+use std::io::Read;
 
 pub struct Group {
     pub name: &'static str,
@@ -122,7 +123,7 @@ pub const COMMANDS: &[Cmd] = &[
     Cmd { name: "self-update", group: "sys", about: "Verify a release archive and replace binaries" },
     Cmd { name: "consent", group: "sys", about: "Per-app automation consent: status, allow, deny, mode" },
     Cmd { name: "held", group: "sys", about: "Inputs a crashed process left pressed: status, release" },
-    // meta    Cmd { name: "help", group: "help", about: "Grouped help, one command, or the JSON table" },
+    Cmd { name: "help", group: "help", about: "Grouped help, one command, or the JSON table" },
 ];
 
 pub fn group(name: &str) -> Option<&'static Group> {
@@ -162,7 +163,9 @@ pub fn root_help() -> String {
          \x20 cua see state --window Notepad\n\
          \x20 cua do click --window Notepad --index 4\n\
          \x20 cua help --json                     machine-readable command index\n\
-         \nGlobal flags: --brief  --revision <REV>  --observation-id <ID>  --guard <MODE>\n",
+         \nGlobal flags: --brief  --revision <REV>  --observation-id <ID>  --guard <MODE>\n\
+         \x20             --rid <42/267024/4/9> (resolve a UIA runtime id; indexed actions)\n\
+         \x20             --args-json '<object>' | -  (expand scalar keys into flags)\n",
     );
     out
 }
@@ -267,15 +270,189 @@ pub fn rewrite_group(raw: &mut Vec<String>) -> bool {
     true
 }
 
+/// Read `--name value` or `--name=value` without removing it.
+fn flag_value(args: &[String], name: &str) -> Option<String> {
+    for (i, a) in args.iter().enumerate() {
+        if a == name {
+            return args.get(i + 1).cloned();
+        }
+        if let Some(v) = a.strip_prefix(&format!("{name}=")) {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
+/// Remove `--name value` or `--name=value`; error on a missing value or a repeat.
+fn take_flag(raw: &mut Vec<String>, name: &str) -> Result<Option<String>, String> {
+    let mut found: Option<String> = None;
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == name {
+            if i + 1 >= raw.len() {
+                return Err(format!("{name} requires a value"));
+            }
+            if found.is_some() {
+                return Err(format!("{name} given more than once"));
+            }
+            found = Some(raw[i + 1].clone());
+            raw.drain(i..i + 2);
+            continue;
+        }
+        if let Some(v) = raw[i].strip_prefix(&format!("{name}=")) {
+            if found.is_some() {
+                return Err(format!("{name} given more than once"));
+            }
+            found = Some(v.to_string());
+            raw.remove(i);
+            continue;
+        }
+        i += 1;
+    }
+    Ok(found)
+}
+
+fn parse_rid(s: &str) -> Option<Vec<i32>> {
+    let mut t = s.trim().trim_matches('"');
+    if t.starts_with('[') && t.ends_with(']') {
+        t = &t[1..t.len() - 1];
+    }
+    let parts: Vec<i32> = t
+        .split(|c| c == '/' || c == ',' || c == '.' || c == '\\')
+        .filter(|p| !p.trim().is_empty())
+        .filter_map(|p| p.trim().parse::<i32>().ok())
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts)
+    }
+}
+
+fn node_index_for_rid(nodes: &Value, want: &[i32]) -> Option<usize> {
+    nodes.as_array()?.iter().find_map(|n| {
+        let rid = n.get("rid")?.as_array()?;
+        let got: Vec<i32> = rid.iter().filter_map(|v| v.as_i64()).map(|v| v as i32).collect();
+        if got == want {
+            n.get("i").and_then(Value::as_u64).map(|i| i as usize)
+        } else {
+            None
+        }
+    })
+}
+
+/// `--args-json '<object>'` (or `-` for stdin) expands scalar keys into flags.
+/// This keeps Chinese text, brackets and ellipses out of PowerShell quoting.
+fn expand_args_json(raw: &mut Vec<String>) -> Result<(), String> {
+    let Some(text) = take_flag(raw, "--args-json")? else {
+        return Ok(());
+    };
+    let text = if text == "-" {
+        let mut s = String::new();
+        std::io::stdin()
+            .read_to_string(&mut s)
+            .map_err(|e| format!("read --args-json from stdin: {e}"))?;
+        s
+    } else {
+        text
+    };
+    let value: Value =
+        serde_json::from_str(&text).map_err(|e| format!("--args-json is not valid JSON: {e}"))?;
+    let Value::Object(map) = value else {
+        return Err("--args-json must be a JSON object, e.g. {\"window\":\"Notepad\",\"index\":3}".into());
+    };
+    let mut expanded = Vec::new();
+    for (k, v) in map {
+        if k.is_empty() || k.starts_with('_') || k.starts_with('-') {
+            return Err(format!("--args-json key '{k}' is not a CLI flag"));
+        }
+        match v {
+            Value::Null | Value::Bool(false) => {}
+            Value::Bool(true) => expanded.push(format!("--{k}")),
+            Value::String(s) => expanded.push(format!("--{k}={s}")),
+            Value::Number(n) => expanded.push(format!("--{k}={n}")),
+            Value::Array(_) | Value::Object(_) => {
+                return Err(format!("--args-json key '{k}' must be a scalar (string/number/bool)"))
+            }
+        }
+    }
+    raw.extend(expanded);
+    Ok(())
+}
+
+/// Resolve a UIA runtime id from the latest (or pinned) observation into the
+/// snapshot index that every indexed action already understands.
+fn rewrite_rid(raw: &mut Vec<String>) -> Result<(), String> {
+    let Some(v) = take_flag(raw, "--rid")? else {
+        return Ok(());
+    };
+    let want = parse_rid(&v).ok_or_else(|| format!("invalid --rid '{v}' (use 42/267024/4/9)"))?;
+    if flag_value(raw, "--index").is_some() {
+        return Err("use --rid or --index, not both".into());
+    }
+    for flag in ["--x", "--y", "--x-pct", "--y-pct"] {
+        if flag_value(raw, flag).is_some() {
+            return Err(format!("--rid targets an element; do not combine it with {flag}"));
+        }
+    }
+    let args: Vec<String> = raw.iter().skip(1).cloned().collect();
+    let hwnd = if let Some(sel) = flag_value(&args, "--window") {
+        crate::resolve_target(&sel)
+            .map_err(|e| format!("--rid cannot resolve --window '{sel}': {e:#}"))?
+            .info
+            .hwnd
+    } else {
+        let h = crate::win::foreground_hwnd();
+        if h.0.is_null() {
+            return Err("--rid needs --window or a foreground window".into());
+        }
+        h.0 as isize
+    };
+    let nodes = if let Some(id) = flag_value(&args, "--observation-id") {
+        crate::util::load_observation_any_nodes_by_id(&id, hwnd)
+    } else {
+        crate::util::load_observation_any_nodes(hwnd)
+    }
+    .ok_or_else(|| {
+        format!(
+            "no observation for hwnd {hwnd}: run `cua see state --window {}` first",
+            flag_value(&args, "--window").unwrap_or_else(|| format!("hwnd:{hwnd}"))
+        )
+    })?;
+    let index = node_index_for_rid(&nodes, &want).ok_or_else(|| {
+        format!(
+            "--rid {v} is not in the current observation; re-observe and use a fresh rid"
+        )
+    })?;
+    raw.push(format!("--index={index}"));
+    Ok(())
+}
+
 /// Handle the agent-facing entry points before clap. `Some(code)` means argv was
 /// fully answered (help or error); `None` means parse and dispatch as usual,
 /// possibly after a group rewrite.
 pub fn intercept(raw: &mut Vec<String>) -> Option<i32> {
+    if raw.get(1).map(String::as_str) == Some("__agent") {
+        return None;
+    }
+    if raw.get(1).map(String::as_str) != Some("help") {
+        if let Err(e) = expand_args_json(raw) {
+            eprintln!("cua: {e}");
+            return Some(2);
+        }
+        if let Err(e) = rewrite_rid(raw) {
+            eprintln!("cua: {e}");
+            return Some(2);
+        }
+    }
     let args: Vec<String> = raw.iter().skip(1).cloned().collect();
     let Some(first) = args.first().map(String::as_str) else {
         return None;
     };
     match first {
+        // Hidden child-session transport: must reach clap untouched, or the
+        // child agent can never start (`cua-agent.exe __agent` died here).
+        "__agent" => None,
         "-h" | "--help" if args.len() == 1 => {
             print!("{}", root_help());
             Some(0)
@@ -337,6 +514,16 @@ pub fn intercept(raw: &mut Vec<String>) -> Option<i32> {
                 Some("-h") | Some("--help") => {
                     print!("{}", group_help(g).unwrap_or_default());
                     Some(0)
+                }
+                // Historical docs spelled this `see apps`; accept it and
+                // rewrite to the real `app apps` command.
+                Some("apps") if g == "see" => {
+                    raw[1] = "app".into();
+                    if !rewrite_group(raw) {
+                        eprintln!("cua: could not rewrite `see apps` to `app apps`");
+                        return Some(2);
+                    }
+                    None
                 }
                 Some(name) if command(name).is_some() => {
                     if !rewrite_group(raw) {
@@ -471,5 +658,62 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn rid_parts_resolve_from_observation_nodes() {
+        let nodes = serde_json::json!([
+            {"i": 4, "rid": [42, 267024, 4, 9]},
+            {"i": 7, "rid": [42, 267024, 11, 2]}
+        ]);
+        assert_eq!(
+            node_index_for_rid(&nodes, &parse_rid("42/267024/4/9").unwrap()),
+            Some(4)
+        );
+        assert_eq!(
+            node_index_for_rid(&nodes, &parse_rid("[42,267024,11,2]").unwrap()),
+            Some(7)
+        );
+        assert_eq!(node_index_for_rid(&nodes, &parse_rid("42/0/0/0").unwrap()), None);
+    }
+
+    #[test]
+    fn args_json_expands_scalars_into_flags() {
+        let mut raw = vec![
+            "cua".to_string(),
+            "click".to_string(),
+            "--args-json".to_string(),
+            r#"{"window":"Notepad","index":3,"background":true,"screen":false}"#.to_string(),
+        ];
+        expand_args_json(&mut raw).unwrap();
+        assert_eq!(
+            raw,
+            vec![
+                "cua".to_string(),
+                "click".to_string(),
+                "--window=Notepad".to_string(),
+                "--index=3".to_string(),
+                "--background".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn see_apps_alias_rewrites_to_app_apps() {
+        let mut raw = vec![
+            "cua".to_string(),
+            "see".to_string(),
+            "apps".to_string(),
+            "--all".to_string(),
+        ];
+        assert_eq!(intercept(&mut raw), None);
+        assert_eq!(
+            raw,
+            vec![
+                "cua".to_string(),
+                "apps".to_string(),
+                "--all".to_string()
+            ]
+        );
     }
 }

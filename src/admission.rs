@@ -69,6 +69,33 @@ fn policy_for(cmd: &str) -> Option<Policy> {
     })
 }
 
+/// Per-input-class quiet policy, including env overrides. `capabilities`
+/// exposes this so callers do not have to infer the gate from a refusal.
+pub fn policy_snapshot() -> serde_json::Value {
+    let mut groups = serde_json::Map::new();
+    for (name, cmd, commands) in [
+        ("keyboard", "type", vec!["type", "key", "paste"]),
+        ("pointer", "click", vec!["click", "hover"]),
+        ("scroll", "scroll", vec!["scroll", "drag", "drag-path"]),
+    ] {
+        if let Some(p) = policy_for(cmd) {
+            groups.insert(
+                name.to_string(),
+                serde_json::json!({
+                    "quiet_ms": p.quiet_ms,
+                    "wait_ms": p.wait_ms,
+                    "events": p.scope.as_str(),
+                    "commands": commands,
+                }),
+            );
+        }
+    }
+    serde_json::json!({
+        "enabled": !disabled(),
+        "groups": groups,
+    })
+}
+
 /// Wait for a quiet window before the caller acquires the input lease.
 ///
 /// Waiting before the lease matters: holding the lease while sleeping would

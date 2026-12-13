@@ -12,6 +12,9 @@ use windows::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
+use windows::Win32::System::StationsAndDesktops::{
+    CloseDesktop, OpenInputDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_SWITCHDESKTOP,
+};
 use windows::core::PWSTR;
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -220,6 +223,21 @@ pub fn is_elevated() -> bool {
 
 pub fn foreground_hwnd() -> HWND {
     unsafe { GetForegroundWindow() }
+}
+
+/// True when the interactive input desktop cannot be opened (lock screen,
+/// secure desktop, or a non-interactive session). Best-effort: a denial is
+/// reported as locked, which is the safe interpretation for real input.
+pub fn session_locked() -> bool {
+    unsafe {
+        match OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_SWITCHDESKTOP) {
+            Ok(desktop) => {
+                let _ = CloseDesktop(desktop);
+                false
+            }
+            Err(_) => true,
+        }
+    }
 }
 
 // ---- enumeration ----

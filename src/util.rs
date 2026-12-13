@@ -52,9 +52,9 @@ fn drop_key(key: &str, value: &serde_json::Value) -> bool {
     match key {
         // Audit / transport fields: the full receipt is one command away, but
         // these do not help the next action.
-        "schema" | "receipt_schema" | "tool" | "ts" | "dispatched" | "elapsed_ms"
+        "receipt_schema" | "tool" | "ts" | "dispatched" | "elapsed_ms"
         | "input_mode" | "delivery" | "actual_delivery" | "route" | "effect" | "sig"
-        | "observation" | "config_path" | "data_dir" | "rid" => true,
+        | "observation" | "config_path" | "data_dir" => true,
         // Keep only exceptional values; absent means the normal case.
         "verification" => value.as_str() == Some("not_requested"),
         "evidence" => value.as_str() == Some("complete"),
@@ -74,6 +74,10 @@ fn drop_key(key: &str, value: &serde_json::Value) -> bool {
 /// Arrays keep their order; objects keep their insertion order. This is a
 /// rendering transform only: callers still exit with their original status.
 pub fn compact_json(v: &serde_json::Value) -> serde_json::Value {
+    compact_json_inner(v, true)
+}
+
+fn compact_json_inner(v: &serde_json::Value, top: bool) -> serde_json::Value {
     match v {
         serde_json::Value::Object(map) => {
             // Node class names are useful for diagnosis but not for choosing an
@@ -84,16 +88,21 @@ pub fn compact_json(v: &serde_json::Value) -> serde_json::Value {
                 if is_node && k == "class" {
                     continue;
                 }
+                // Keep the top-level schema so an agent can tell receipt and
+                // observation versions apart; nested schemas stay audit noise.
+                if k == "schema" && !top {
+                    continue;
+                }
                 if drop_key(k, val) {
                     continue;
                 }
                 let compacted = if k == "detail" {
                     val.as_str()
                         .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
-                        .map(|v| compact_json(&v))
-                        .unwrap_or_else(|| compact_json(val))
+                        .map(|v| compact_json_inner(&v, false))
+                        .unwrap_or_else(|| compact_json_inner(val, false))
                 } else {
-                    compact_json(val)
+                    compact_json_inner(val, false)
                 };
                 if empty_json(&compacted) {
                     continue;
@@ -102,9 +111,9 @@ pub fn compact_json(v: &serde_json::Value) -> serde_json::Value {
             }
             serde_json::Value::Object(out)
         }
-        serde_json::Value::Array(a) => {
-            serde_json::Value::Array(a.iter().map(compact_json).collect())
-        }
+        serde_json::Value::Array(a) => serde_json::Value::Array(
+            a.iter().map(|v| compact_json_inner(v, false)).collect(),
+        ),
         other => other.clone(),
     }
 }
@@ -287,6 +296,9 @@ pub struct Receipt {
     /// confirmed | partial | unverifiable | suspected_noop | refused
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outcome: Option<String>,
+    /// true when the desktop foreground window changed during dispatch
+    #[serde(rename = "foregroundChanged", skip_serializing_if = "Option::is_none")]
+    pub foreground_changed: Option<bool>,
     /// machine-readable refusal code (e.g. background_unavailable)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
@@ -387,6 +399,7 @@ impl Receipt {
             route: None,
             effect: None,
             outcome: None,
+            foreground_changed: None,
             code: None,
             interrupted_by_user: false,
             suggestion: None,
@@ -739,6 +752,34 @@ pub fn load_observation_nodes(hwnd: isize) -> Option<serde_json::Value> {
     load_observation(hwnd)
         .and_then(|v| v.get("nodes").cloned())
         .or_else(|| load_elements(hwnd))
+}
+
+/// Element arrays from either observation schema: v1 uses `nodes`, v2 uses
+/// `elements` (with the raw tree under `uia_nodes`).
+fn observation_entries(v: &serde_json::Value) -> Option<serde_json::Value> {
+    for key in ["nodes", "elements", "uia_nodes"] {
+        if let Some(entries) = v.get(key) {
+            if entries.is_array() {
+                return Some(entries.clone());
+            }
+        }
+    }
+    None
+}
+
+/// Runtime-id resolution helper; unlike `load_observation_nodes`, it accepts
+/// the v2 `elements`/`uia_nodes` arrays too.
+pub fn load_observation_any_nodes(hwnd: isize) -> Option<serde_json::Value> {
+    if let Some(id) = observation_override().or_else(pinned_observation_id) {
+        return load_observation_by_id(&id, hwnd).and_then(|v| observation_entries(&v));
+    }
+    load_observation(hwnd)
+        .and_then(|v| observation_entries(&v))
+        .or_else(|| load_elements(hwnd))
+}
+
+pub fn load_observation_any_nodes_by_id(id: &str, hwnd: isize) -> Option<serde_json::Value> {
+    load_observation_by_id(id, hwnd).and_then(|v| observation_entries(&v))
 }
 
 const OBS_RETAIN: usize = 500;
@@ -1186,6 +1227,7 @@ mod tests {
             "diff": null
         });
         let c = compact_json(&v);
+        assert_eq!(c["schema"], "cua-observation-v1");
         assert_eq!(c["state_id"], "s-1");
         assert_eq!(c["node_count"], 2);
         assert_eq!(c["window"]["title"], "App");
@@ -1203,7 +1245,6 @@ mod tests {
             })
         );
         for gone in [
-            "schema",
             "sig",
             "observation",
             "truncated",
@@ -1241,11 +1282,11 @@ mod tests {
             "detail": "clicked"
         });
         let c = compact_json(&normal);
+        assert_eq!(c["schema"], "cua-action-receipt-v1");
         assert_eq!(c["cmd"], "click");
         assert_eq!(c["status"], "ok");
         assert_eq!(c["detail"], "clicked");
         for gone in [
-            "schema",
             "verification",
             "evidence",
             "safety_mode",

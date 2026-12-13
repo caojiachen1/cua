@@ -11,6 +11,21 @@ short operating guide; this file is the lookup layer.
 - `process:name`, `exe:name`, `app:name` are equivalent; a bare string matches
   a title/process substring.
 
+## Agent ergonomics
+
+```
+cua click --window "Notepad" --args-json '{"index":6,"double":true}'
+cua click --window "Notepad" --rid 42/267024/4/9
+```
+
+`--args-json` takes a JSON object of scalar values and expands each key to a flag;
+`--args-json -` reads the object from stdin. It avoids PowerShell quote eating for
+Chinese text, brackets and ellipses. `--rid` resolves a UIA runtime id against the
+latest observation (or the id in `--observation-id`) into the snapshot index that
+indexed actions already use; it is a convenience handle, not a durable identity.
+`state` is v1 (`nodes`); `state --perception auto` is v2 (`elements` plus
+`uia_nodes`). Both contain `i` and `rid`.
+
 ## Durable desktop locators
 
 `cua state --window <sel>` first, then:
@@ -86,7 +101,9 @@ Pane/Group/Custom/Window nodes are dropped unless `--all` or an explicit filter 
 field back and reports `route:"wm_settext"`, `effect:"verified"` and `outcome:"confirmed"`.
 Without `--index` it targets the first editable control (`find_input_target`); controls with
 no native HWND are refused with a hint to use `set-value`/`type`. `type` is the fallback for
-apps that ignore `WM_SETTEXT`.
+apps that ignore `WM_SETTEXT`. `type --index` works in both modes: background posts
+`WM_CHAR` to the element; foreground calls UIA `SetFocus` on it first. `--interval-ms`
+(default 2, max 500) paces foreground SendInput for controls that reorder bursts.
 
 `state`, `find` and `advise` include `popups` (windows owned by the target plus same-process
 `#32770` dialogs) and `modal` (the blocking one). Actions on a blocked owner are refused with
@@ -96,7 +113,8 @@ apps that ignore `WM_SETTEXT`.
 ## Action receipts and stable errors
 
 Mutating commands print `cua-action-receipt-v1` with `status`, `dispatched`,
-`verification`, `outcome`, optional `state_id`, `code`, `suggestion` and
+`verification`, `outcome`, optional `state_id`, `code`, `suggestion`,
+`foregroundChanged` (the desktop foreground window changed during dispatch) and
 action-specific extras. `--brief` trims audit fields. Common codes:
 `APP_SINGLETON_RISK`, `ACTION_FAILED`, `stale_revision`, `ambiguous_locator`,
 `WINDOW_MINIMIZED`, `CHILD_SESSION_DISABLED`, `HOST_UNREACHABLE`,
@@ -113,6 +131,7 @@ Semantic writes verify their postcondition: `set-value` reads back three times
 
 ```
 cua capabilities            # status + actionable + remedy per capability
+                            # also platform, sessionLocked, keyboard quiet policy
 cua doctor --json           # canonical checks plus capabilities/actionable
 cua aliases                 # user aliases + built-in Start-menu names
 cua process list [--filter text]
@@ -166,6 +185,7 @@ pass `view:"image"`/`"both"` for a screenshot. Tool calls are hard-capped
 ```
 cua shot --window <sel> --out shot.png [--region x,y,w,h] [--jpeg --quality 85]
 cua shot --window <sel> --out shot.png --max-size 1568 [--max-pixels 1150000]
+cua shot --window <sel> --out shot.png --b64       # + image_b64/encoding/mime in JSON
 cua traj start --name run1
 # ... actions ...
 cua traj report --name run1 --out report.html

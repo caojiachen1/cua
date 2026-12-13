@@ -68,6 +68,7 @@ mod win;
 mod wgc_shared;
 
 use anyhow::{anyhow, bail, Result};
+use base64::Engine as _;
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 
@@ -803,6 +804,9 @@ enum Cmd {
         quality: u8,
         #[arg(long)]
         out: String,
+        /// Also return the encoded image in JSON (`image_b64`, `encoding:"base64"`)
+        #[arg(long)]
+        b64: bool,
     },
     /// Resolve a text query to element indices and coordinates.
     Grounding {
@@ -949,6 +953,9 @@ enum Cmd {
         window: Option<String>,
         #[arg(long, help = "with --background: deliver WM_CHAR to this element's field (multi-edit windows)")]
         index: Option<usize>,
+        /// Delay between characters in foreground SendInput (ms); 0 disables pacing
+        #[arg(long, default_value_t = 2, value_name = "MS")]
+        interval_ms: u64,
         #[arg(long, help = "deliver via window messages instead of real input (no focus change)")]
         background: bool,
         #[arg(long, help = "select all and overwrite instead of appending at the caret (foreground only)")]
@@ -968,7 +975,7 @@ enum Cmd {
     },
     /// Press a key combo, e.g. "ctrl+s" (Win key refused by policy)
     Key {
-        #[arg(long)]
+        #[arg(long, visible_alias = "key")]
         keys: String,
         #[arg(long)]
         window: Option<String>,
@@ -1673,7 +1680,7 @@ enum SandboxOp {
         index: Option<usize>,
     },
     Key {
-        #[arg(long)]
+        #[arg(long, visible_alias = "key")]
         keys: String,
         #[arg(long)]
         window: Option<String>,
@@ -2477,8 +2484,8 @@ fn dispatch(cmd: Cmd) -> i32 {
                 Ok(0)
             }
             Cmd::Perception { op } => cmd_perception(op),
-            Cmd::Shot { window, screen, region, max_size, max_pixels, jpeg, quality, out } => {
-                cmd_shot(window, screen, region.as_deref(), max_size, max_pixels, jpeg, quality, &out)
+            Cmd::Shot { window, screen, region, max_size, max_pixels, jpeg, quality, out, b64 } => {
+                cmd_shot(window, screen, region.as_deref(), max_size, max_pixels, jpeg, quality, &out, b64)
             }
             Cmd::Grounding { window, query } => cmd_grounding(&window, &query),
             Cmd::Find { window, name, role, aid, class, text, interactive, all, offscreen, limit, depth } => {
@@ -2517,8 +2524,8 @@ fn dispatch(cmd: Cmd) -> i32 {
                 }
                 cmd_click(window, index, x, y, x_pct, y_pct, shot_id, btn, double, &strategy, background, delivery, consume_shot, record, sandbox)
             }
-            Cmd::Type { text, window, index, background, replace, submit, paste, verify, no_clipboard_restore, record, sandbox } => {
-                cmd_type(&text, window, index, background, replace, submit, paste, verify, no_clipboard_restore, record, sandbox)
+            Cmd::Type { text, window, index, interval_ms, background, replace, submit, paste, verify, no_clipboard_restore, record, sandbox } => {
+                cmd_type(&text, window, index, interval_ms, background, replace, submit, paste, verify, no_clipboard_restore, record, sandbox)
             }
             Cmd::Key { keys, window, confirm, background, record, sandbox } => {
                 cmd_key(&keys, window, confirm, background, record, sandbox)
@@ -2989,6 +2996,7 @@ where
     R: Into<ActionReport>,
 {
     let started = std::time::Instant::now();
+    let foreground_before = win::foreground_hwnd();
     let cfg = util::load_config();
     let mut report: Option<ActionReport> = None;
     let mut refusal: Option<ActionRefusal> = None;
@@ -3207,6 +3215,10 @@ where
         }
     }
     outcome.apply(&mut receipt);
+    if receipt.dispatched {
+        receipt.foreground_changed =
+            Some(win::foreground_hwnd().0 as isize != foreground_before.0 as isize);
+    }
     receipt.outcome = Some(classify_outcome(&receipt).to_string());
     // A physical Esc during a real-input sequence stops the remaining steps.
     // The status stays failed (part of the gesture may have landed), but the
@@ -3855,6 +3867,7 @@ fn cmd_shot(
     jpeg: bool,
     quality: u8,
     out: &str,
+    b64: bool,
 ) -> Result<i32> {
     let (mut shot, hwnd, geom) = if screen {
         (capture::shot_screen(true)?, 0isize, None)
@@ -3928,6 +3941,13 @@ fn cmd_shot(
         for (k, val) in o {
             v[k] = val.clone();
         }
+    }
+    if b64 {
+        let bytes = std::fs::read(&path)
+            .map_err(|e| anyhow!("read screenshot {}: {e}", path.display()))?;
+        v["image_b64"] = json!(base64::engine::general_purpose::STANDARD.encode(bytes));
+        v["encoding"] = json!("base64");
+        v["mime"] = json!(if wants_jpeg { "image/jpeg" } else { "image/png" });
     }
     util::print_json(&v);
     Ok(0)
@@ -5477,6 +5497,7 @@ fn cmd_type(
     text: &str,
     window: Option<String>,
     index: Option<usize>,
+    interval_ms: u64,
     background: bool,
     replace: bool,
     submit: bool,
@@ -5486,6 +5507,10 @@ fn cmd_type(
     record: Option<String>,
     sandbox: bool,
 ) -> Result<i32> {
+    if interval_ms > 500 {
+        bail!("--interval-ms must be between 0 and 500");
+    }
+    let interval = std::time::Duration::from_millis(interval_ms);
     if sandbox {
         if paste || verify {
             bail!("--paste/--verify are not available in the sandbox (no shared clipboard/focused UIA)");
@@ -5504,9 +5529,6 @@ fn cmd_type(
     }
     let argv = record_argv(&record);
     let text = text.to_string();
-    if index.is_some() && !background {
-        bail!("--index only applies to --background (foreground typing goes to the focused control)");
-    }
     // These two need real key state (select-all, Enter), which the message-level
     // route cannot produce faithfully.
     if background && (replace || submit) {
@@ -5561,6 +5583,13 @@ fn cmd_type(
             }
             if !win::is_foreground(t.hwnd) {
                 bail!("focus moved away from the target before typing; nothing was typed — re-focus it or use --background");
+            }
+            if let Some(idx) = index {
+                // Foreground typing goes to the focused control; move focus to
+                // the requested element first so `--index` works in both modes.
+                let rid = rid_for_index(t.info.hwnd, idx)?;
+                uia::focus_element(t.hwnd, &rid)?;
+                std::thread::sleep(std::time::Duration::from_millis(30));
             }
             if replace {
                 // Select-all then overwrite: the natural meaning of "replace".
@@ -5673,7 +5702,7 @@ fn cmd_type(
                 .with_extra("paste_verify", json!({"requested": false}))
                 .with_extra("clipboard_restore", json!(clip_status)));
             }
-            input::type_text(&text)?;
+            input::type_text_with_interval(&text, interval)?;
             if submit {
                 std::thread::sleep(std::time::Duration::from_millis(30));
                 let enter = input::parse_combo("enter")?;
@@ -5685,7 +5714,10 @@ fn cmd_type(
                 (false, true) => " (submitted)",
                 (false, false) => "",
             };
-            Ok((format!("typed {} chars{how}", text.chars().count()), None).into())
+            let where_ = index
+                .map(|i| format!(" into element {i}"))
+                .unwrap_or_default();
+            Ok((format!("typed {} chars{where_}{how}", text.chars().count()), None).into())
         },
     )
 }

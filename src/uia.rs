@@ -983,6 +983,14 @@ pub fn find_by_rid(hwnd: HWND, rid: &[i32]) -> Result<UIElement> {
     }
 }
 
+/// Put keyboard focus on a specific element before foreground typing.
+pub fn focus_element(hwnd: HWND, rid: &[i32]) -> Result<()> {
+    let el = find_by_rid(hwnd, rid)?;
+    el.set_focus()
+        .map_err(|e| anyhow!("element {rid:?} refused focus: {e}"))?;
+    Ok(())
+}
+
 fn locate_rid(hwnd: HWND, rid: &[i32]) -> Result<UIElement> {
     let automation = automation()?;
     let root = window_root(&automation, hwnd)?;

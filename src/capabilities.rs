@@ -156,6 +156,13 @@ pub fn report() -> Value {
     json!({
         "schema": "cua-capabilities-v1",
         "ok": !unavailable,
+        "platform": {
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "family": std::env::consts::FAMILY,
+        },
+        "sessionLocked": crate::win::session_locked(),
+        "keyboard": crate::admission::policy_snapshot(),
         "capabilities": caps,
         "actionable": actionable,
     })

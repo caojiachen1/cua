@@ -807,10 +807,10 @@ mod host {
     const WINDOW_W: i32 = 680;
     const WINDOW_H: i32 = 180;
     const FPS_MS: u64 = 33;
-    const IDLE_EXIT_SECS: u64 = 1800;
+    const IDLE_EXIT_SECS: u64 = 30;
     // after the last packet the overlay holds still for a moment so the user
     // can read the outcome, then fades out — a parked fake cursor is residue
-    const FADE_HOLD_MS: u64 = 8000;
+    const FADE_HOLD_MS: u64 = 1500;
     const FADE_MS: f64 = 600.0;
     // dot + bubble geometry (physical px): the dot is deliberately small —
     // it must mark a point, not cover it
@@ -2400,6 +2400,7 @@ mod host {
             let mut control_failed = false;
             let mut last_control_paint = std::time::Instant::now() - Duration::from_secs(1);
             let mut last_tip_paint = std::time::Instant::now() - Duration::from_secs(1);
+            let mut cursor_hide_at: Option<std::time::Instant> = None;
             // Live inspector is separate from the control lease: it follows
             // whichever window is foreground, not the agent's current action.
             let (inspector_tx, inspector_rx) = mpsc::channel();
@@ -2433,6 +2434,13 @@ mod host {
                     if v.get("phase").and_then(|p| p.as_str()) == Some("control") {
                         apply_control(&mut control_state, &v);
                         control_got = true;
+                        if v.get("active").and_then(|a| a.as_bool()) == Some(false) {
+                            // End of a control action: the border keeps its short
+                            // tail, but the fake cursor must not stay parked.
+                            cursor_hide_at = Some(
+                                std::time::Instant::now() + Duration::from_millis(CONTROL_TAIL_MS + 100),
+                            );
+                        }
                     } else if v.get("phase").and_then(|p| p.as_str()) == Some("cursor_hide") {
                         // 用户接管（宿主转发）：收起持久 AI 光标——立即走淡出
                         state.persistent = false;
@@ -2450,6 +2458,22 @@ mod host {
                 if got {
                     last_packet = std::time::Instant::now();
                     has_packet = true;
+                }
+                if control_state.active() {
+                    // A new control action re-anchors the cursor; cancel hide.
+                    cursor_hide_at = None;
+                }
+                if let Some(at) = cursor_hide_at {
+                    if std::time::Instant::now() >= at && !control_state.active() {
+                        cursor_hide_at = None;
+                        // Child-session previews keep the cursor as an "AI is
+                        // operating" marker; only the main preview fades it.
+                        if !state.persistent {
+                            last_packet = std::time::Instant::now()
+                                - Duration::from_millis(FADE_HOLD_MS + FADE_MS as u64 + 100);
+                            got = true;
+                        }
+                    }
                 }
                 // a real user click breaks the current control action: the
                 // hook can only run in this process, so it leaves a marker the

@@ -650,6 +650,13 @@ pub fn press_combo(combo: &KeyCombo) -> Result<()> {
 }
 
 pub fn type_text(text: &str) -> Result<()> {
+    type_text_with_interval(text, std::time::Duration::ZERO)
+}
+
+/// Same as `type_text`, but waits `interval` between characters. Some controls
+/// (editors with autocomplete, remote desktops, IME bridges) reorder a burst of
+/// SendInput events; a small delay makes the visible text deterministic.
+pub fn type_text_with_interval(text: &str, interval: std::time::Duration) -> Result<()> {
     // KEYEVENTF_UNICODE per UTF-16 unit; newlines become Enter presses (Safer than CRLF injection)
     let mut events = 0usize;
     for ch in text.chars() {
@@ -657,6 +664,9 @@ pub fn type_text(text: &str) -> Result<()> {
         // leaves a key held; the text simply ends early.
         if interrupted() {
             bail!("interrupted by user (Esc)");
+        }
+        if events > 0 && !interval.is_zero() {
+            std::thread::sleep(interval);
         }
         if ch == '\n' {
             let combo = parse_combo("enter")?;
