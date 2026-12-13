@@ -24,7 +24,9 @@ Chinese text, brackets and ellipses. `--rid` resolves a UIA runtime id against t
 latest observation (or the id in `--observation-id`) into the snapshot index that
 indexed actions already use; it is a convenience handle, not a durable identity.
 `state` is v1 (`nodes`); `state --perception auto` is v2 (`elements` plus
-`uia_nodes`). Both contain `i` and `rid`.
+`uia_nodes`). Both contain `i` and `rid`. `state --max-nodes N` sets the v1
+walk budget (default 2000, range 1–10000; `truncated:true` when it stops
+early). `--max-nodes` is rejected with `--perception`; use `--depth` there.
 
 ## Generic UIA actions
 

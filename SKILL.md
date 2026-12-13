@@ -117,8 +117,10 @@ cua see state --window "<sel>" --perception auto --detail fast   # visual fallba
 
 `state` reports per-element `value/toggle/selected/expanded/range`, `truncated` and
 `errors`; `--patterns/--diff/--raw` add patterns, changes and non-control nodes.
-`state`/`grounding` publish immutable `obs-<id>.json`; `--observation-id` pins indexes to
-it. Stale ids self-heal; ambiguous lookalikes are refused, never mis-clicked.
+`--max-nodes` raises or lowers the v1 walk budget (default 2000, max 10000); a capped
+walk says `truncated:true`. `state`/`grounding` publish immutable `obs-<id>.json`;
+`--observation-id` pins indexes to it. Stale ids self-heal; ambiguous lookalikes are
+refused, never mis-clicked.
 
 Screenshots are files, not history: an `[earlier screenshot omitted]` placeholder is not
 evidence — take a new shot. `shot` reports `pixelWidth/pixelHeight`, window `bounds`,

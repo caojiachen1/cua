@@ -753,6 +753,9 @@ enum Cmd {
         window: String,
         #[arg(long, default_value_t = 12)]
         depth: usize,
+        /// maximum nodes to walk on the v1 UIA path (1..10000; stops with truncated=true)
+        #[arg(long, default_value_t = 2000)]
+        max_nodes: usize,
         #[arg(long)]
         no_shot: bool,
         #[arg(long)]
@@ -2495,7 +2498,7 @@ fn dispatch(cmd: Cmd) -> i32 {
                     }
                 }
             }
-            Cmd::State { window, depth, no_shot, out, diff, since, redact, patterns, raw, perception, detail, ocr_profile, deadline_ms, stream } => {
+            Cmd::State { window, depth, max_nodes, no_shot, out, diff, since, redact, patterns, raw, perception, detail, ocr_profile, deadline_ms, stream } => {
                 // The settings app's 视觉布局检测 switch supplies the default:
                 // when it is on, a plain `cua state` also runs the visual
                 // pipeline (UIA tree + OCR/detector grounding). An explicit
@@ -2515,6 +2518,9 @@ fn dispatch(cmd: Cmd) -> i32 {
                     if diff || patterns || raw || since.is_some() {
                         bail!("--diff/--patterns/--raw/--since are not supported together with --perception yet; use the v1 state path");
                     }
+                    if max_nodes != 2000 {
+                        bail!("--max-nodes is only supported on the v1 UIA path, not with --perception");
+                    }
                     let t = resolve_target(&window)?;
                     perception::pipeline::run(perception::pipeline::Request {
                         hwnd: t.info.hwnd,
@@ -2530,7 +2536,7 @@ fn dispatch(cmd: Cmd) -> i32 {
                         redact,
                     })
                 } else {
-                    cmd_state(&window, depth, no_shot, out, diff, since.as_deref(), redact, patterns, raw)
+                    cmd_state(&window, depth, max_nodes, no_shot, out, diff, since.as_deref(), redact, patterns, raw)
                 }
             }
             Cmd::Msaa { window } => {
@@ -3683,6 +3689,7 @@ pub(crate) fn diff_trees(prev_elems: &[Value], nodes: &[uia::Node], redact: bool
 fn cmd_state(
     sel: &str,
     depth: usize,
+    max_nodes: usize,
     no_shot: bool,
     out: Option<String>,
     diff: bool,
@@ -3691,12 +3698,15 @@ fn cmd_state(
     patterns: bool,
     raw: bool,
 ) -> Result<i32> {
+    if !(1..=10_000).contains(&max_nodes) {
+        bail!("--max-nodes must be between 1 and 10000 (got {max_nodes})");
+    }
     let t = resolve_target(sel)?;
     // Walk unredacted: the element cache must keep real names for actions.
     // Redaction is applied to the output copy only.
     let opts = uia::WalkOptions {
         max_depth: depth,
-        max_nodes: 2000,
+        max_nodes,
         redact: false,
         with_patterns: patterns,
         view: if raw { uia::WalkView::Raw } else { uia::WalkView::Control },

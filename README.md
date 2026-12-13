@@ -61,7 +61,7 @@ Uninstall: `powershell -ExecutionPolicy Bypass -File uninstall.ps1`.
 ```powershell
 cua apps                                               # windows + foreground window
 cua state --window Notepad --patterns                  # UIA tree + screenshot + state_id
-cua state --window "VSCode" --depth 22 --raw           # raw view: IsControlElement=false nodes too
+cua state --window "VSCode" --depth 22 --max-nodes 6000 --raw  # larger raw walk
 cua advise --window App                                # what path fits this window? plan, no actions
 cua find --window App --role button --name "Save"      # one line per element, no tree dump
 cua find --window App --interactive --limit 12         # first actionable controls
