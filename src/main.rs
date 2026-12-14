@@ -5,6 +5,7 @@ mod rfb;
 mod action;
 mod actions;
 mod activity;
+mod handle;
 mod admission;
 mod advise;
 mod consent;
@@ -712,6 +713,37 @@ enum Cmd {
         all: bool,
         #[arg(long, help = "list Start-menu launchable apps (name + AUMID) instead of windows")]
         launchable: bool,
+    },
+    /// Mint or reuse a persistent app handle (selector defaults to the foreground window)
+    #[command(name = "get")]
+    Get {
+        /// window selector: title, pid:, path:, class:, handle:, or omitted for the foreground
+        #[arg(long)]
+        window: Option<String>,
+    },
+    /// Mint or reuse a persistent window handle from one selector
+    #[command(name = "window")]
+    Window {
+        /// window selector: title, pid:, path:, class:, handle:, or omitted for the foreground
+        #[arg(long)]
+        window: Option<String>,
+    },
+    /// List windows for a persistent app handle
+    #[command(name = "windows")]
+    Windows {
+        /// app handle returned by `cua app get`
+        #[arg(long)]
+        app: String,
+    },
+    /// List, release, or clear persistent app/window handles in the host
+    #[command(name = "handles")]
+    Handles {
+        /// release one app-… or win-… handle
+        #[arg(long)]
+        release: Option<String>,
+        /// drop every handle (does not touch windows or processes)
+        #[arg(long, conflicts_with = "release")]
+        clear: bool,
     },
     /// Composite view of every visible window for one app (one PNG + view_id)
     #[command(name = "app-view")]
@@ -2006,6 +2038,7 @@ fn main() {
         activity::serve();
     }
     win::dpi_aware();
+    win::set_handle_resolver(host::resolve_handle_hwnd);
     // Long-lived hosts own their children: when this process dies the job
     // handle closes and the kernel takes every helper, browser host and tool
     // child down with it, instead of leaving half-finished input behind.
@@ -2421,6 +2454,10 @@ fn dispatch(cmd: Cmd) -> i32 {
             Cmd::Perm { window, pid } => cmd_perm(window, pid),
             Cmd::Mode { mode, confirm } => cmd_mode(mode, confirm),
             Cmd::Apps { all, launchable } => cmd_apps(all, launchable),
+            Cmd::Get { window } => cmd_app_get(window.as_deref()),
+            Cmd::Window { window } => cmd_app_window(window.as_deref()),
+            Cmd::Windows { app } => cmd_app_windows(&app),
+            Cmd::Handles { release, clear } => cmd_app_handles(release.as_deref(), clear),
             Cmd::AppView { app, max_windows, include_minimized, out } => {
                 let report = composite::build(&app, max_windows, include_minimized, out.as_deref())?;
                 util::print_json(&report);
@@ -2820,7 +2857,11 @@ pub(crate) struct Target {
 }
 
 pub(crate) fn resolve_target(sel: &str) -> Result<Target> {
-    let hwnd = resolve_window(sel)?;
+    let hwnd = if let Some(token) = sel.strip_prefix("handle:") {
+        host::resolve_handle_hwnd(token)?
+    } else {
+        resolve_window(sel)?
+    };
     let info = win::snapshot_window(hwnd).ok_or_else(|| anyhow!("cannot snapshot window"))?;
     Ok(Target { info, hwnd })
 }
@@ -3498,6 +3539,55 @@ fn cmd_check() -> Result<i32> {
     });
     util::print_json(&out);
     Ok(0)
+}
+
+fn cmd_app_get(window: Option<&str>) -> Result<i32> {
+    let v = object_request(json!({
+        "op": "app_get",
+        "window": window.unwrap_or(""),
+    }))?;
+    Ok(object_exit(&v))
+}
+
+fn cmd_app_window(window: Option<&str>) -> Result<i32> {
+    let v = object_request(json!({
+        "op": "app_window",
+        "window": window.unwrap_or(""),
+    }))?;
+    Ok(object_exit(&v))
+}
+
+fn cmd_app_windows(app: &str) -> Result<i32> {
+    let v = object_request(json!({"op": "app_windows", "app": app}))?;
+    Ok(object_exit(&v))
+}
+
+fn cmd_app_handles(release: Option<&str>, clear: bool) -> Result<i32> {
+    let request = if clear {
+        json!({"op": "handles", "clear": true})
+    } else if let Some(token) = release {
+        json!({"op": "handles", "release": token})
+    } else {
+        json!({"op": "handles"})
+    };
+    let v = object_request(request)?;
+    Ok(object_exit(&v))
+}
+
+/// Send a control-host request. Unlike an ordinary CLI call, app/window
+/// handles must live in the host: a per-call process would forget them.
+fn object_request(request: Value) -> Result<Value> {
+    let info = host::ensure_host()?;
+    host::request(&info, &request, std::time::Duration::from_secs(8))
+}
+
+fn object_exit(v: &Value) -> i32 {
+    util::print_json(v);
+    if v.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+        0
+    } else {
+        1
+    }
 }
 
 fn cmd_perm(window: Option<String>, pid: Option<u32>) -> Result<i32> {

@@ -1,6 +1,8 @@
 // win.rs — window enumeration, selection, activation, and process info.
 use anyhow::{anyhow, bail, Result};
 use serde::Serialize;
+use std::cell::Cell;
+use std::sync::OnceLock;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
@@ -9,8 +11,8 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    GetCurrentProcess, GetCurrentThreadId, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
+    TerminateProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
 use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, OpenInputDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_SWITCHDESKTOP,
@@ -116,6 +118,30 @@ pub fn process_name(pid: u32) -> Option<String> {
         return Some(name);
     }
     snapshot_process_names().get(&pid).cloned()
+}
+
+/// Process creation time (100 ns FILETIME units). A PID alone can be reused
+/// after a process exits; app/window handles bind the PID to this timestamp so
+/// a recycled PID cannot inherit an old handle.
+pub fn process_start_time(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut creation = windows::Win32::Foundation::FILETIME::default();
+        let mut exit = windows::Win32::Foundation::FILETIME::default();
+        let mut kernel = windows::Win32::Foundation::FILETIME::default();
+        let mut user = windows::Win32::Foundation::FILETIME::default();
+        let ok = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user).is_ok();
+        let _ = windows::Win32::Foundation::CloseHandle(handle);
+        if !ok {
+            return None;
+        }
+        Some(
+            (creation.dwHighDateTime as u64) << 32 | creation.dwLowDateTime as u64,
+        )
+    }
 }
 
 pub fn window_text(hwnd: HWND) -> String {
@@ -406,7 +432,58 @@ pub fn owned_popups(hwnd: HWND) -> Vec<WinInfo> {
     out
 }
 
+thread_local! {
+    static IN_HOST_REQUEST: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The CLI and the host install this resolver; library-only callers (tests,
+/// probes) do not, so a handle selector there fails with a clear message
+/// instead of trying to spawn a control host that does not exist.
+static HANDLE_RESOLVER: OnceLock<fn(&str) -> Result<HWND>> = OnceLock::new();
+
+pub fn set_handle_resolver(resolver: fn(&str) -> Result<HWND>) {
+    let _ = HANDLE_RESOLVER.set(resolver);
+}
+
+/// Marks the current thread as servicing a host request. Handle resolution
+/// must not re-enter the host pipe from here.
+pub struct HostScope;
+
+impl HostScope {
+    pub fn enter() -> Self {
+        IN_HOST_REQUEST.with(|v| v.set(true));
+        Self
+    }
+}
+
+impl Drop for HostScope {
+    fn drop(&mut self) {
+        IN_HOST_REQUEST.with(|v| v.set(false));
+    }
+}
+
+fn in_host_request() -> bool {
+    IN_HOST_REQUEST.with(|v| v.get())
+}
+
 pub fn resolve_window(sel: &str) -> Result<HWND> {
+    let sel = sel.trim();
+    // A persistent handle is host state. Resolve it through the host, but never
+    // from inside a host request: the host rewrites handle selectors before
+    // dispatch, and re-entering the single-instance pipe would deadlock.
+    if let Some(token) = sel.strip_prefix("handle:") {
+        if in_host_request() {
+            bail!("HANDLE_IN_HOST: '{token}' must be resolved by the host's selector rewrite");
+        }
+        let resolver = HANDLE_RESOLVER
+            .get()
+            .ok_or_else(|| anyhow!("HANDLE_UNAVAILABLE: handle resolution is not installed in this process"))?;
+        return resolver(token);
+    }
+    resolve_window_plain(sel)
+}
+
+fn resolve_window_plain(sel: &str) -> Result<HWND> {
     let sel = sel.trim();
     if let Some(rest) = sel.strip_prefix("hwnd:") {
         let rest = rest.trim();

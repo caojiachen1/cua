@@ -5,6 +5,7 @@
 pub mod action;
 pub mod actions;
 pub mod activity;
+pub mod handle;
 pub mod admission;
 pub mod advise;
 pub mod bench;

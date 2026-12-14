@@ -14,13 +14,14 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_PIPE_CONNECTED, HANDLE, HWND, INVALID_HANDLE_VALUE,
+    CloseHandle, GetLastError, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE, HWND,
+    INVALID_HANDLE_VALUE,
 };
 use windows::Win32::Storage::FileSystem::{
     FlushFileBuffers, ReadFile, WriteFile, PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PeekNamedPipe,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PeekNamedPipe, WaitNamedPipeW,
     PIPE_READMODE_MESSAGE, PIPE_TYPE_MESSAGE, PIPE_WAIT,
 };
 use windows::Win32::System::Threading::{
@@ -155,24 +156,41 @@ fn create_pipe(name: &str) -> Result<HANDLE> {
 
 fn connect_pipe(name: &str) -> Result<HANDLE> {
     let path = wide(&format!("\\\\.\\pipe\\{name}"));
-    let handle = unsafe {
-        windows::Win32::Storage::FileSystem::CreateFileW(
-            PCWSTR(path.as_ptr()),
-            windows::Win32::Storage::FileSystem::FILE_GENERIC_READ.0
-                | windows::Win32::Storage::FileSystem::FILE_GENERIC_WRITE.0,
-            windows::Win32::Storage::FileSystem::FILE_SHARE_READ
-                | windows::Win32::Storage::FileSystem::FILE_SHARE_WRITE,
-            None,
-            windows::Win32::Storage::FileSystem::OPEN_EXISTING,
-            windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL,
-            None,
-        )
+    // A one-instance server needs a moment between a client closing and the
+    // server calling DisconnectNamedPipe/ConnectNamedPipe again. A CLI call
+    // that does `ensure_host` (ping) and then a real request opens two
+    // connections back-to-back, so retry ERROR_PIPE_BUSY instead of failing
+    // the whole command on that race.
+    for attempt in 0..5 {
+        let raw = unsafe {
+            windows::Win32::Storage::FileSystem::CreateFileW(
+                PCWSTR(path.as_ptr()),
+                windows::Win32::Storage::FileSystem::FILE_GENERIC_READ.0
+                    | windows::Win32::Storage::FileSystem::FILE_GENERIC_WRITE.0,
+                windows::Win32::Storage::FileSystem::FILE_SHARE_READ
+                    | windows::Win32::Storage::FileSystem::FILE_SHARE_WRITE,
+                None,
+                windows::Win32::Storage::FileSystem::OPEN_EXISTING,
+                windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+        };
+        match raw {
+            Ok(handle) if !handle.is_invalid() => return Ok(handle),
+            Ok(_) => bail!("cannot connect to cua host pipe {name}: invalid handle"),
+            Err(e) => {
+                let code = unsafe { GetLastError() }.0;
+                if code == ERROR_PIPE_BUSY.0 && attempt < 4 {
+                    unsafe {
+                        let _ = WaitNamedPipeW(PCWSTR(path.as_ptr()), 250);
+                    }
+                    continue;
+                }
+                return Err(anyhow!("cannot connect to cua host pipe {name}: {e}"));
+            }
+        }
     }
-    .map_err(|e| anyhow!("cannot connect to cua host pipe {name}: {e}"))?;
-    if handle.is_invalid() {
-        bail!("cannot connect to cua host pipe {name}");
-    }
-    Ok(handle)
+    bail!("cannot connect to cua host pipe {name}: still busy")
 }
 
 fn close(handle: HANDLE) {
@@ -212,6 +230,39 @@ pub fn ping(info: &HostInfo) -> bool {
     )
     .map(|v| v.get("ok").and_then(Value::as_bool).unwrap_or(false))
     .unwrap_or(false)
+}
+
+/// Send one request to the live host (starting it if needed). CLI calls use
+/// this when they need state that outlives a single process, such as handles.
+pub fn request(info: &HostInfo, request: &Value, timeout: Duration) -> Result<Value> {
+    call_once(&info.pipe, &info.token, request, timeout)
+}
+
+/// Resolve an app-…/win-… handle to its current HWND through the host.
+/// Window selectors in every CLI path call this; the host's own request
+/// dispatcher never does (it rewrites handles before dispatch).
+pub fn resolve_handle_hwnd(token: &str) -> Result<HWND> {
+    let info = ensure_host()?;
+    let response = request(
+        &info,
+        &json!({"op": "handle_resolve", "handle": token}),
+        Duration::from_secs(4),
+    )?;
+    if response.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err(anyhow!(
+            "{}",
+            response
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("handle did not resolve")
+        ));
+    }
+    let hwnd = response
+        .get("window")
+        .and_then(|w| w.get("hwnd"))
+        .and_then(Value::as_i64)
+        .ok_or_else(|| anyhow!("handle '{token}' has no live window"))?;
+    Ok(HWND(hwnd as isize as *mut _))
 }
 
 /// Return a live host, starting one detached if necessary.
@@ -329,6 +380,9 @@ struct HostState {
     observation_order: VecDeque<String>,
     last_by_hwnd: HashMap<isize, String>,
     last: Option<String>,
+    /// Long-lived app/window handles survive CLI invocations because this host
+    /// process does. The registry is selection-only; it never takes input.
+    handles: crate::handle::Registry,
 }
 
 struct Host {
@@ -452,6 +506,12 @@ fn serve(pipe: Option<String>, token: Option<String>) -> Result<i32> {
 impl Host {
     fn handle(&mut self, request: &Value) -> Result<Value> {
         crate::input::reset_user_interrupt();
+        let _host_scope = crate::win::HostScope::enter();
+        // Every host op that takes a `window` selector can also take an opaque
+        // `handle:app-…`/`handle:win-…`. Resolve inside the host (the registry
+        // lives here); the CLI never has to know the HWND behind a handle.
+        let rewritten = self.resolve_window_handle(request)?;
+        let request = rewritten.as_ref().unwrap_or(request);
         let op = request.get("op").and_then(Value::as_str).unwrap_or("ping");
         // The resident host is the Python SDK's actuator. It bypasses
         // `cua`'s CLI dispatch, so without this every SDK click ran with no
@@ -500,6 +560,11 @@ impl Host {
                 "drag" => self.drag(request),
                 "drag_path" => self.drag_path(request),
                 "set_value" => self.set_value(request),
+                "app_get" => self.app_get(request),
+                "app_window" => self.app_window(request),
+                "app_windows" => self.app_windows(request),
+                "handle_resolve" => self.handle_resolve(request),
+                "handles" => self.handles(request),
                 "actions" => self.actions(request),
                 "action" => self.action(request),
                 "action_schema" => {
@@ -1030,6 +1095,72 @@ impl Host {
         let rid = self.action_rid(request, hwnd, "set_value")?;
         let detail = crate::uia::set_value_element(hwnd, &rid, value)?;
         Ok(json!({"ok": true, "action": "set_value", "index": index, "detail": detail}))
+    }
+
+    fn app_get(&mut self, request: &Value) -> Result<Value> {
+        let selector = request.get("window").and_then(Value::as_str).unwrap_or("");
+        self.state.handles.mint_app(selector)
+    }
+
+    fn resolve_window_handle(&mut self, request: &Value) -> Result<Option<Value>> {
+        let Some(selector) = request.get("window").and_then(Value::as_str) else {
+            return Ok(None);
+        };
+        let Some(token) = selector.strip_prefix("handle:") else {
+            return Ok(None);
+        };
+        let resolved = self.state.handles.resolve(token)?;
+        let hwnd = resolved
+            .get("window")
+            .and_then(|w| w.get("hwnd"))
+            .and_then(Value::as_i64)
+            .ok_or_else(|| anyhow!("handle '{token}' has no live window"))?;
+        let mut request = request.clone();
+        if let Some(object) = request.as_object_mut() {
+            object.insert("window".into(), json!(format!("hwnd:{hwnd}")));
+        }
+        Ok(Some(request))
+    }
+
+    fn app_window(&mut self, request: &Value) -> Result<Value> {
+        let selector = request
+            .get("window")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("window selector required"))?;
+        self.state.handles.mint_window(selector)
+    }
+
+    fn app_windows(&mut self, request: &Value) -> Result<Value> {
+        let handle = request
+            .get("app")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("app handle required"))?;
+        self.state.handles.windows(handle)
+    }
+
+    fn handle_resolve(&mut self, request: &Value) -> Result<Value> {
+        let handle = request
+            .get("handle")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("handle required"))?;
+        self.state.handles.resolve(handle)
+    }
+
+    fn handles(&mut self, request: &Value) -> Result<Value> {
+        if request.get("clear").and_then(Value::as_bool).unwrap_or(false) {
+            let n = self.state.handles.clear();
+            return Ok(json!({"schema": "cua-object-handles-v1", "ok": true, "cleared": n}));
+        }
+        if let Some(token) = request.get("release").and_then(Value::as_str) {
+            let removed = self.state.handles.release(token);
+            return Ok(json!({
+                "schema": "cua-object-handles-v1",
+                "ok": true,
+                "release": token,
+                "removed": removed,
+            }));
+        }
+        Ok(self.state.handles.list())
     }
 
     fn actions(&self, request: &Value) -> Result<Value> {

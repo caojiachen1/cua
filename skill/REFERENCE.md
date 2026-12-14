@@ -10,6 +10,10 @@ short operating guide; this file is the lookup layer.
 - `path:C:\Apps\App.exe` (full path or `\App.exe` suffix)
 - `process:name`, `exe:name`, `app:name` are equivalent; a bare string matches
   a title/process substring.
+- `handle:app-…` / `handle:win-…` resolves a persistent handle in the control
+  host. Mint with `cua app get`, `cua app window`, or `cua app windows`; list or
+  drop them with `cua handles [--release <h> | --clear]`. A host restart
+  invalidates all handles.
 
 ## Agent ergonomics
 

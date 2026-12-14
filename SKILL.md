@@ -31,14 +31,14 @@ Nine groups; the flat legacy spellings still work:
 | `see` | observe: state, screenshots, OCR, grounding, cursor |
 | `do` | act: input, values, patterns, drag, clipboard |
 | `win` | wait, verify, settle, locator |
-| `app` | list, launch, open, process, activate, close, resize |
+| `app` | list, launch, open, process, activate, close, resize, handles |
 | `run` | batch, plan, replay, python, traj, bench |
 | `env` | session, sandbox, edge, browser, stream, daemon |
 | `rec` | screen recording |
 | `sys` | health, policy, settings, skill/MCP, schema |
 | `help` | `cua help <cmd>` for flags; `cua help --json` for all names |
 
-Table lists common verbs; `cua help <group>` lists its verbs, `cua help --all` all 88.
+Table lists common verbs; `cua help <group>` lists its verbs, `cua help --all` all 92.
 
 For agents add `--brief` (`CUA_BRIEF=1`): compact JSON, decision fields kept. Exit codes:
 0 ok, 2 refused by safety, 1 failed.
@@ -57,8 +57,26 @@ emits `cua-observation-v2` (`elements` plus the raw `uia_nodes` tree). Both expo
 ## Window selectors
 
 `<sel>` = title substring | `title:Exact` | `process:notepad.exe` (`exe:`/`app:`) |
-`hwnd:<dec|0xhex>` | `pid:1234` | `class:Notepad`. Prefer `title:`/`process:` when
-titles collide, are localized or empty; visible → titled → largest avoids IME helpers.
+`hwnd:<dec|0xhex>` | `pid:1234` | `class:Notepad` | `handle:win-…`/`handle:app-…`.
+Prefer `title:`/`process:` when titles collide, are localized or empty; visible →
+titled → largest avoids IME helpers.
+
+## Persistent handles
+
+The CLI exits after one call, so reusable app/window objects live in the host:
+
+```bash
+cua app get --window "<sel>"     # app handle + main window handle
+cua app window --window "<sel>"  # one window handle
+cua app windows --app <app-handle>
+cua handles [--release <handle> | --clear]
+```
+
+Handles are opaque (`app-…`, `win-…`), bound to pid + process creation time (and
+hwnd for windows), and survive CLI calls until the host restarts or the process
+forks a new instance. Minting never activates, reads UIA, or takes the input
+lease. Pass one to any `--window` flag as `handle:win-…` or `handle:app-…`;
+unknown/stale handles fail with `HANDLE_UNKNOWN`/`HANDLE_STALE`.
 
 ## Golden loop
 

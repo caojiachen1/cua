@@ -688,6 +688,48 @@ def apps() -> list[dict]:
     return windows()
 
 
+def app_get(window: str | None = None, **kwargs: Any) -> dict:
+    """Mint/reuse an app handle; the host keeps it across CLI calls."""
+    started = time.perf_counter()
+    response = _host().call("app_get", window=str(window or ""), **kwargs)
+    _record(
+        "app_get",
+        {"app_handle": response.get("app_handle"), "window_handle": (response.get("main_window") or {}).get("window_handle")},
+        response,
+        started,
+    )
+    return response
+
+
+def app_window(window: str, **kwargs: Any) -> dict:
+    """Mint/reuse a window handle for one selector."""
+    started = time.perf_counter()
+    response = _host().call("app_window", window=str(window), **kwargs)
+    _record("app_window", {"window_handle": response.get("window_handle")}, response, started)
+    return response
+
+
+def app_windows(app_handle: str, **kwargs: Any) -> list[dict]:
+    """List current windows for an app handle."""
+    started = time.perf_counter()
+    response = _host().call("app_windows", app=str(app_handle), **kwargs)
+    _record("app_windows", {"app_handle": app_handle}, response, started)
+    return response.get("windows", [])
+
+
+def handles(release: str | None = None, clear: bool = False) -> dict:
+    """List, release, or clear persistent app/window handles."""
+    started = time.perf_counter()
+    if clear:
+        response = _host().call("handles", clear=True)
+    elif release:
+        response = _host().call("handles", release=str(release))
+    else:
+        response = _host().call("handles")
+    _record("handles", {"count": len(response.get("handles", []))}, response, started)
+    return response
+
+
 def foreground() -> dict:
     started = time.perf_counter()
     response = _host().call("foreground")
