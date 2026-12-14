@@ -869,7 +869,7 @@ pub fn cmd_key(keys: &str, window: Option<String>, confirm: bool) -> Result<i32>
                 format!("typed {n} printable units for key '{keys}' into '{title}' via message-level input"),
             ));
         }
-        crate::input::post_key(target, &combo)?;
+        crate::input::post_key(target, &combo, false)?;
         Ok(("ok".into(), format!("pressed {keys} via message-level input into '{}' (note: shortcuts reading real key state need foreground mode)", title)))
     })
 }

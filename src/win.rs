@@ -580,7 +580,31 @@ fn resolve_window_plain(sel: &str) -> Result<HWND> {
             .filter(|w| !w.desktop_area && w.title.to_lowercase().contains(&norm))
             .collect();
     }
+    if cands.is_empty() {
+        // Second chance on a normalised title: a dirty Notepad adds `*`, and
+        // shells pad titles with runs of spaces. A caller that copies a title
+        // from a screenshot should not have to reproduce either.
+        let folded = fold_title(sel);
+        if !folded.is_empty() {
+            cands = list_windows(true)
+                .into_iter()
+                .filter(|w| {
+                    !w.desktop_area
+                        && !w.title.is_empty()
+                        && fold_title(&w.title).contains(&folded)
+                })
+                .collect();
+        }
+    }
     pick(cands, sel)
+}
+
+/// Case/space/`*`-insensitive form used for the fallback title match.
+fn fold_title(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_whitespace() && *c != '*')
+        .flat_map(|c| c.to_lowercase())
+        .collect()
 }
 
 fn pick(mut cands: Vec<WinInfo>, sel: &str) -> Result<HWND> {
@@ -588,7 +612,20 @@ fn pick(mut cands: Vec<WinInfo>, sel: &str) -> Result<HWND> {
     // handle to capture/UIA just because it still appears in the snapshot.
     cands.retain(|w| unsafe { IsWindow(HWND(w.hwnd as *mut _)).as_bool() });
     if cands.is_empty() {
-        bail!("no window matching '{sel}'");
+        // Name what is actually open: "no window matching" with no context sent
+        // one session chasing a title that had simply been retyped.
+        let mut open: Vec<String> = list_windows(true)
+            .into_iter()
+            .filter(|w| w.visible && !w.desktop_area && !w.title.is_empty())
+            .map(|w| w.title)
+            .collect();
+        open.sort();
+        open.dedup();
+        let preview = open.iter().take(6).cloned().collect::<Vec<_>>().join(" | ");
+        if preview.is_empty() {
+            bail!("no window matching '{sel}' (no visible top-level windows)");
+        }
+        bail!("no window matching '{sel}'; open windows: {preview}");
     }
     // Ranking: not minimized > foreground > visible > biggest area > longest title.
     // Without the area term, helper windows ('CiceroUIWndFrame', IME frames, tooltips)

@@ -1000,7 +1000,7 @@ impl Host {
         let background = request.get("background").and_then(Value::as_bool).unwrap_or(false);
         if background {
             let hwnd = self.target_hwnd(request)?;
-            crate::input::post_key(crate::win::root_window(hwnd), &combo)?;
+            crate::input::post_key(crate::win::root_window(hwnd), &combo, false)?;
             Ok(json!({"ok": true, "action": "key", "detail": format!("sent {keys} via background")}))
         } else {
             let hwnd = self.target_hwnd(request)?;

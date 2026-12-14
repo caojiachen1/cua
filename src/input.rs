@@ -3,7 +3,7 @@ use anyhow::{anyhow, bail, Result};
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, MapVirtualKeyW, SendInput, VkKeyScanW, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+    GetAsyncKeyState, MapVirtualKeyW, SendInput, ToUnicodeEx, VkKeyScanW, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
     KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
     MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
     MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
@@ -560,6 +560,49 @@ pub struct KeyCombo {
     pub text: Option<String>,    // intended printable text (IME-safe injection)
 }
 
+/// The character a chord produces under the active keyboard layout, with the
+/// chord's own modifiers applied.
+///
+/// `named_vk` only knows the *unshifted* character, so `shift+1` carried `1`
+/// and `shift+c` relied on an ASCII-uppercase patch. Asking the layout keeps
+/// `!`, `?`, `:`, and non-Latin layouts honest.
+fn layout_char(vk: u16, scan: u16, modifiers: &[u16]) -> Option<char> {
+    let mut state = [0u8; 256];
+    for m in modifiers {
+        if (*m as usize) < state.len() {
+            state[*m as usize] = 0x80; // high bit = key held
+        }
+    }
+    let mut buf = [0u16; 8];
+    let n = unsafe {
+        ToUnicodeEx(
+            vk as u32,
+            scan as u32,
+            &state,
+            &mut buf,
+            0,
+            windows::Win32::UI::Input::KeyboardAndMouse::HKL::default(),
+        )
+    };
+    // n > 1 is a surrogate pair or a composed string; n < 0 is a dead key,
+    // which has no text of its own.
+    if n == 1 {
+        char::from_u32(buf[0] as u32)
+    } else {
+        None
+    }
+}
+
+impl KeyCombo {
+    /// The text this chord types, after applying its own modifiers. `None` for
+    /// keys that produce no character (arrows, F-keys, Esc).
+    pub fn typed_text(&self) -> Option<char> {
+        let base = self.ch?;
+        let scan = self.key.1.unwrap_or(0);
+        layout_char(self.key.0, scan, &self.modifiers).or_else(|| char::from_u32(base as u32))
+    }
+}
+
 /// Always-Confirm level: alt+f4 closes windows regardless of
 /// modifier/key order or spacing, so it is matched on the parsed combo.
 pub fn is_alt_f4(combo: &KeyCombo) -> bool {
@@ -584,7 +627,16 @@ pub fn parse_combo(spec: &str) -> Result<KeyCombo> {
         }
     }
     let user_shift = vms.contains(&(VK_SHIFT.0 as u16));
-    let (vk, needs_shift, ch) = named_vk(last).ok_or_else(|| anyhow!("unknown key '{last}'"))?;
+    let (vk, needs_shift, ch) = named_vk(last).ok_or_else(|| {
+        if last.chars().count() > 1 {
+            anyhow!(
+                "unknown key '{last}': `--keys` takes one key name per token, not text; \
+                 use `do type --text` for characters, or `do key --keys <one key>` for a keystroke"
+            )
+        } else {
+            anyhow!("unknown key '{last}'")
+        }
+    })?;
     if needs_shift && !user_shift {
         vms.push(VK_SHIFT.0 as u16);
     }
@@ -875,35 +927,41 @@ pub fn post_hover(top: HWND, x: i32, y: i32) -> Result<()> {
     post(target, WM_MOUSEMOVE, 0, lp, "WM_MOUSEMOVE")
 }
 
-pub fn post_key(target: HWND, combo: &KeyCombo) -> Result<()> {
+pub fn post_key(target: HWND, combo: &KeyCombo, raw: bool) -> Result<()> {
     let (vk, scan) = (combo.key.0, combo.key.1.unwrap_or(0));
     let ext = if is_extended_vk(vk) { 1usize } else { 0 };
     let lp_down = (1usize) | ((scan as usize) << 16) | (ext << 24);
     let lp_up = lp_down | (1 << 30) | (1 << 31);
+    // Shortcuts (ctrl/alt held) are gestures; everything printable is text.
+    let has_command_mod = combo
+        .modifiers
+        .iter()
+        .any(|m| *m == VK_CONTROL.0 as u16 || *m == VK_MENU.0 as u16);
+    // A printable chord is delivered as one WM_CHAR and nothing else. Posting
+    // the key-down beside it made the target synthesize a second character from
+    // the real keyboard state (shift is not physically held for a posted
+    // message), so `--keys shift+c --background` typed "Cc" and `shift+1` typed
+    // "11". WM_CHAR alone is what `post_type` already does, and it inserts once.
+    if !has_command_mod && !raw {
+        if let Some(c) = combo.typed_text() {
+            let mut buf = [0u16; 2];
+            let mut n = 0usize;
+            for unit in c.encode_utf16(&mut buf) {
+                post(target, WM_CHAR, *unit as usize, 0, "WM_CHAR for key")?;
+                n += 1;
+            }
+            if n > 0 {
+                return Ok(());
+            }
+        }
+    }
     for m in &combo.modifiers {
         let s = unsafe { MapVirtualKeyW(*m as u32, MAPVK_VK_TO_VSC) } as usize;
         post(target, WM_KEYDOWN, *m as usize, (1 | (s << 16)) as isize, "modifier keydown")?;
     }
     post(target, WM_KEYDOWN, vk as usize, lp_down as isize, "keydown")?;
-    // printable input: also send WM_CHAR so edit-like controls receive it.
-    // Skip when ctrl/alt are held: those are shortcuts, not text.
-    let has_command_mod = combo
-        .modifiers
-        .iter()
-        .any(|m| *m == VK_CONTROL.0 as u16 || *m == VK_MENU.0 as u16);
-    if !has_command_mod {
-        if let Some(mut ch) = combo.ch {
-            if combo.modifiers.contains(&(VK_SHIFT.0 as u16)) {
-                if let Some(c) = char::from_u32(ch as u32) {
-                    let up = c.to_ascii_uppercase();
-                    if up.is_ascii_alphabetic() {
-                        ch = up as u16;
-                    }
-                }
-            }
-            post(target, WM_CHAR, ch as usize, lp_down as isize, "WM_CHAR for key")?;
-        }
-    }
+    // --raw means "a keycode, not text": no WM_CHAR, so a target that reads
+    // event.keycode sees the key without a character being inserted.
     post(target, WM_KEYUP, vk as usize, lp_up as isize, "keyup")?;
     for m in combo.modifiers.iter().rev() {
         let s = unsafe { MapVirtualKeyW(*m as u32, MAPVK_VK_TO_VSC) } as usize;

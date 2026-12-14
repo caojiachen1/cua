@@ -101,6 +101,17 @@ pub struct Hit {
     /// the same box in screen coordinates (window origin + per-axis scale)
     pub rect: [i32; 4],
     pub center: [i32; 2],
+    /// true when the line only matched after folding whitespace away, i.e. the
+    /// query was written without the spaces OCR inserts between CJK glyphs
+    pub whitespace_folded: bool,
+}
+
+/// OCR splits CJK runs into one glyph per word, which puts a space between
+/// every character (`和 Codex 一 起 工 作`). A caller typing the text it sees on
+/// screen — `继续`, `工作`, `复刻` — therefore never matched. Both sides are
+/// folded onto a whitespace-free form for a second pass.
+fn fold_ws(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace()).flat_map(|c| c.to_lowercase()).collect()
 }
 
 /// Locate `query` inside a window by OCR. Returns every line whose text
@@ -137,44 +148,62 @@ pub fn locate_text(
             (r[3] as f64 * sy).round() as i32,
         ]
     };
-    let mut hits = Vec::new();
-    for line in out["lines"].as_array().cloned().unwrap_or_default() {
-        let text = line["text"].as_str().unwrap_or_default().to_string();
-        if !text.to_lowercase().contains(&needle) {
-            continue;
-        }
-        let words = line["words"].as_array().cloned().unwrap_or_default();
-        let union = words.iter().fold(None::<[i32; 4]>, |acc, w| {
-            let r: Vec<i32> = w["rect"]
-                .as_array()
-                .map(|a| a.iter().filter_map(|v| v.as_i64()).map(|v| v as i32).collect())
-                .unwrap_or_default();
-            if r.len() != 4 {
-                return acc;
+    let lines = out["lines"].as_array().cloned().unwrap_or_default();
+    let folded_needle = fold_ws(&needle);
+    let collect = |folded: bool| -> Vec<Hit> {
+        let mut hits = Vec::new();
+        for line in &lines {
+            let text = line["text"].as_str().unwrap_or_default().to_string();
+            let matched = if folded {
+                !folded_needle.is_empty() && fold_ws(&text).contains(&folded_needle)
+            } else {
+                text.to_lowercase().contains(&needle)
+            };
+            if !matched {
+                continue;
             }
-            let cur = [r[0], r[1], r[2], r[3]];
-            Some(match acc {
-                None => cur,
-                Some(a) => {
-                    let x = a[0].min(cur[0]);
-                    let y = a[1].min(cur[1]);
-                    let r = (a[0] + a[2]).max(cur[0] + cur[2]);
-                    let b = (a[1] + a[3]).max(cur[1] + cur[3]);
-                    [x, y, r - x, b - y]
+            let words = line["words"].as_array().cloned().unwrap_or_default();
+            let union = words.iter().fold(None::<[i32; 4]>, |acc, w| {
+                let r: Vec<i32> = w["rect"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|v| v.as_i64()).map(|v| v as i32).collect())
+                    .unwrap_or_default();
+                if r.len() != 4 {
+                    return acc;
                 }
-            })
-        });
-        let Some(image_rect) = union else { continue };
-        let rect = to_screen(image_rect);
-        hits.push(Hit {
-            text,
-            image_rect,
-            center: [rect[0] + rect[2] / 2, rect[1] + rect[3] / 2],
-            rect,
-        });
-        if hits.len() >= max_hits.max(1) {
-            break;
+                let cur = [r[0], r[1], r[2], r[3]];
+                Some(match acc {
+                    None => cur,
+                    Some(a) => {
+                        let x = a[0].min(cur[0]);
+                        let y = a[1].min(cur[1]);
+                        let r = (a[0] + a[2]).max(cur[0] + cur[2]);
+                        let b = (a[1] + a[3]).max(cur[1] + cur[3]);
+                        [x, y, r - x, b - y]
+                    }
+                })
+            });
+            let Some(image_rect) = union else { continue };
+            let rect = to_screen(image_rect);
+            hits.push(Hit {
+                text,
+                image_rect,
+                center: [rect[0] + rect[2] / 2, rect[1] + rect[3] / 2],
+                rect,
+                whitespace_folded: folded,
+            });
+            if hits.len() >= max_hits.max(1) {
+                break;
+            }
         }
+        hits
+    };
+    // Exact first: a query that includes OCR's own spacing stays precise. The
+    // whitespace-free pass is a fallback, not a looser default, so `Codex
+    // control` does not start matching `Codexcontrol`.
+    let mut hits = collect(false);
+    if hits.is_empty() {
+        hits = collect(true);
     }
     Ok((hits, frame))
 }

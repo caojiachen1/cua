@@ -175,6 +175,15 @@ cua do type --window "<sel>" --text "继续" --verify-effect
 cua do key  --window "<sel>" --keys backspace --verify-effect
 ```
 
+`--keys` takes one key name per token (`a`, `shift+a`, `ctrl+shift+t`), not text — `--keys abc`
+is rejected with a hint pointing at `do type`. A bare printable key is delivered as text, which
+an engine that reads `event.keycode` (Unity, Godot, most games) never sees; add `--raw` to send
+the keycode instead, front or background:
+
+```bash
+cua do key --window "<game>" --keys l --raw --verify-effect
+```
+
 `--verify-effect` captures the client area before and after the action and reports
 `effect: verified | suspected_noop` plus `changed_px` and the changed `region` (screen
 pixels). `verified` means pixels moved — not that the app accepted the input; a window

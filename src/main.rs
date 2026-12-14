@@ -1055,6 +1055,8 @@ enum Cmd {
         confirm: bool,
         #[arg(long, help = "deliver via window messages instead of real input (no focus change)")]
         background: bool,
+        #[arg(long, help = "send a bare printable key as a physical keystroke instead of text (for targets that read keycode, e.g. games)")]
+        raw: bool,
         #[arg(long)]
         record: Option<String>,
         #[arg(long)]
@@ -2675,8 +2677,8 @@ fn dispatch(cmd: Cmd) -> i32 {
             Cmd::Type { text, window, index, interval_ms, background, replace, submit, paste, verify, no_clipboard_restore, record, sandbox } => {
                 cmd_type(&text, window, index, interval_ms, background, replace, submit, paste, verify, no_clipboard_restore, record, sandbox)
             }
-            Cmd::Key { keys, window, confirm, background, record, sandbox } => {
-                cmd_key(&keys, window, confirm, background, record, sandbox)
+            Cmd::Key { keys, window, confirm, background, raw, record, sandbox } => {
+                cmd_key(&keys, window, confirm, background, raw, record, sandbox)
             }
             Cmd::Scroll { dx, dy, x, y, window, shot_id, background, record, sandbox } => {
                 cmd_scroll(dx, dy, x, y, window, shot_id, background, record, sandbox)
@@ -4393,8 +4395,12 @@ fn cmd_find_text(
             "rect": h.rect,
             "center": h.center,
             "image_rect": h.image_rect,
+            "whitespace_folded": h.whitespace_folded,
         })).collect::<Vec<_>>(),
     });
+    if hits.iter().any(|h| h.whitespace_folded) {
+        v["match"] = json!("whitespace-insensitive");
+    }
     let Some(hit) = hits.get(nth) else {
         if hits.is_empty() {
             v["hint"] = json!("no on-screen text matches the query; widen it, or capture with `cua shot` and look first");
@@ -6144,6 +6150,7 @@ fn cmd_key(
     window: Option<String>,
     confirm: bool,
     background: bool,
+    raw: bool,
     record: Option<String>,
     sandbox: bool,
 ) -> Result<i32> {
@@ -6154,6 +6161,10 @@ fn cmd_key(
     let argv = record_argv(&record);
     let combo = input::parse_combo(keys)?;
     let keys = keys.to_string();
+    // Bare printable keys are text by default (an active IME would otherwise
+    // swallow the letter). --raw keeps them as keycode gestures for targets
+    // that read event.keycode instead of characters.
+    let text = if raw { None } else { combo.text.clone() };
     let mode = InputMode::from_background(background);
     guarded_action_req(
         ActionRequest::new("key", argv, &record, mode)
@@ -6178,18 +6189,20 @@ fn cmd_key(
             if mode.is_background() {
                 let root = win::root_window(t.hwnd);
                 let target = input::find_input_target(root);
-                if let Some(text) = &combo.text {
+                if let Some(text) = &text {
                     let n = input::post_type(target, text)?;
                     return Ok((
                         format!("typed {n} printable units for key '{keys}' via message-level input (background)"),
                         None,
                     ));
                 }
-                input::post_key(target, &combo)?;
-                return Ok((
-                    format!("pressed {keys} via message-level input (background; shortcuts reading raw key state need foreground)"),
-                    None,
-                ));
+                input::post_key(target, &combo, raw)?;
+                let detail = if raw {
+                    format!("pressed {keys} as a keycode via message-level input (background; raw, no WM_CHAR, shortcuts reading raw key state need foreground)")
+                } else {
+                    format!("pressed {keys} via message-level input (background; shortcuts reading raw key state need foreground)")
+                };
+                return Ok((detail, None));
             }
             if window.is_some() {
                 require_foreground(t.hwnd)?;
@@ -6197,15 +6210,20 @@ fn cmd_key(
             if !win::is_foreground(t.hwnd) {
                 bail!("focus moved away from the target before sending keys; nothing was typed — re-focus it or use --background");
             }
-            if let Some(text) = &combo.text {
+            if let Some(text) = &text {
                 input::type_text(text)?;
                 return Ok((
-                    format!("typed printable key '{keys}' as text (IME-safe; use ctrl/alt combos for shortcuts)"),
+                    format!("typed printable key '{keys}' as text (IME-safe; use --raw for a keycode, or ctrl/alt combos for shortcuts)"),
                     None,
                 ));
             }
             input::press_combo(&combo)?;
-            Ok((format!("pressed {keys}"), None))
+            let detail = if raw && combo.ch.is_some() {
+                format!("pressed '{keys}' as a physical key (raw; keycode delivered, no text inserted)")
+            } else {
+                format!("pressed {keys}")
+            };
+            Ok((detail, None))
         },
     )
 }
