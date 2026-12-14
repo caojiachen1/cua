@@ -40,6 +40,7 @@ pub const COMMANDS: &[Cmd] = &[
     Cmd { name: "perception", group: "see", about: "PaddleOCR, icon detection, captions, lookup" },
     Cmd { name: "grounding", group: "see", about: "Resolve a text query to element indices and points" },
     Cmd { name: "find", group: "see", about: "Filtered elements, one compact line each" },
+    Cmd { name: "find-text", group: "see", about: "OCR text search on screen, optionally clicking it" },
     Cmd { name: "advise", group: "see", about: "Classify a window and print how to drive it" },
     Cmd { name: "element-at", group: "see", about: "UIA element at a screen coordinate (passive)" },
     Cmd { name: "cursor", group: "see", about: "Pointer position and the window under it" },
@@ -576,7 +577,7 @@ mod tests {
 
     #[test]
     fn registry_is_complete_and_grouped() {
-        assert_eq!(COMMANDS.len(), 92);
+        assert_eq!(COMMANDS.len(), 93);
         let mut seen = std::collections::HashSet::new();
         for c in COMMANDS {
             assert!(seen.insert(c.name), "duplicate command {}", c.name);
@@ -642,7 +643,7 @@ mod tests {
 
     #[test]
     fn registry_matches_every_clap_subcommand() {
-        // `Cli::command()` builds the whole 92-command clap tree and needs more
+        // `Cli::command()` builds the whole 93-command clap tree and needs more
         // than the default test-thread stack. Keep the check in a dedicated
         // thread instead of requiring RUST_MIN_STACK for the suite.
         std::thread::Builder::new()

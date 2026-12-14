@@ -157,12 +157,63 @@ apps that ignore `WM_SETTEXT`. `type --index` works in both modes: background po
 `MODAL_BLOCKED`; retarget the popup hwnd. UIA walks are deadline-bounded by
 `CUA_UIA_READ_TIMEOUT_MS` (default 20000, `0` disables) and fail with `UIA_READ_TIMEOUT`.
 
+### find-text: OCR as the address space
+
+```
+cua find-text --window <sel> --query "..." [--nth N] [--click] [--double]
+```
+
+For targets whose content exposes no UIA text (Chromium/Electron answer `find` with one
+`Document` node). The command OCRs the window, matches the query case-insensitively against
+recognized lines, and returns `hits` with `text`, `rect` (screen coordinates), `center`,
+`image_rect` (capture pixels) plus `matched`, `frame`, `state_id` and `coordinateSpace:"screen"`.
+Boxes are already scaled: `screen_x = window.x + image_x * window.w / frame.w`. `--click`
+mints an observation and clicks the chosen hit's center, so a coordinate action costs one
+OCR pass instead of a screenshot round trip plus guessed pixels. Exit is 2 when nothing
+matches or `--nth` is out of range; both print a `hint`.
+
+### shot TTL
+
+Coordinate actions accept either an exact `--shot-id` or an observation younger than
+`CUA_SHOT_TTL_MS` (default 10000, `0` restores one-shot-only, capped at 60000). The
+refusal names the age and the TTL. `--consume-shot` still works; it now keeps the
+observation's timestamp, so a consumed capture remains usable inside the TTL instead of
+expiring the second it is used. Window scope and geometry checks run on both paths.
+
+### Effect verification
+
+```
+cua do type|key|click ... --verify-effect        # or CUA_VERIFY_EFFECT=1
+```
+
+Captures the client area before dispatch and after `CUA_EFFECT_SETTLE_MS` (default 120,
+capped 500), diffs pixel by pixel, and reports `effect: verified | suspected_noop | unverifiable`
+with `changed_px`, `changed_ratio`, the changed `region` (screen pixels) and `source`.
+Threshold is `max(64 px, area/50000)`, above a blinking caret. `ok` + `verified` maps to
+`outcome:"confirmed"`; `ok` + `suspected_noop` maps to `outcome:"suspected_noop"`.
+
+### Driver environment
+
+`--no-activity` (every command) or `CUA_ACTIVITY=0` disables the desktop input observer.
+It is not an input switch — only the quiet-window measurement. Detached helpers (activity
+serve, resident host) are spawned by `spawn::detached`, which builds the command line and
+calls `CreateProcessW` with `bInheritHandles = FALSE`: a helper that inherited the driver's
+stdout pipe would keep it open for the session and turn a 100 ms command into a driver-side
+hang. `std::process::Command` cannot express that (it always passes TRUE), which is why the
+spawn does not go through it.
+
 ## Action receipts and stable errors
 
 Mutating commands print `cua-action-receipt-v1` with `status`, `dispatched`,
 `verification`, `outcome`, optional `state_id`, `code`, `suggestion`,
 `foregroundChanged` (the desktop foreground window changed during dispatch) and
-action-specific extras. `--brief` trims audit fields. Common codes:
+action-specific extras. Every receipt also carries `policy` (`mode`,
+`deny_processes_enforced`), and a pre-dispatch `consent` block with `enforced`,
+`decision` (`allow|deny|unenforced`) and `recorded_decision`; under `shadow` the decision is
+`unenforced`, which is a statement about enforcement, not about the app. `--brief` trims
+audit fields. `outcome` is `confirmed` only with evidence (`verification: passed` or
+`effect: verified`); `ok` without evidence is `unverifiable`, and `--verify-effect` turns it
+into `verified` or `suspected_noop`. Common codes:
 `APP_SINGLETON_RISK`, `ACTION_FAILED`, `stale_revision`, `ambiguous_locator`,
 `WINDOW_MINIMIZED`, `CHILD_SESSION_DISABLED`, `HOST_UNREACHABLE`,
 `MODAL_BLOCKED` (target disabled by a modal; the receipt carries `modal_hwnd`),

@@ -29,6 +29,7 @@ mod idempotency;
 mod inspector;
 mod control_tip;
 mod doctor;
+mod effect;
 mod capture;
 mod capture_helper;
 mod capture_wgc;
@@ -58,6 +59,7 @@ mod selfupdate;
 mod session;
 mod shot_index;
 mod skills;
+mod spawn;
 mod startapps;
 mod stream;
 mod surface;
@@ -248,6 +250,16 @@ struct Cli {
     /// Act-time target guard: off | shadow (count only) | guard (refuse) | on (guard + pixel check)
     #[arg(long, global = true, value_name = "MODE")]
     guard: Option<String>,
+    /// Do not start or query the desktop input observer. A driver that cannot
+    /// afford the helper (or wants a strictly self-contained process) sets this
+    /// instead of exporting CUA_ACTIVITY=0.
+    #[arg(long, global = true)]
+    no_activity: bool,
+    /// After a dispatched input, capture the target window again and report
+    /// `effect: verified | suspected_noop` from the pixel difference. Costs one
+    /// extra capture per action; off by default.
+    #[arg(long, global = true)]
+    verify_effect: bool,
 }
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug)]
@@ -881,6 +893,30 @@ enum Cmd {
         limit: usize,
         #[arg(long, default_value_t = 24)]
         depth: usize,
+    },
+    /// Locate text on screen by OCR and optionally click its center.
+    ///
+    /// The fallback for targets that expose no UIA text: Chromium/Electron
+    /// windows answer `find` with a single Document node, but the label the
+    /// agent wants to target ("和 Codex 一起工作") is on screen and OCR can name
+    /// it. Publishing the hit's rect means the follow-up click needs no
+    /// hardcoded pixels.
+    FindText {
+        #[arg(long)]
+        window: String,
+        /// case-insensitive substring of the on-screen text
+        #[arg(long)]
+        query: String,
+        /// which match to use when several lines contain the query (0-based)
+        #[arg(long, default_value_t = 0)]
+        nth: usize,
+        /// click the match's center after resolving it
+        #[arg(long)]
+        click: bool,
+        #[arg(long)]
+        double: bool,
+        #[arg(long)]
+        record: Option<String>,
     },
     /// Classify a window and print the plan for driving it
     Advise {
@@ -2123,6 +2159,12 @@ fn main() {
             }
             let cli = Cli::parse_from(&raw);
             util::apply_brief_flag(cli.brief);
+            if cli.no_activity {
+                util::apply_no_activity();
+            }
+            if cli.verify_effect {
+                util::set_verify_effect(true);
+            }
             if cli_host::should_proxy(&cli.cmd) {
                 if let Some(code) = cli_host::forward(&raw) {
                     return code;
@@ -2169,6 +2211,12 @@ pub(crate) fn run_cli_argv(argv: &[String]) -> i32 {
         }
     };
     util::apply_brief_flag(cli.brief);
+    if cli.no_activity {
+        util::apply_no_activity();
+    }
+    if cli.verify_effect {
+        util::set_verify_effect(true);
+    }
     if let Some(id) = &cli.observation_id {
         util::set_observation_override(id);
     }
@@ -2216,7 +2264,7 @@ fn dispatch(cmd: Cmd) -> i32 {
     let r: Result<i32> = (|| {
         let head_cfg = util::load_config();
         if head_cfg.full_mode {
-            eprintln!("warning: cua full mode is active — the application deny list is NOT enforced");
+            util::warn_full_mode_once();
         }
         match cmd {
             Cmd::Locator { op } => match op {
@@ -2588,6 +2636,9 @@ fn dispatch(cmd: Cmd) -> i32 {
             Cmd::Find { window, name, role, aid, class, text, interactive, all, offscreen, limit, depth } => {
                 cmd_find(&window, name, role, aid, class, text, interactive, all, offscreen, limit, depth)
             }
+            Cmd::FindText { window, query, nth, click, double, record } => {
+                cmd_find_text(&window, &query, nth, click, double, record)
+            }
             Cmd::Advise { window } => cmd_advise(&window),
             Cmd::ElementAt { x, y } => cmd_element_at(x, y),
             Cmd::Cursor => cmd_cursor(),
@@ -2878,18 +2929,39 @@ fn require_shot_id(cfg: &SafetyConfig, shot_id: &Option<String>, target: &Target
 }
 
 /// Freshness half of the screenshotId guard (no target window needed).
+///
+/// Two ways to be fresh:
+///   * an exact match with the id of the last observation, or
+///   * an observation younger than the TTL (`CUA_SHOT_TTL_MS`, 10 s default).
+/// The second path is what lets an agent take a capture once and then run a
+/// short click/type/key sequence against it, instead of paying a capture round
+/// trip before every pointer action. The window-scope and geometry checks still
+/// run, so a moved window or a different target still refuses.
 pub fn check_shot_fresh(shot_id: Option<&str>) -> Result<(), String> {
-    let last = util::load_last_state()
-        .ok_or_else(|| "coordinate action refused: no fresh observation — run 'cua state'/'cua shot' first".to_string())?;
+    let last = util::load_last_state().ok_or_else(|| {
+        "coordinate action refused: no fresh observation — run 'cua state'/'cua shot' first"
+            .to_string()
+    })?;
     let expected = last["state_id"].as_str().unwrap_or("");
     let got = shot_id.unwrap_or("");
-    if got != expected || expected.is_empty() {
-        return Err(format!(
-            "coordinate action refused: stale or missing shot_id (got '{}', expected fresh id from last observation)",
-            got
-        ));
+    if !expected.is_empty() && got == expected {
+        return Ok(());
     }
-    Ok(())
+    let ttl = util::shot_ttl_ms();
+    let age = util::last_state_age_ms().unwrap_or(u64::MAX);
+    if ttl > 0 && age <= ttl {
+        return Ok(());
+    }
+    Err(format!(
+        "coordinate action refused: stale or missing shot_id (got '{}', expected fresh id from last observation; the last observation is {} ms old, TTL is {} ms)",
+        got,
+        if age == u64::MAX {
+            "unknown".to_string()
+        } else {
+            age.to_string()
+        },
+        ttl
+    ))
 }
 
 /// Freshness guard, scoped to the observation's window: a fresh screen
@@ -3210,9 +3282,34 @@ where
                     refusal = Some(r);
                     (tj, outcome)
                 } else {
+                    // Optional post-action evidence: baseline capture right
+                    // before dispatch, diff right after. Taken here so it sits
+                    // inside the same lease and target as the action.
+                    let effect_probe = if util::verify_effect() {
+                        Some(effect::begin(t.hwnd))
+                    } else {
+                        None
+                    };
                     match f(&t) {
                         Ok(result) => {
-                            let r = result.into();
+                            let mut r: ActionReport = result.into();
+                            if let Some(probe) = effect_probe {
+                                match probe {
+                                    Ok(p) => {
+                                        let v = p.finish();
+                                        if r.effect.is_none() {
+                                            r.effect = v["effect"].as_str().map(str::to_string);
+                                        }
+                                        r.extra.insert("effect".into(), v);
+                                    }
+                                    Err(reason) => {
+                                        r.extra.insert(
+                                            "effect".into(),
+                                            json!({"effect": "unverifiable", "reason": reason}),
+                                        );
+                                    }
+                                }
+                            }
                             let outcome = ActionOutcome {
                                 status: if r.failed {
                                     action::OutcomeStatus::Failed
@@ -3406,6 +3503,7 @@ fn classify_outcome(r: &Receipt) -> &'static str {
         ("ok", "passed") => "confirmed",
         ("ok", "failed") => "partial",
         ("ok", _) if r.effect.as_deref() == Some("verified") => "confirmed",
+        ("ok", _) if r.effect.as_deref() == Some("suspected_noop") => "suspected_noop",
         ("ok", _) if !r.dispatched => "suspected_noop",
         ("ok", _) => "unverifiable",
         (_, _) if r.dispatched => "partial",
@@ -4261,8 +4359,90 @@ fn cmd_find(
     Ok(0)
 }
 
-/// Owned popups as printed by state/advise, plus the modal blocker when the
-/// target itself is disabled.
+/// `cua find-text`: name a spot on screen instead of guessing its pixels.
+///
+/// The chain this serves: a Chromium/Electron window exposes one Document node,
+/// so `find`/`state` cannot reach the composer, but its placeholder or label is
+/// rendered text. OCR reads it, this command publishes the box in screen
+/// coordinates and mints an observation id, and `--click` delivers the click at
+/// the box's center. The caller never hardcodes a coordinate.
+fn cmd_find_text(
+    sel: &str,
+    query: &str,
+    nth: usize,
+    click: bool,
+    double: bool,
+    record: Option<String>,
+) -> Result<i32> {
+    let t = resolve_target(sel)?;
+    let cfg = util::load_config();
+    safety_gate(&cfg, &t).map_err(|r| anyhow!(r))?;
+    let (hits, frame) = ocr::locate_text(t.hwnd, query, 8)?;
+    let state_id = util::new_state_id();
+    util::save_last_state_ex(&state_id, t.info.hwnd, "", Some(t.info.rect), Some(frame));
+    let mut v = json!({
+        "schema": "cua-find-text-v1",
+        "window": target_json(&t),
+        "query": query,
+        "matched": hits.len(),
+        "frame": {"width": frame[0], "height": frame[1]},
+        "coordinateSpace": "screen",
+        "state_id": state_id,
+        "hits": hits.iter().map(|h| json!({
+            "text": h.text,
+            "rect": h.rect,
+            "center": h.center,
+            "image_rect": h.image_rect,
+        })).collect::<Vec<_>>(),
+    });
+    let Some(hit) = hits.get(nth) else {
+        if hits.is_empty() {
+            v["hint"] = json!("no on-screen text matches the query; widen it, or capture with `cua shot` and look first");
+            util::print_json(&v);
+            return Ok(2);
+        }
+        v["hint"] = json!(format!(
+            "--nth {} out of range: {} match(es) found",
+            nth,
+            hits.len()
+        ));
+        util::print_json(&v);
+        return Ok(2);
+    };
+    let (cx, cy) = (hit.center[0], hit.center[1]);
+    v["chosen"] = json!({
+        "nth": nth,
+        "text": hit.text,
+        "rect": hit.rect,
+        "center": hit.center,
+    });
+    if !click {
+        util::print_json(&v);
+        return Ok(0);
+    }
+    // Print the resolution before the action: the click emits its own receipt
+    // right after, and a caller that reads stdout line by line wants to know
+    // which box the receipt's coordinates came from.
+    v["click_at"] = json!({"x": cx, "y": cy, "double": double});
+    util::print_json(&v);
+    cmd_click(
+        Some(sel.to_string()),
+        None,
+        Some(cx),
+        Some(cy),
+        None,
+        None,
+        Some(state_id.clone()),
+        input::ClickBtn::Left,
+        double,
+        "auto",
+        false,
+        None,
+        false,
+        record,
+        false,
+    )
+}
 fn popup_report(hwnd: windows::Win32::Foundation::HWND) -> (Vec<Value>, Value) {
     let modal_hwnd = crate::win::blocking_modal(hwnd).map(|(h, _)| h.0 as isize);
     let popups: Vec<Value> = crate::win::owned_popups(hwnd)

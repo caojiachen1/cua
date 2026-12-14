@@ -92,6 +92,93 @@ pub fn recognize(width: u32, height: u32, rgba: &[u8]) -> Result<Value> {
     }))
 }
 
+/// One OCR match mapped back into screen coordinates.
+#[derive(Debug, Clone)]
+pub struct Hit {
+    pub text: String,
+    /// image pixels, as the OCR engine reported them
+    pub image_rect: [i32; 4],
+    /// the same box in screen coordinates (window origin + per-axis scale)
+    pub rect: [i32; 4],
+    pub center: [i32; 2],
+}
+
+/// Locate `query` inside a window by OCR. Returns every line whose text
+/// contains the query (case-insensitive), plus the frame size the boxes came
+/// from. This is the fallback for targets whose content exposes no UIA text:
+/// Chromium/Electron windows return one `Document` node and nothing addressable,
+/// but the text is on screen and OCR can name it.
+pub fn locate_text(
+    hwnd: windows::Win32::Foundation::HWND,
+    query: &str,
+    max_hits: usize,
+) -> Result<(Vec<Hit>, [u32; 2])> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        bail!("--query must not be empty");
+    }
+    let info = crate::win::snapshot_window(hwnd)
+        .ok_or_else(|| anyhow!("cannot snapshot the target window"))?;
+    let shot = crate::capture::shot_window(hwnd, false)?;
+    if !shot.rendered || shot.width == 0 || shot.height == 0 {
+        bail!("capture produced no content (minimized/DRM window)");
+    }
+    let frame = [shot.width, shot.height];
+    let out = recognize(shot.width, shot.height, &shot.rgba)?;
+    // The capture covers the whole window; one scale per axis handles a frame
+    // that was resized between snapshot and capture.
+    let sx = info.rect[2] as f64 / shot.width as f64;
+    let sy = info.rect[3] as f64 / shot.height as f64;
+    let to_screen = |r: [i32; 4]| -> [i32; 4] {
+        [
+            info.rect[0] + (r[0] as f64 * sx).round() as i32,
+            info.rect[1] + (r[1] as f64 * sy).round() as i32,
+            (r[2] as f64 * sx).round() as i32,
+            (r[3] as f64 * sy).round() as i32,
+        ]
+    };
+    let mut hits = Vec::new();
+    for line in out["lines"].as_array().cloned().unwrap_or_default() {
+        let text = line["text"].as_str().unwrap_or_default().to_string();
+        if !text.to_lowercase().contains(&needle) {
+            continue;
+        }
+        let words = line["words"].as_array().cloned().unwrap_or_default();
+        let union = words.iter().fold(None::<[i32; 4]>, |acc, w| {
+            let r: Vec<i32> = w["rect"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_i64()).map(|v| v as i32).collect())
+                .unwrap_or_default();
+            if r.len() != 4 {
+                return acc;
+            }
+            let cur = [r[0], r[1], r[2], r[3]];
+            Some(match acc {
+                None => cur,
+                Some(a) => {
+                    let x = a[0].min(cur[0]);
+                    let y = a[1].min(cur[1]);
+                    let r = (a[0] + a[2]).max(cur[0] + cur[2]);
+                    let b = (a[1] + a[3]).max(cur[1] + cur[3]);
+                    [x, y, r - x, b - y]
+                }
+            })
+        });
+        let Some(image_rect) = union else { continue };
+        let rect = to_screen(image_rect);
+        hits.push(Hit {
+            text,
+            image_rect,
+            center: [rect[0] + rect[2] / 2, rect[1] + rect[3] / 2],
+            rect,
+        });
+        if hits.len() >= max_hits.max(1) {
+            break;
+        }
+    }
+    Ok((hits, frame))
+}
+
 /// Apply the CLI line budget consistently to desktop and sandbox OCR output.
 pub fn limit_lines(mut out: Value, max_lines: usize) -> Value {
     let max = max_lines.clamp(1, 1000);

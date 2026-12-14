@@ -34,6 +34,55 @@ pub fn apply_brief_flag(flag: bool) {
     set_brief(flag || env_truthy("CUA_BRIEF"));
 }
 
+/// `--no-activity`: skip the desktop input observer for this process. The
+/// observer is a detached helper; a driver that cannot afford it (or wants a
+/// self-contained process) turns it off here instead of exporting the env var.
+pub fn apply_no_activity() {
+    std::env::set_var("CUA_ACTIVITY", "0");
+}
+
+static VERIFY_EFFECT: AtomicBool = AtomicBool::new(false);
+
+pub fn set_verify_effect(enabled: bool) {
+    VERIFY_EFFECT.store(enabled, Ordering::Relaxed);
+}
+
+pub fn verify_effect() -> bool {
+    VERIFY_EFFECT.load(Ordering::Relaxed) || env_truthy("CUA_VERIFY_EFFECT")
+}
+
+/// Milliseconds an action is allowed to settle before the effect probe reads
+/// the window back. Short on purpose: a slow read would make the receipt lag
+/// the action it describes. Capped so a bad env value cannot stall a command.
+pub fn effect_settle_ms() -> u64 {
+    std::env::var("CUA_EFFECT_SETTLE_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(120)
+        .clamp(0, 500)
+}
+
+/// The full-mode warning used to print on every invocation, which trained
+/// drivers to ignore stderr. Print it once per session instead; the receipt
+/// carries `policy` on every command, so the state stays visible without the
+/// repeated line.
+pub fn warn_full_mode_once() {
+    let p = ensure_data_dir()
+        .join("cache")
+        .join(scoped("full-mode-warned", "json"));
+    if p.exists() {
+        return;
+    }
+    eprintln!(
+        "warning: cua full mode is active — the application deny list is NOT enforced (prints once per session)"
+    );
+    let _ = std::fs::write(
+        p,
+        serde_json::to_vec(&serde_json::json!({"session": session(), "ts": now_iso()}))
+            .unwrap_or_default(),
+    );
+}
+
 pub fn brief_enabled() -> bool {
     BRIEF.load(Ordering::Relaxed) || env_truthy("CUA_BRIEF")
 }
@@ -380,6 +429,17 @@ pub fn finish_action(meta: &ActionMeta, mut r: Receipt, sig_after: Option<&str>)
 
 impl Receipt {
     pub fn new(cmd: &str) -> Self {
+        let full = load_config().full_mode;
+        let mut extra = serde_json::Map::new();
+        // One line that says what the run was actually allowed to do, instead
+        // of leaving a caller to infer enforcement from `safety_mode`.
+        extra.insert(
+            "policy".into(),
+            serde_json::json!({
+                "mode": if full { "full" } else { "standard" },
+                "deny_processes_enforced": !full,
+            }),
+        );
         Receipt {
             schema: RECEIPT_SCHEMA.to_string(),
             tool: "cua".into(),
@@ -403,12 +463,8 @@ impl Receipt {
             code: None,
             interrupted_by_user: false,
             suggestion: None,
-            safety_mode: Some(if load_config().full_mode {
-                "full".into()
-            } else {
-                "standard".into()
-            }),
-            extra: serde_json::Map::new(),
+            safety_mode: Some(if full { "full".into() } else { "standard".into() }),
+            extra,
         }
     }
     pub fn ok(mut self, target: serde_json::Value, detail: &str) -> Self {
@@ -500,7 +556,7 @@ pub fn save_last_state_ex(
     let p = ensure_data_dir()
         .join("cache")
         .join(scoped("last-state", "json"));
-    let mut v = serde_json::json!({"state_id": state_id, "hwnd": hwnd, "sig": tree_sig, "session": session(), "ts": now_iso()});
+    let mut v = serde_json::json!({"state_id": state_id, "hwnd": hwnd, "sig": tree_sig, "session": session(), "ts": now_iso(), "ts_ms": now_ms()});
     if let Some(g) = geom {
         v["geom"] = serde_json::json!(g);
     }
@@ -508,6 +564,15 @@ pub fn save_last_state_ex(
         v["frame"] = serde_json::json!(f);
     }
     let _ = std::fs::write(p, serde_json::to_vec(&v).unwrap_or_default());
+}
+
+/// Unix epoch milliseconds, used by the shot_id TTL. The ISO `ts` field stays
+/// for humans and older readers.
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 pub fn load_last_state() -> Option<serde_json::Value> {
@@ -519,14 +584,47 @@ pub fn load_last_state() -> Option<serde_json::Value> {
         .and_then(|b| serde_json::from_slice(&b).ok())
 }
 
+/// How old the last observation is, in milliseconds. Falls back to the state
+/// file's mtime for a state written by an older build that has no `ts_ms`.
+pub fn last_state_age_ms() -> Option<u64> {
+    let v = load_last_state()?;
+    if let Some(ms) = v["ts_ms"].as_u64() {
+        return Some(now_ms().saturating_sub(ms));
+    }
+    let p = ensure_data_dir()
+        .join("cache")
+        .join(scoped("last-state", "json"));
+    let mtime = std::fs::metadata(p).ok()?.modified().ok()?;
+    let at = mtime.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as u64;
+    Some(now_ms().saturating_sub(at))
+}
+
+/// How long a capture may still authorize coordinates for a second action.
+/// `CUA_SHOT_TTL_MS` overrides; 0 disables the grace window (one-shot capture).
+pub fn shot_ttl_ms() -> u64 {
+    std::env::var("CUA_SHOT_TTL_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(10_000)
+        .clamp(0, 60_000)
+}
+
 /// Invalidate the freshness token after a successful coordinate action. The
-/// window is kept so the next observation can still be scoped; only the
-/// state_id that authorizes coordinates is cleared.
+/// window, geometry and observation time are kept so the next action can still
+/// be scoped and can still fall inside the TTL; only the state_id that
+/// authorizes coordinates is cleared.
 pub fn consume_last_state() {
-    let hwnd = load_last_state()
-        .and_then(|v| v["hwnd"].as_i64())
-        .unwrap_or(0);
-    save_last_state("", hwnd as isize, "");
+    let mut v = load_last_state().unwrap_or(serde_json::Value::Null);
+    if !v.is_object() {
+        save_last_state("", 0, "");
+        return;
+    }
+    v["state_id"] = serde_json::json!("");
+    v["consumed"] = serde_json::json!(true);
+    let p = ensure_data_dir()
+        .join("cache")
+        .join(scoped("last-state", "json"));
+    let _ = std::fs::write(p, serde_json::to_vec(&v).unwrap_or_default());
 }
 
 pub fn save_elements(hwnd: isize, elements: &serde_json::Value) -> std::path::PathBuf {

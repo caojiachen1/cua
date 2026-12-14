@@ -196,18 +196,14 @@ fn spawn_helper() -> bool {
         Ok(p) => p,
         Err(_) => return false,
     };
-    use std::os::windows::process::CommandExt;
-    use std::process::{Command, Stdio};
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
-    Command::new(exe)
-        .arg("__activity-serve")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
-        .spawn()
-        .is_ok()
+    // This helper outlives the command that started it. A spawn that let it
+    // inherit the caller's stdout pipe would keep that pipe open for the rest
+    // of the session, so every `cua do ... | ...` in the driver would hang.
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("__activity-serve");
+    crate::spawn::detached(&mut cmd, CREATE_NO_WINDOW | DETACHED_PROCESS).is_ok()
 }
 
 // ---------------------------------------------------------------- server side

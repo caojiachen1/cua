@@ -97,7 +97,7 @@ fn receipt_schema() -> Value {
             "delivery": {"enum": ["auto", "background", "foreground"]},
             "actual_delivery": {"enum": ["background", "foreground", "a11y"]},
             "route": {"enum": ["uia_pixel", "uia", "pen", "post_message", "send_input", "none"]},
-            "effect": {"enum": ["verified", "unverifiable"]},
+            "effect": {"enum": ["verified", "suspected_noop", "unverifiable"]},
             "outcome": {"enum": ["confirmed", "partial", "unverifiable", "suspected_noop", "refused"]},
             "code": {"type": "string"},
             "suggestion": {"type": "string"},

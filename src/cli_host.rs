@@ -19,11 +19,12 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::AsRawHandle;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+use crate::spawn;
 
 const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
 const PIPE_TYPE_BYTE: u32 = 0x0000_0000;
@@ -565,15 +566,13 @@ fn serve(pipe: Option<String>, token: Option<String>) -> Result<i32> {
     Ok(if stopping { 0 } else { 1 })
 }
 
-fn spawn_serve(exe: &Path, flags: u32) -> Result<std::process::Child> {
-    Command::new(exe)
-        .args(["daemon", "serve"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(flags)
-        .spawn()
-        .context("spawn resident CLI host")
+fn spawn_serve(exe: &Path, flags: u32) -> Result<u32> {
+    // The resident host serves the whole session; if it inherited the caller's
+    // stdout pipe the caller would never see EOF. `spawn::detached` clears the
+    // inherit bit for the duration of the spawn.
+    let mut cmd = Command::new(exe);
+    cmd.args(["daemon", "serve"]);
+    spawn::detached(&mut cmd, flags).context("spawn resident CLI host")
 }
 
 fn start() -> Result<i32> {
@@ -590,11 +589,10 @@ fn start() -> Result<i32> {
         clear_info_owned_by(info.pid);
     }
     let exe = std::env::current_exe()?;
-    let child = match spawn_serve(&exe, CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB) {
-        Ok(child) => child,
+    let _pid = match spawn_serve(&exe, CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB) {
+        Ok(pid) => pid,
         Err(_) => spawn_serve(&exe, CREATE_NO_WINDOW)?,
     };
-    let _ = child.id();
     for _ in 0..40 {
         std::thread::sleep(Duration::from_millis(50));
         if let Some(info) = read_info() {

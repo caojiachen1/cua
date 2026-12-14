@@ -140,10 +140,20 @@ pub struct Check {
 
 impl Check {
     pub fn to_json(&self) -> serde_json::Value {
+        let enforced = self.mode == Mode::Enforce;
+        // `unenforced` is the honest word for shadow: the store recorded a
+        // decision, but nothing checks it. Reporting `unknown` for that
+        // conflated "no record" with "not enforced".
+        let decision = match (enforced, self.decision) {
+            (false, "unknown") => "unenforced",
+            _ => self.decision,
+        };
         serde_json::json!({
             "app": self.id,
             "label": self.label,
-            "decision": self.decision,
+            "decision": decision,
+            "recorded_decision": self.decision,
+            "enforced": enforced,
             "mode": self.mode.as_str(),
         })
     }

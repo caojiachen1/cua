@@ -38,7 +38,7 @@ Nine groups; the flat legacy spellings still work:
 | `sys` | health, policy, settings, skill/MCP, schema |
 | `help` | `cua help <cmd>` for flags; `cua help --json` for all names |
 
-Table lists common verbs; `cua help <group>` lists its verbs, `cua help --all` all 92.
+Table lists common verbs; `cua help <group>` lists its verbs, `cua help --all` all 93.
 
 For agents add `--brief` (`CUA_BRIEF=1`): compact JSON, decision fields kept. Exit codes:
 0 ok, 2 refused by safety, 1 failed.
@@ -88,8 +88,11 @@ cua see state --window "Notepad"                     # refresh
 
 - `--index N` always refers to the latest `state` for that window. On "re-observe",
   run `state` again — never retry the same index.
-- Coordinate actions (`--x/--y`, drag, scroll, rectangle fallback) need a fresh
-  `--shot-id <state_id>` from the same observation. Observing A then clicking B is refused.
+- Coordinate actions (`--x/--y`, drag, scroll, rectangle fallback) need an observation:
+  either the exact `--shot-id <state_id>` or an observation younger than the shot TTL
+  (`CUA_SHOT_TTL_MS`, default 10 s). One capture therefore covers a short click/type
+  sequence; older than the TTL is refused with the age in the detail. Observing A then
+  clicking B is still refused.
 - `click --index` prefers Invoke > Toggle > SelectionItem > Legacy; right/double always
   use real coordinate events.
 - Background input (`--background`) uses window messages: no focus change, but raw-key
@@ -148,6 +151,60 @@ needs inline bytes.
 `capabilities` is now the machine-readable feature gate: `permissions`, `appLevelAccessibility`,
 `systemInput`, `keyboardScopes`, `methods`, `coordinateSpace`, `browser`, plus the existing
 per-capability status/remedy list. Check it before assuming a verb exists on this build.
+
+## When the app exposes nothing addressable
+
+Chromium/Electron windows answer `see state` with one `Document` node: no `Edit`, no
+`set-value`, no readback. The text is still on screen, so use OCR as the address space.
+
+```bash
+cua see find-text --window "<sel>" --query "Search"            # OCR hits: text + rect + center
+cua see find-text --window "<sel>" --query "Search" --nth 1 --click
+cua see ocr --window "<sel>" --max-lines 80                    # the whole text layer
+```
+
+`find-text` publishes screen rects (with the capture scale folded in) and a `state_id`, so
+a follow-up `click` is authorized without another capture. Several hits are normal —
+`--nth` picks one, and `matched` tells you how many there were. Never hardcode a
+coordinate you can name.
+
+Input into such a window has no readback, so ask for the evidence:
+
+```bash
+cua do type --window "<sel>" --text "继续" --verify-effect
+cua do key  --window "<sel>" --keys backspace --verify-effect
+```
+
+`--verify-effect` captures the client area before and after the action and reports
+`effect: verified | suspected_noop` plus `changed_px` and the changed `region` (screen
+pixels). `verified` means pixels moved — not that the app accepted the input; a window
+that animates on its own can verify a no-op. `suspected_noop` with `changed_px` under
+~64 is the interesting case: the key was delivered and nothing changed, so do not retry
+blind — observe again and decide. `outcome` follows the same evidence: `confirmed`,
+`suspected_noop`, `unverifiable`.
+
+## Driver hygiene (read this before scripting a loop)
+
+These are the mistakes that cost the most time in a real session:
+
+- **Never pipe a `do` command.** PowerShell waits for stdout EOF, and a detached helper
+  that inherited the pipe used to hold it open for the session's lifetime. The spawn path
+  no longer leaks handles, but the rule still pays: use `cmd /c "... > out.txt"`,
+  `Start-Process -Wait -NoNewWindow`, or read the receipt from a file. Piping `see`
+  output is fine.
+- **Read `cua help <verb>` before the first mutating call of an unfamiliar verb.** It
+  lists what is required (`--shot-id`, `--index`, `--confirm`); guessing costs a refusal
+  and a round trip.
+- **Attribute a failure only when both steps have receipts.** A missing receipt means the
+  command never reached the app — not that the app ignored the key.
+- **Check focus before adding a click.** If the target already has focus, `key` alone
+  can do the work; an extra coordinate click only adds a failure mode (and can land on a
+  window in front of the target).
+- **`status: ok` means dispatched, not done.** Read `outcome`, and when it is
+  `unverifiable`, verify with `--verify-effect`, a `state`/`text` read, or a screenshot —
+  not with hope.
+- **`--no-activity`** (or `CUA_ACTIVITY=0`) keeps the input observer out of the picture
+  when a driver wants a strictly self-contained process.
 
 ## Acts and windows
 
@@ -260,6 +317,7 @@ time out; `notifications/cancelled` kills the child. Install or verify with
 ## Discipline
 
 - a11y first: index > set-value > paste/key > coordinates.
-- Re-observe after every action; never reuse an old screenshot, index or `shot_id`.
-- Disambiguate with `grounding`; do not trial-click candidates.
+- Re-observe after an action that changed the tree; a `shot_id` stays usable only inside
+  the TTL window (10 s) and only for the same window and geometry.
+- Disambiguate with `grounding` or `find-text`; do not trial-click candidates.
 - Desktop, clipboard and focus are shared: prefer background/a11y; warn when focus changes.

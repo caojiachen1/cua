@@ -21,6 +21,7 @@ pub mod guard;
 pub mod input;
 pub mod lease;
 pub mod perception;
+pub mod spawn;
 pub mod stream;
 pub mod traj;
 pub mod uia;
