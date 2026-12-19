@@ -16,11 +16,11 @@
 // corpse 清理。evaluate/upload_file 的 frame 参数走本文件导出的 evaluateInFrame /
 // uploadFileInFrame；同进程 frame 一律不进本模块（返回 null 让调用方维持原路径）。
 
-import { err, CDP_CMD_TIMEOUT_MS } from './config.js';
+import { err, CDP_CMD_TIMEOUT_MS, clampEvalTimeout, EVAL_CDP_GRACE_MS } from './config.js';
 import { cdp, flattenFrameTree } from './cdp.js';
 import { listExtFrames } from './snapshot.js';
 import { refs } from './refs.js';
-import { redact, truncate } from './redact.js';
+import { formatEvaluateResult } from './redact.js';
 import { audit } from './audit.js';
 
 const OOP_MAX_ENTRIES = 8;
@@ -245,7 +245,7 @@ class OopifHub {
   }
 
   /** 独立 promise 队列（镜像 cdp.send 的序列化纪律，但按 frame 一条队列）。 */
-  send(tabId, frameId, method, params) {
+  send(tabId, frameId, method, params, opts) {
     const key = this.key(tabId, frameId);
     let q = this.queues.get(key);
     if (!q) {
@@ -254,7 +254,7 @@ class OopifHub {
     }
     const run = async () => {
       const entry = await this.ensure(tabId, frameId);
-      return this._send(entry, method, params);
+      return this._send(entry, method, params, opts);
     };
     const next = q.tail.then(run, run);
     q.tail = next.catch(() => {});
@@ -264,18 +264,20 @@ class OopifHub {
   /** 经页面会话隧道向 OOPIF 发一条 CDP 命令：Target.sendMessageToTarget
    *  载荷 {id, method, params}，结果从 Target.receivedMessageFromTarget 事件
    *  分拣回来（模块尾的事件钩子按 pendingById 对号）。 */
-  async _send(entry, method, params) {
+  async _send(entry, method, params, opts) {
     this._beginWork();
     const key = this.key(entry.tabId, entry.frameId);
     const id = ++this._cmdSeq;
+    const timeoutMs =
+      Number.isFinite(opts?.timeoutMs) && opts.timeoutMs > 0 ? Math.trunc(opts.timeoutMs) : CDP_CMD_TIMEOUT_MS;
     const p = new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingById.delete(id);
         // corpse 清理（镜像 cdp.js fix21）：不拆隧道的话，残留子会话会污染
         // 下一次 attachToTarget
         this._drop(key, { tunnel: true });
-        reject(err('CDP_TIMEOUT', `${method}: OOPIF target ${CDP_CMD_TIMEOUT_MS / 1000}s 无响应（隧道已拆）`));
-      }, CDP_CMD_TIMEOUT_MS);
+        reject(err('CDP_TIMEOUT', `${method}: OOPIF target ${timeoutMs / 1000}s 无响应（隧道已拆）`));
+      }, timeoutMs);
       this.pendingById.set(id, { resolve, reject, timer, key });
     });
     try {
@@ -422,6 +424,8 @@ export async function evaluateInFrame(tabId, p) {
   if (!pick) return null; // 主 frame → 原路径
   const world = p.world === 'isolated' ? 'isolated' : 'main';
   const expression = String(p.expression || '');
+  const timeoutMs = clampEvalTimeout(p.timeout_ms);
+  const cdpTimeout = timeoutMs + EVAL_CDP_GRACE_MS;
   let value;
   if (await isOopif(tabId, pick.frameId)) {
     await oopif.ensure(tabId, pick.frameId);
@@ -440,12 +444,19 @@ export async function evaluateInFrame(tabId, p) {
         throw err('NO_FRAME_CONTEXT', 'OOPIF target 拒绝创建 isolated world — 本次未执行任何代码');
       }
     }
-    const r = await oopif.send(tabId, pick.frameId, 'Runtime.evaluate', {
-      expression,
-      awaitPromise: true,
-      returnByValue: true,
-      ...(contextId ? { contextId } : {}),
-    });
+    const r = await oopif.send(
+      tabId,
+      pick.frameId,
+      'Runtime.evaluate',
+      {
+        expression,
+        awaitPromise: true,
+        returnByValue: true,
+        timeout: timeoutMs,
+        ...(contextId ? { contextId } : {}),
+      },
+      { timeoutMs: cdpTimeout },
+    );
     if (r?.exceptionDetails) {
       throw err('EVAL_ERROR', r.exceptionDetails.exception?.description || r.exceptionDetails.text);
     }
@@ -461,20 +472,25 @@ export async function evaluateInFrame(tabId, p) {
     if (w?.executionContextId == null) {
       throw err('NO_FRAME_CONTEXT', '浏览器拒绝创建 isolated world — 本次未执行任何代码');
     }
-    const r = await cdp.send(tabId, 'Runtime.evaluate', {
-      expression,
-      awaitPromise: true,
-      returnByValue: true,
-      contextId: w.executionContextId,
-    });
+    const r = await cdp.send(
+      tabId,
+      'Runtime.evaluate',
+      {
+        expression,
+        awaitPromise: true,
+        returnByValue: true,
+        timeout: timeoutMs,
+        contextId: w.executionContextId,
+      },
+      { timeoutMs: cdpTimeout },
+    );
     if (r?.exceptionDetails) {
       throw err('EVAL_ERROR', r.exceptionDetails.exception?.description || r.exceptionDetails.text);
     }
     value = r?.result?.value;
   }
   audit.log({ action: 'evaluate', tabId, world, frame_id: pick.frameId });
-  const out = typeof value === 'string' ? truncate(value, 60000) : redact(value);
-  return { value: out, frame_id: pick.frameId, oopif: true };
+  return { ...formatEvaluateResult(value, p.max_chars), frame_id: pick.frameId, oopif: true };
 }
 
 /** upload_file 的 frame 支持。目标 frame：显式 p.frame 优先，否则从 ref 自己的

@@ -11,7 +11,7 @@ import { bridge } from './bridge-ctl.js';
 import { audit } from './audit.js';
 import { requestDaemon } from './ws-client.js';
 import { redact, redactUrl, truncate } from './redact.js';
-import { err } from './config.js';
+import { err, EVAL_CDP_GRACE_MS } from './config.js';
 import { cursorEmit } from './cursor.js';
 
 export const DANGEROUS_LABEL =
@@ -484,7 +484,11 @@ export function modifierBits(list = []) {
   return (Array.isArray(list) ? list : [list]).reduce((acc, m) => acc + (MOD_BITS[String(m).toLowerCase()] || 0), 0);
 }
 
-export async function evalJs(tabId, expression, { world = 'main', awaitPromise = true, returnByValue = true } = {}) {
+export async function evalJs(
+  tabId,
+  expression,
+  { world = 'main', awaitPromise = true, returnByValue = true, timeoutMs } = {},
+) {
   if (world !== 'main' && world !== 'isolated') {
     throw err('BAD_PARAMS', `world must be "main" or "isolated" (got ${JSON.stringify(String(world))})`);
   }
@@ -510,12 +514,20 @@ export async function evalJs(tabId, expression, { world = 'main', awaitPromise =
       throw err('NO_FRAME_CONTEXT', 'the browser refused to create an isolated world — nothing was executed');
     }
   }
-  const r = await cdp.send(tabId, 'Runtime.evaluate', {
-    expression,
-    awaitPromise,
-    returnByValue,
-    ...(contextId ? { contextId } : {}),
-  });
+  const evalBudget =
+    Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.trunc(timeoutMs) : null;
+  const r = await cdp.send(
+    tabId,
+    'Runtime.evaluate',
+    {
+      expression,
+      awaitPromise,
+      returnByValue,
+      ...(evalBudget ? { timeout: evalBudget } : {}),
+      ...(contextId ? { contextId } : {}),
+    },
+    evalBudget ? { timeoutMs: evalBudget + EVAL_CDP_GRACE_MS } : undefined,
+  );
   if (r.exceptionDetails) {
     throw err('EVAL_ERROR', r.exceptionDetails.exception?.description || r.exceptionDetails.text);
   }

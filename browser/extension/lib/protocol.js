@@ -48,6 +48,24 @@ async function gateForSite(name, params) {
   await ensureSite(url, { tabId, reason: name });
 }
 
+/** Resolve the dispatcher deadline for one tool call. Tools with a
+ *  `timeoutParam` spec opt into a per-call `timeout_ms` budget (clamped, plus a
+ *  fixed grace); every other tool keeps its static meta.timeoutMs/default. */
+export function resolveToolTimeout(meta, params = {}) {
+  const spec = meta?.timeoutParam;
+  if (spec) {
+    const raw = params?.[spec.param || 'timeout_ms'];
+    const n = Number(raw);
+    if (raw != null && raw !== '' && Number.isFinite(n) && n > 0) {
+      const min = spec.min ?? 1_000;
+      const max = spec.max ?? 300_000;
+      const grace = spec.graceMs ?? 0;
+      return Math.min(Math.max(Math.trunc(n), min), max) + grace;
+    }
+  }
+  return meta?.timeoutMs || DEFAULT_TOOL_TIMEOUT_MS;
+}
+
 export class Dispatcher {
   constructor() {
     this.tools = new Map(); // name → { meta, fn(params, ctx) }
@@ -129,7 +147,7 @@ export class Dispatcher {
 
     const ac = new AbortController();
     this.pending.set(msg.id, ac);
-    const timeoutMs = entry.meta.timeoutMs || DEFAULT_TOOL_TIMEOUT_MS;
+    const timeoutMs = resolveToolTimeout(entry.meta, msg.params || {});
     const t0 = Date.now();
     try {
       // Per-host consent gate (browser implementation). A denial is a normal tool error,

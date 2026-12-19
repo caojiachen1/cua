@@ -51,6 +51,9 @@ Flags: `--browser <slot>`, `--out <file>` (screenshot/PDF), `--timeout <ms>`. To
 `extension_dir`; overrides are `CUA_BROWSER_EXTENSION_DIR` and `CUA_DATA_DIR`. Calls have a hard
 deadline (`CUA_BROWSER_TIMEOUT_MS`, config `browser_timeout_ms`, default 120 s, clamped 1 s–30
 min); a timeout returns a `failed` receipt with `timed_out: true` and never kills the user's browser.
+This `--timeout` is only the outer CLI deadline; tool-level budgets still apply inside it — for
+example `evaluate {timeout_ms}` (default 60 s, max 300 s; its tool deadline adds 10 s) needs
+`--timeout` above `timeout_ms + 10 s` for long runs.
 
 ## Preflight
 
@@ -102,6 +105,16 @@ cua browser site.policy.remove '{"host":"example.com","confirm":true}'
 - `sandbox.eval` is read-only (`throwOnSideEffect`): use it for ad-hoc extraction instead of
   `evaluate`; a write fails as `SIDE_EFFECT_DENIED`. `extract.schema` maps a small
   `{type:"array",items:{selector,properties}}` schema onto list extraction.
+- `evaluate {expression, world?, confirm?, tab_id?, frame?, max_chars?, timeout_ms?}`:
+  string results are redacted too (JSON text is parsed and structurally redacted; token shapes
+  such as `sk-…`, `Bearer …`, JWTs, and sensitive header/cookie assignments are masked) and
+  capped at `max_chars` (default 60000, max 500000). Over the cap it returns
+  `{value, truncated:true, total_chars, returned_chars, max_chars, hint}` with a raw prefix and
+  no marker appended — raise `max_chars` or return less; do not parse truncated JSON.
+  `timeout_ms` (default 60000, max 300000) is the evaluation budget: the tool deadline adds
+  10 s, the CDP command deadline adds 5 s, and CLI `--timeout` is a separate outer deadline.
+  It is one blocking call with no progress/streaming events; keep in-page loops inside
+  `timeout_ms`.
 - `session.start {"group":"auto"|"always"|"never"}`: `auto` groups only CUA-created tabs,
   `always` keeps the legacy single group, `never` leaves the user's groups alone.
 
@@ -140,8 +153,9 @@ session.start → tab.create {url} → snapshot → act on @eN refs → verify
 6. Finish with `session.stop`. Unmarked agent-created tabs close; `deliverable`/`handoff`
    tabs marked via `tab.mark` survive in a 📌 CUA group.
 
-Every page tool accepts `"tab_id":N`. Omitting it uses "the most recent tab"; because one
-active session is shared by every agent driving this browser, pass `tab_id` explicitly
+Every page tool accepts `"tab_id":N`. Omitting it uses the session's default tab (`lastTabId`);
+`tab.select` updates that default, and `tab.create`/`tab.claim` set it to the new tab. Because
+one active session is shared by every agent driving this browser, pass `tab_id` explicitly
 unless you are sure you are the only writer.
 
 ## Reading efficiently
@@ -460,11 +474,14 @@ Hard limits, no bypass at any level:
   `locator.*` works across frames.
 - **Cross-site (OOPIF)**: the page-level debugger cannot reach them; most node ops refuse
   `FRAME_UNSUPPORTED`. Two real exceptions ride the frame's own CDP target
-  (`Target.setAutoAttach` + per-target tunnel, LRU ≤8, 30 s idle detach, 45 s command
-  timeout): `evaluate {frame}` and `upload_file {frame}` — `frame` is a `frames.list` frameId
+  (`Target.setAutoAttach` + per-target tunnel, LRU ≤8, 30 s idle detach, 45 s default command
+  timeout — `evaluate {timeout_ms}` raises its command deadline to `timeout_ms + 5 s`):
+  `evaluate {frame}` and `upload_file {frame}` — `frame` is a `frames.list` frameId
   or url/name matcher. `evaluate` keeps its MAIN-world confirm gate inside an OOPIF; a
   same-process subframe is isolated-world only (MAIN-world subframe evaluation is refused —
-  no truthful channel). `upload_file` uses that target's DOM + `DOM.setFileInputFiles`.
+  no truthful channel). `evaluate {frame}` applies the same redaction, `max_chars`, and
+  truncation metadata as the top-frame path. `upload_file` uses that target's DOM +
+  `DOM.setFileInputFiles`.
   Several targets matching a URL → `OOP_TARGET_AMBIGUOUS`, never guess. `frames.list` rows
   carry `oopif:true`; `frames.probe` reports an `oopif_frames` truth table. Trusted coordinate
   input into an OOPIF is refused before any event.

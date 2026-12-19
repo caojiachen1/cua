@@ -229,8 +229,10 @@ class CdpHub {
     for (const tabId of [...this.sessions.keys()]) await this.detach(tabId);
   }
 
-  /** Serialized per-tab command execution (cross-tab concurrency allowed). */
-  send(tabId, method, params) {
+  /** Serialized per-tab command execution (cross-tab concurrency allowed).
+   *  `opts.timeoutMs` overrides the default 45 s command deadline for callers
+   *  that own a longer explicit execution budget (evaluate timeout_ms). */
+  send(tabId, method, params, opts) {
     let q = this.queues.get(tabId);
     if (!q) {
       q = { tail: Promise.resolve() };
@@ -238,7 +240,7 @@ class CdpHub {
     }
     const run = async () => {
       await this.ensure(tabId);
-      return this._send(tabId, method, params);
+      return this._send(tabId, method, params, opts);
     };
     const next = q.tail.then(run, run);
     q.tail = next.catch(() => {});
@@ -254,12 +256,13 @@ class CdpHub {
     }
   }
 
-  async _send(tabId, method, params) {
+  async _send(tabId, method, params, opts) {
     this._beginWork();
     try {
       const result = await cdpDeadline(
         chrome.debugger.sendCommand({ tabId }, method, params || {}),
         method,
+        opts?.timeoutMs,
       );
       return result;
     } catch (e) {
@@ -464,11 +467,13 @@ export function flattenFrameTree(getFrameTreeResult) {
 }
 
 /** Reject if the renderer never answers; the underlying chrome.debugger
- *  promise may settle later and is swallowed (outer promise already settled). */function cdpDeadline(promise, method) {
+ *  promise may settle later and is swallowed (outer promise already settled). */
+function cdpDeadline(promise, method, timeoutMs = CDP_CMD_TIMEOUT_MS) {
+  const ms = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.trunc(timeoutMs) : CDP_CMD_TIMEOUT_MS;
   return new Promise((resolve, reject) => {
     const t = setTimeout(
-      () => reject(err('CDP_TIMEOUT', `${method} got no reply in ${CDP_CMD_TIMEOUT_MS / 1000}s (renderer hung or blocked)`)),
-      CDP_CMD_TIMEOUT_MS,
+      () => reject(err('CDP_TIMEOUT', `${method} got no reply in ${ms / 1000}s (renderer hung or blocked)`)),
+      ms,
     );
     promise.then(
       (v) => { clearTimeout(t); resolve(v); },

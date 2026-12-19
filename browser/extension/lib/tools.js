@@ -11,7 +11,7 @@ import { stripLeadingScheme } from './cdp.js';
 import { shield, withPass, withHiddenShield, sleep, dropPasses } from './shield-ctl.js';
 import { bridge } from './bridge-ctl.js';
 import { audit } from './audit.js';
-import { redact, redactUrl, truncate } from './redact.js';
+import { redact, redactUrl, truncate, formatEvaluateResult } from './redact.js';
 import * as human from './human.js';
 import {
   err,
@@ -19,6 +19,11 @@ import {
   DEFAULT_TOOL_TIMEOUT_MS,
   SCREENSHOT_TOOL_TIMEOUT_MS,
   TRACE_TOOL_TIMEOUT_MS,
+  EVAL_DEFAULT_TIMEOUT_MS,
+  EVAL_MIN_TIMEOUT_MS,
+  EVAL_MAX_TIMEOUT_MS,
+  EVAL_TOOL_GRACE_MS,
+  clampEvalTimeout,
   STORAGE_KEYS,
 } from './config.js';
 import {
@@ -746,15 +751,23 @@ export function registerTools(dispatcher) {
     return { closed: tabId };
   });
 
-  R('tab.select', { category: 'tabs', description: 'Bring a session tab to front (activates the tab and focuses its window). Only needed for visibility-dependent work — CSS hover menus, live screencast of animations, lazy-load-dependent extraction; everything else runs on background tabs. HONEST LIMIT (fix19, measured LIVE-RESULTS-7): activating the tab and focusing its window does NOT make an OCCLUDED window visible — if another window covers the Edge/Chrome window, document.visibilityState stays "hidden" after tab.select and trusted pointer/key input is still refused with INPUT_NOT_DELIVERED. The return says which case you are in (visibility_state / visible). Only the user bringing the window to the front changes it.' }, async (p) => {
+  R('tab.select', { category: 'tabs', description: 'Bring a session tab to front (activates the tab and focuses its window) and make it the session\'s default target for page tools called without tab_id. Only needed for visibility-dependent work — CSS hover menus, live screencast of animations, lazy-load-dependent extraction; everything else runs on background tabs. HONEST LIMIT (fix19, measured LIVE-RESULTS-7): activating the tab and focusing its window does NOT make an OCCLUDED window visible — if another window covers the Edge/Chrome window, document.visibilityState stays "hidden" after tab.select and trusted pointer/key input is still refused with INPUT_NOT_DELIVERED. The return says which case you are in (visibility_state / visible). Only the user bringing the window to the front changes it.' }, async (p) => {
     const tabId = p.tab_id ?? targetTab(p);
     if (!sessions.owns(tabId)) throw err('TAB_NOT_OWNED', 'claim the tab first');
+    if (sessions.isPaused()) {
+      throw err('SESSION_PAUSED', 'the user took over this session (停止代理) — no tool may drive it until they resume control; report this instead of retrying');
+    }
     invalidateVisibilityCache(tabId); // fix19: select may have changed the answer — re-read, never reuse
     await chrome.tabs.update(tabId, { active: true });
     try {
       const tab = await chrome.tabs.get(tabId);
       if (tab.windowId) await chrome.windows.update(tab.windowId, { focused: true });
     } catch {}
+    const s = sessions.active();
+    if (s) {
+      s.lastTabId = tabId;
+      await sessions.touch();
+    }
     const { state } = await tabVisibility(tabId, 0, { noCache: true });
     return {
       selected: tabId,
@@ -1569,12 +1582,13 @@ export function registerTools(dispatcher) {
     return { matches, source: 'dom' };
   });
 
-  R('evaluate', { category: 'sensing', sensitive: true, risk: 'raw_cdp', description: 'Run JS in the page. world: main|isolated. Last expression value returned (redacted, truncated). MAIN-world runs require confirm:true. frame: 目标 frame（frames.list 的 frameId，或 url/name 匹配串）— out-of-process iframe（OOPIF）走该 frame 自己的 CDP target 会话求值（MAIN world 默认，world:"isolated" 也支持）；同进程子 frame 仅支持 world:"isolated"（MAIN world 子帧求值没有诚实通道，会如实拒绝）。' }, async (p) => {
+  R('evaluate', { category: 'sensing', sensitive: true, risk: 'raw_cdp', timeoutMs: EVAL_DEFAULT_TIMEOUT_MS + EVAL_TOOL_GRACE_MS, timeoutParam: { param: 'timeout_ms', min: EVAL_MIN_TIMEOUT_MS, max: EVAL_MAX_TIMEOUT_MS, graceMs: EVAL_TOOL_GRACE_MS }, description: 'Run JS in the page. world: main|isolated. Last expression value returned. Result shaping: string results are ALWAYS redacted (JSON text is parsed and structurally redacted; token shapes such as sk-…, Bearer …, and JWTs are masked in place) and capped at max_chars (default 60000, max 500000). When over the cap the reply is {value, truncated:true, total_chars, returned_chars, max_chars, hint}; value is a raw prefix with NO marker appended — raise max_chars or return a smaller summary, and do not parse truncated JSON. Non-string values are deep-redacted. timeout_ms (default 60000, max 300000) is the evaluation budget; the tool deadline adds a 10s grace and the CDP command gets a 5s grace; the CLI --timeout outer deadline is separate and must exceed timeout_ms for long runs. One blocking call with no streaming or progress events, so keep in-page loops inside timeout_ms. Default target: tab_id if given, otherwise the session default tab (lastTabId, which tab.select updates). MAIN-world runs require confirm:true. frame: 目标 frame（frames.list 的 frameId，或 url/name 匹配串）— out-of-process iframe（OOPIF）走该 frame 自己的 CDP target 会话求值（MAIN world 默认，world:"isolated" 也支持）；同进程子 frame 仅支持 world:"isolated"（MAIN world 子帧求值没有诚实通道，会如实拒绝）。' }, async (p) => {
     const tabId = targetTab(p);
     if (!p.expression) throw err('BAD_PARAMS', 'expression required');
     if ((p.world || 'main') === 'main' && p.confirm !== true) {
       throw err('NEEDS_CONFIRM', 'MAIN-world evaluation is powerful; retry with confirm:true once you have decided this is necessary');
     }
+    const timeoutMs = clampEvalTimeout(p.timeout_ms);
     // frame 参数在 confirm 闸之后分流（OOPIF MAIN world 求值同样要过 confirm）。
     // null = 主 frame/同进程 frame 不走 OOPIF 通道 —— 必须落回原路径，不能把
     // null 泄漏成工具结果（e2e/browser2 实测：frame:0 曾直接返回裸 null）。
@@ -1583,15 +1597,12 @@ export function registerTools(dispatcher) {
       if (oo !== null) return oo;
     }
     await cdp.ensure(tabId);
-    const v = await evalJs(tabId, p.expression, { world: p.world || 'main' });
+    const v = await evalJs(tabId, p.expression, { world: p.world || 'main', timeoutMs });
     audit.log({ action: 'evaluate', tabId, world: p.world || 'main' });
-    let out;
-    if (typeof v === 'string') out = truncate(v, 60000);
-    else out = redact(v);
-    return { value: out };
+    return formatEvaluateResult(v, p.max_chars);
   });
 
-  R('sandbox.eval', { category: 'sensing', description: 'Read-only JS sandbox: run an expression in an isolated world with CDP throwOnSideEffect. Any DOM/network/storage write makes the call fail with SIDE_EFFECT_DENIED instead of mutating the page. No confirm:true is needed because the browser enforces read-only. Use this for ad-hoc structured extraction; use evaluate (MAIN world) only when you really need page-privileged code.' }, async (p = {}) => {
+  R('sandbox.eval', { category: 'sensing', description: 'Read-only JS sandbox: run an expression in an isolated world with CDP throwOnSideEffect. Any DOM/network/storage write makes the call fail with SIDE_EFFECT_DENIED instead of mutating the page. No confirm:true is needed because the browser enforces read-only. Result is redacted and capped at max_chars (default 60000, max 500000) with the same truncation metadata as evaluate. Use this for ad-hoc structured extraction; use evaluate (MAIN world) only when you really need page-privileged code.' }, async (p = {}) => {
     const tabId = targetTab(p);
     if (!p.expression) throw err('BAD_PARAMS', 'expression required');
     await cdp.ensure(tabId);
@@ -1615,8 +1626,7 @@ export function registerTools(dispatcher) {
       throw err('EVAL_ERROR', detail.slice(0, 400));
     }
     audit.log({ action: 'sandbox.eval', tabId, bytes: String(p.expression).length });
-    const v = r.result?.value;
-    return { value: typeof v === 'string' ? truncate(v, 60000) : redact(v) };
+    return formatEvaluateResult(r.result?.value, p.max_chars);
   });
 
   R('wait_for', { category: 'sensing', description: 'Wait for a condition: text_present|text_gone|element_visible|element_hidden|url_contains|url_matches|navigation|network_idle|timeout (ms). Honors agent cancel. A page read that FAILED is never treated as a satisfied condition — WAIT_TIMEOUT then names the last read error.' }, async (p, ctx) => {
