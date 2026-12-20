@@ -182,7 +182,8 @@ pub fn ensure_agent(session_id: u32, data_dir: &Path) -> Result<String> {
             )
         };
         let _ = root.DeleteTask(&name);
-        if hr < 0 {
+        // winsafe's raw slot returns HRESULT as u32: failure is the sign bit.
+        if hr & 0x8000_0000 != 0 {
             tracing::warn!(session_id, attempt, hr = format!("0x{:08X}", hr as u32), "RunEx failed");
             std::thread::sleep(std::time::Duration::from_secs(1));
             continue;

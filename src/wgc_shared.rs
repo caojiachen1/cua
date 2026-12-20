@@ -496,14 +496,23 @@ fn printwindow_frame(hwnd: HWND, width: u32, height: u32, dst: *mut u8, stride: 
     Ok(())
 }
 
-/// Stops the duplication helpers when the publisher returns for any reason —
-/// an error used to leave the capture thread polling DXGI for the life of the
-/// process, because only `stop()` ever set the flag.
-struct StopOnDrop(Arc<AtomicBool>);
+/// Stops and joins the duplication capture thread when its publisher returns
+/// for any reason — an error used to leave the thread polling DXGI for the life
+/// of the process, because only `stop()` ever set the flag it watched. It has
+/// to be a flag of its own: the publisher's `stop` also gates the WGC and
+/// PrintWindow rungs the caller falls back to, and setting it here retired
+/// every one of them.
+struct CaptureThread {
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
 
-impl Drop for StopOnDrop {
+impl Drop for CaptureThread {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -517,7 +526,6 @@ fn run_duplication(
     stop: Arc<AtomicBool>,
     _fps: u32,
 ) -> Result<()> {
-    let _stop_on_drop = StopOnDrop(stop.clone());
     wgc_debug(&format!(
         "desktop duplication enter hwnd={} {width}x{height}",
         hwnd.0 as isize
@@ -525,7 +533,8 @@ fn run_duplication(
     let latest = Arc::new(Mutex::new(Vec::<u8>::with_capacity(frame_bytes)));
     let dirty = Arc::new(AtomicBool::new(false));
     let alive = Arc::new(AtomicBool::new(true));
-    let capture_stop = stop.clone();
+    let capture_stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = capture_stop.clone();
     let capture_latest = latest.clone();
     let capture_dirty = dirty.clone();
     let capture_alive = alive.clone();
@@ -533,7 +542,7 @@ fn run_duplication(
     let capture = thread::spawn(move || {
         let hwnd = HWND(hwnd_raw as *mut c_void);
         let mut frame = vec![0u8; frame_bytes];
-        while !capture_stop.load(Ordering::Acquire) {
+        while !thread_stop.load(Ordering::Acquire) {
             let origin = window_metrics(hwnd)
                 .map(|(_, _, x, y)| (x, y))
                 .unwrap_or((0, 0));
@@ -558,6 +567,12 @@ fn run_duplication(
             }
         }
     });
+    // Declared after everything the thread borrowed, so it is dropped (which
+    // stops and joins the thread) before any of it goes away.
+    let _capture_thread = CaptureThread {
+        stop: capture_stop,
+        handle: Some(capture),
+    };
 
     let period = Duration::from_millis(16);
     let mut next_emit = Instant::now();
@@ -611,7 +626,6 @@ fn run_duplication(
         seq = seq.wrapping_add(1);
         next_emit = Instant::now() + period;
     }
-    let _ = capture.join();
     Ok(())
 }
 
@@ -698,30 +712,13 @@ struct DeskDuplication {
 }
 
 impl DeskDuplication {
-    fn new(device: &ID3D11Device) -> Result<Self> {
+    /// Duplicate the output that shows the point. A duplication is bound to one
+    /// output and every pixel outside it copies as black, so a window on the
+    /// second display needs that display's duplication, not the first one's.
+    fn new(device: &ID3D11Device, x: i32, y: i32) -> Result<Self> {
         unsafe {
-            let dxgi: IDXGIDevice = device.cast().context("cast IDXGIDevice")?;
-            let adapter: IDXGIAdapter = dxgi.GetAdapter().context("DXGI adapter")?;
-            let mut chosen: Option<(IDXGIOutput, windows::Win32::Foundation::RECT)> = None;
-            for index in 0.. {
-                let output = match adapter.EnumOutputs(index) {
-                    Ok(output) => output,
-                    Err(_) => break,
-                };
-                let desc = output.GetDesc().context("output desc")?;
-                if !desc.AttachedToDesktop.as_bool() {
-                    continue;
-                }
-                if chosen.is_none() {
-                    chosen = Some((output.clone(), desc.DesktopCoordinates));
-                }
-            }
-            let (output, output_rect) =
-                chosen.ok_or_else(|| anyhow!("no desktop-attached DXGI output"))?;
-            let output1: IDXGIOutput1 = output.cast().context("cast IDXGIOutput1")?;
-            let duplication = output1
-                .DuplicateOutput(device)
-                .context("DuplicateOutput")?;
+            let (output, output_rect) = Self::output_at(device, x, y)?;
+            let duplication = Self::duplicate(device, &output)?;
             let context = device.GetImmediateContext().context("immediate D3D11 context")?;
             Ok(Self {
                 device: device.clone(),
@@ -734,8 +731,68 @@ impl DeskDuplication {
         }
     }
 
+    unsafe fn duplicate(device: &ID3D11Device, output: &IDXGIOutput) -> Result<IDXGIOutputDuplication> {
+        let output1: IDXGIOutput1 = output.cast().context("cast IDXGIOutput1")?;
+        output1.DuplicateOutput(device).context("DuplicateOutput")
+    }
+
+    /// The attached output containing (`x`, `y`), else the first attached one:
+    /// a window can sit in the gap between two displays.
+    unsafe fn output_at(
+        device: &ID3D11Device,
+        x: i32,
+        y: i32,
+    ) -> Result<(IDXGIOutput, windows::Win32::Foundation::RECT)> {
+        let dxgi: IDXGIDevice = device.cast().context("cast IDXGIDevice")?;
+        let adapter: IDXGIAdapter = dxgi.GetAdapter().context("DXGI adapter")?;
+        let mut first: Option<(IDXGIOutput, windows::Win32::Foundation::RECT)> = None;
+        for index in 0.. {
+            let output = match adapter.EnumOutputs(index) {
+                Ok(output) => output,
+                Err(_) => break,
+            };
+            let desc = output.GetDesc().context("output desc")?;
+            if !desc.AttachedToDesktop.as_bool() {
+                continue;
+            }
+            let rect = desc.DesktopCoordinates;
+            if first.is_none() {
+                first = Some((output.clone(), rect));
+            }
+            if Self::contains(rect, x, y) {
+                return Ok((output, rect));
+            }
+        }
+        first.ok_or_else(|| anyhow!("no desktop-attached DXGI output"))
+    }
+
+    fn contains(rect: windows::Win32::Foundation::RECT, x: i32, y: i32) -> bool {
+        x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
+    }
+
+    /// Follow the window to another display: once its origin leaves the
+    /// duplicated output, switch to the one it is on now. A switch that fails
+    /// keeps the current duplication.
+    unsafe fn follow(&mut self, x: i32, y: i32) {
+        if Self::contains(self.output_rect, x, y) {
+            return;
+        }
+        let Ok((output, rect)) = Self::output_at(&self.device, x, y) else {
+            return;
+        };
+        // Distinct outputs never share a top-left corner.
+        if rect.left == self.output_rect.left && rect.top == self.output_rect.top {
+            return;
+        }
+        if let Ok(duplication) = Self::duplicate(&self.device, &output) {
+            self.duplication = duplication;
+            self.output_rect = rect;
+        }
+    }
+
     fn grab(&mut self, origin_x: i32, origin_y: i32, width: u32, height: u32, dst: *mut u8) -> Result<bool> {
         unsafe {
+            self.follow(origin_x, origin_y);
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource: Option<IDXGIResource> = None;
             match self.duplication.AcquireNextFrame(1, &mut info, &mut resource) {
@@ -1012,7 +1069,7 @@ fn run_publisher(
     let view = mapping.view;
     write_header(view, width, height, origin_x, origin_y, 0);
 
-    match DeskDuplication::new(&device.d3d) {
+    match DeskDuplication::new(&device.d3d, origin_x, origin_y) {
         Ok(mut duplication) => {
             report(Ok((path.clone(), width, height, origin_x, origin_y)));
             if let Err(error) = run_duplication(

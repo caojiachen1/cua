@@ -932,34 +932,32 @@ pub fn post_key(target: HWND, combo: &KeyCombo, raw: bool) -> Result<()> {
     let ext = if is_extended_vk(vk) { 1usize } else { 0 };
     let lp_down = (1usize) | ((scan as usize) << 16) | (ext << 24);
     let lp_up = lp_down | (1 << 30) | (1 << 31);
-    // Shortcuts (ctrl/alt held) are gestures; everything printable is text.
-    let has_command_mod = combo
-        .modifiers
-        .iter()
-        .any(|m| *m == VK_CONTROL.0 as u16 || *m == VK_MENU.0 as u16);
-    // A printable chord is delivered as one WM_CHAR and nothing else. Posting
-    // the key-down beside it made the target synthesize a second character from
-    // the real keyboard state (shift is not physically held for a posted
-    // message), so `--keys shift+c --background` typed "Cc" and `shift+1` typed
-    // "11". WM_CHAR alone is what `post_type` already does, and it inserts once.
-    if !has_command_mod && !raw {
-        if let Some(c) = combo.typed_text() {
+    let gesture_text = match key_delivery(combo, raw) {
+        KeyDelivery::Text(c) => {
+            // A printable chord is delivered as one WM_CHAR and nothing else. Posting
+            // the key-down beside it made the target synthesize a second character from
+            // the real keyboard state (shift is not physically held for a posted
+            // message), so `--keys shift+c --background` typed "Cc" and `shift+1` typed
+            // "11". WM_CHAR alone is what `post_type` already does, and it inserts once.
             let mut buf = [0u16; 2];
-            let mut n = 0usize;
             for unit in c.encode_utf16(&mut buf) {
                 post(target, WM_CHAR, *unit as usize, 0, "WM_CHAR for key")?;
-                n += 1;
             }
-            if n > 0 {
-                return Ok(());
-            }
+            return Ok(());
         }
-    }
+        KeyDelivery::Gesture(text) => text,
+    };
     for m in &combo.modifiers {
         let s = unsafe { MapVirtualKeyW(*m as u32, MAPVK_VK_TO_VSC) } as usize;
         post(target, WM_KEYDOWN, *m as usize, (1 | (s << 16)) as isize, "modifier keydown")?;
     }
     post(target, WM_KEYDOWN, vk as usize, lp_down as isize, "keydown")?;
+    if let Some(c) = gesture_text {
+        let mut buf = [0u16; 2];
+        for unit in c.encode_utf16(&mut buf) {
+            post(target, WM_CHAR, *unit as usize, lp_down as isize, "WM_CHAR for key")?;
+        }
+    }
     // --raw means "a keycode, not text": no WM_CHAR, so a target that reads
     // event.keycode sees the key without a character being inserted.
     post(target, WM_KEYUP, vk as usize, lp_up as isize, "keyup")?;
@@ -974,6 +972,34 @@ pub fn post_key(target: HWND, combo: &KeyCombo, raw: bool) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+/// How `post_key` delivers a chord: as one `WM_CHAR`, or as the key sequence
+/// followed by this `WM_CHAR` (controls that insert on `WM_CHAR` need it).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum KeyDelivery {
+    Text(char),
+    Gesture(Option<char>),
+}
+
+fn key_delivery(combo: &KeyCombo, raw: bool) -> KeyDelivery {
+    // Shortcuts (ctrl/alt held) are gestures; everything printable is text.
+    let has_command_mod = combo
+        .modifiers
+        .iter()
+        .any(|m| *m == VK_CONTROL.0 as u16 || *m == VK_MENU.0 as u16);
+    if has_command_mod || raw {
+        return KeyDelivery::Gesture(None);
+    }
+    match combo.typed_text() {
+        // Enter, tab and backspace carry a character too, but it is a control
+        // character. The key-down is the gesture (a dialog's default button,
+        // focus travel, deletion) and shift+enter has to keep its shift, so
+        // they are never delivered as text.
+        Some(c) if c.is_control() => KeyDelivery::Gesture(Some(c)),
+        Some(c) => KeyDelivery::Text(c),
+        None => KeyDelivery::Gesture(None),
+    }
 }
 
 pub fn post_click(top: HWND, x: i32, y: i32, btn: ClickBtn, double: bool) -> Result<()> {
@@ -1116,6 +1142,27 @@ mod tests {
         assert!(parse_combo("ctrl+A").unwrap().text.is_none());
         assert_eq!(parse_combo("A").unwrap().text.as_deref(), Some("A"));
         assert_eq!(parse_combo("enter").unwrap().text, None);
+    }
+
+    #[test]
+    fn gesture_keys_take_the_key_sequence() {
+        // Enter, tab and backspace map to control characters under every layout.
+        for spec in ["enter", "tab", "backspace", "shift+enter", "shift+tab"] {
+            let c = parse_combo(spec).unwrap();
+            let KeyDelivery::Gesture(Some(ch)) = key_delivery(&c, false) else {
+                panic!("{spec} must take the key sequence, not WM_CHAR alone");
+            };
+            assert!(ch.is_control(), "{spec} -> {ch:?}");
+        }
+        assert_eq!(key_delivery(&parse_combo("ctrl+c").unwrap(), false), KeyDelivery::Gesture(None));
+        assert_eq!(key_delivery(&parse_combo("esc").unwrap(), false), KeyDelivery::Gesture(None));
+        // --raw is a keycode, never text.
+        let c = parse_combo("a").unwrap();
+        assert_eq!(key_delivery(&c, true), KeyDelivery::Gesture(None));
+        let KeyDelivery::Text(ch) = key_delivery(&c, false) else {
+            panic!("a printable key is delivered as text");
+        };
+        assert!(!ch.is_control());
     }
 
     #[test]

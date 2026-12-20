@@ -197,7 +197,11 @@ pub fn cmd_capture(dir: &str, fps: u32, window: Option<String>, max_seconds: u64
     // only the full-screen path gets the reusable-GDI pipeline; window targets
     // keep the per-frame PrintWindow capture (each target may come and go)
     let mut grabber = if window.is_none() { Some(capture::ScreenGrabber::new(true)?) } else { None };
-    let (w, h) = grabber.as_ref().map(|g| g.size()).unwrap_or((0, 0));
+    // A window target learns its size from its first rendered frame. It goes
+    // into captured.json, which `encode_mf` prefers over probing a frame: left
+    // at 0 it bails with "unknown frame dimensions" and the recording never
+    // gets its mp4.
+    let (mut w, mut h) = grabber.as_ref().map(|g| g.size()).unwrap_or((0, 0));
 
     // two encoder workers round-robined by frame index: one GDI+ encode takes
     // ~40-60 ms at 2.5K, so a single worker caps the sustained rate at ~15 fps
@@ -268,6 +272,10 @@ pub fn cmd_capture(dir: &str, fps: u32, window: Option<String>, max_seconds: u64
             };
             if let Ok(s) = shot {
                 if s.rendered {
+                    if w == 0 || h == 0 {
+                        w = s.width;
+                        h = s.height;
+                    }
                     let p = frames.join(format!("frame_{:06}.jpg", i));
                     if capture::save_jpeg(&s, &p, quality).is_ok() {
                         let _ = writeln!(tsv, "{}\t{ms}", i);

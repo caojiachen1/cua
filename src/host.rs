@@ -271,6 +271,30 @@ pub fn ensure_host() -> Result<HostInfo> {
         if ping(&info) {
             return Ok(info);
         }
+        // Not answering is not the same as gone: one cell owns the pipe at a
+        // time, so a long op makes the host look dead for its duration. A
+        // replacement would start without complaint and split the handle
+        // registry in two, so a live host is reported instead of replaced.
+        if info.pid != std::process::id() && crate::cli_host::pid_alive(info.pid) {
+            // A host still loading its image answers shortly; a busy one never
+            // does. Give the first case a moment before reporting the second.
+            let wait = Instant::now();
+            loop {
+                std::thread::sleep(Duration::from_millis(100));
+                if ping(&info) {
+                    return Ok(info);
+                }
+                if wait.elapsed() >= Duration::from_secs(2) {
+                    bail!(
+                        "cua host (pid {}) is running but not answering; another cell may own it. \
+                         Retry when that cell ends, or end the host with `taskkill /PID {} /F`",
+                        info.pid,
+                        info.pid
+                    );
+                }
+            }
+        }
+        let _ = std::fs::remove_file(metadata_path());
     }
     let exe = std::env::current_exe().context("current executable")?;
     spawn_host(&exe).context("start cua host")?;
@@ -351,14 +375,33 @@ pub fn dispatch(op: HostOp) -> Result<i32> {
                 &json!({"op": "stop"}),
                 Duration::from_secs(3),
             );
-            let _ = std::fs::remove_file(metadata_path());
+            // A busy host does not answer within the deadline but keeps running,
+            // and its metadata is the only way to reach it later: the file is
+            // removed once the host acknowledged the stop or is really gone.
+            let acknowledged = response
+                .as_ref()
+                .ok()
+                .and_then(|v| v.get("ok").and_then(Value::as_bool))
+                .unwrap_or(false);
+            let alive = !acknowledged && crate::cli_host::pid_alive(info.pid);
+            if !alive {
+                let _ = std::fs::remove_file(metadata_path());
+            }
             match response {
                 Ok(v) => {
                     crate::util::print_json(&json!({"ok": true, "host": v}));
                     Ok(0)
                 }
                 Err(e) => {
-                    crate::util::print_json(&json!({"ok": false, "error": e.to_string()}));
+                    let mut out = json!({"ok": false, "error": e.to_string()});
+                    if alive {
+                        out["host_alive"] = json!(true);
+                        out["pid"] = json!(info.pid);
+                        out["hint"] = json!(
+                            "the host is still running (a cell may own its pipe); retry when that cell ends, or end it with taskkill /PID /F"
+                        );
+                    }
+                    crate::util::print_json(&out);
                     Ok(1)
                 }
             }
@@ -405,6 +448,7 @@ fn is_control_op(op: &str) -> bool {
             | "activate"
             | "scroll"
             | "drag"
+            | "drag_path"
             | "set_value"
             | "action"
             | "select_text"
@@ -424,10 +468,34 @@ fn is_control_op(op: &str) -> bool {
     )
 }
 
+/// An `ok:false` reply for a policy refusal: the gate's machine-readable code
+/// (`APP_APPROVAL_REQUIRED`, `USER_ACTIVE`, `MODAL_BLOCKED`, …) and its
+/// evidence fields at the top level, like a CLI receipt.
+fn gate_refusal(r: &crate::action::ActionRefusal) -> Value {
+    let mut v = json!({
+        "ok": false,
+        "code": r.code,
+        "error": r.detail,
+        "suggestion": r.suggestion,
+    });
+    for (k, extra) in &r.extra {
+        v[k.as_str()] = extra.clone();
+    }
+    v
+}
+
 fn serve(pipe: Option<String>, token: Option<String>) -> Result<i32> {
     crate::win::dpi_aware();
     let pipe = pipe.filter(|s| !s.trim().is_empty()).unwrap_or_else(new_pipe_name);
     let token = token.filter(|s| !s.trim().is_empty()).unwrap_or_else(new_token);
+    // One host per session. A second one starts just fine — its pipe is named
+    // after its own pid — and then overwrites the metadata, leaving two handle
+    // registries and a process nothing can address.
+    if let Some(old) = read_info() {
+        if old.pid != std::process::id() && crate::cli_host::pid_alive(old.pid) {
+            bail!("python host already running (pid {})", old.pid);
+        }
+    }
     let handle = create_pipe(&pipe)?;
     let info = HostInfo {
         pipe: pipe.clone(),
@@ -542,6 +610,9 @@ impl Host {
                         }
                     },
                 }
+            }
+            if let Some(refusal) = self.gate(op, request)? {
+                return Ok(refusal);
             }
             crate::control::begin("控制", op);
         }
@@ -994,9 +1065,49 @@ impl Host {
         Ok(json!({"ok": true, "action": "activate", "active": ok}))
     }
 
+    /// The CLI passes every action through `pre_dispatch` and the target guards
+    /// before anything is injected: app approval, stale held-input recovery, the
+    /// quiet window, the modal and self-target refusals. The host injects
+    /// through the same primitives, so a control op meets the same gates here.
+    /// The lease is already held by this point and the op follows at once, so
+    /// the CLI's quiet re-check after the lease wait has no gap to cover.
+    /// A refusal comes back as an `ok:false` reply with the gate's code, the
+    /// way `BUSY` does.
+    fn gate(&self, op: &str, request: &Value) -> Result<Option<Value>> {
+        let hwnd = crate::win::root_window(self.target_hwnd(request)?);
+        let info = crate::win::snapshot_window(hwnd).ok_or_else(|| anyhow!("cannot snapshot target window"))?;
+        let target = crate::Target { info, hwnd };
+        // The host spells the op `drag_path`; the CLI's policies know `drag-path`.
+        let cmd = match op {
+            "drag_path" => "drag-path",
+            other => other,
+        };
+        let background = request.get("background").and_then(Value::as_bool).unwrap_or(false);
+        let req = crate::action::ActionRequest::new(
+            cmd,
+            Vec::new(),
+            &None,
+            crate::action::InputMode::from_background(background),
+        );
+        if let Some(r) = crate::target_refusal(cmd, &target) {
+            return Ok(Some(gate_refusal(&r)));
+        }
+        match crate::pre_dispatch(&req, &target) {
+            Err(r) => Ok(Some(gate_refusal(&r))),
+            Ok(_) => Ok(None),
+        }
+    }
+
     fn key(&mut self, request: &Value) -> Result<Value> {
         let keys = request.get("keys").and_then(Value::as_str).unwrap_or("");
         let combo = crate::input::parse_combo(keys)?;
+        // Always-Confirm, as for `cua key`: alt+f4 is matched on the parsed
+        // combo, so modifier order and spacing cannot slip past it.
+        if crate::input::is_alt_f4(&combo)
+            && !request.get("confirm").and_then(Value::as_bool).unwrap_or(false)
+        {
+            bail!("key alt+f4 requires confirm=true (Always-Confirm policy)");
+        }
         let background = request.get("background").and_then(Value::as_bool).unwrap_or(false);
         if background {
             let hwnd = self.target_hwnd(request)?;
@@ -1361,6 +1472,8 @@ impl Host {
             bail!("close requires confirm=true (Always-Confirm policy)");
         }
         let hwnd = self.target_hwnd(request)?;
+        let mut owner = 0u32;
+        let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner)) };
         let _ = unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
         for _ in 0..30 {
             if !crate::win::is_window_alive(hwnd) {
@@ -1370,6 +1483,12 @@ impl Host {
         }
         let mut pid = 0u32;
         let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        // Only a window that still belongs to the process that was asked may be
+        // force-closed: the handle value can pass to a new window the moment
+        // the old one is destroyed.
+        if pid == 0 || pid != owner {
+            return Ok(json!({"ok": true, "action": "close", "detail": "window closed gracefully"}));
+        }
         let killed = crate::win::kill_process_tree(pid);
         Ok(json!({"ok": true, "action": "close", "detail": format!("window did not close in 3s; force-terminated {killed} process(es)")}))
     }

@@ -274,12 +274,25 @@ pub(crate) fn delete(name: &str) -> Result<i32> {
     Ok(0)
 }
 
-pub(crate) fn click(name: &str, double: bool, btn: input::ClickBtn, background: bool) -> Result<i32> {
+pub(crate) fn click(
+    name: &str,
+    double: bool,
+    btn: input::ClickBtn,
+    background: bool,
+    record: &Option<String>,
+) -> Result<i32> {
     let n = name.to_string();
+    // A recorded step has to replay as the caller wrote it; the short argv is
+    // only what an unrecorded receipt shows.
+    let argv = if record.is_some() {
+        crate::record_argv(record)
+    } else {
+        vec!["locator".into(), "click".into(), n.clone()]
+    };
     crate::guarded_action(
         "locator-click",
-        vec!["locator".into(), "click".into(), n.clone()],
-        &None,
+        argv,
+        record,
         || Ok(resolve(&n)?.target),
         |cfg, t| crate::safety_gate(cfg, t),
         |t| {
@@ -295,13 +308,18 @@ pub(crate) fn click(name: &str, double: bool, btn: input::ClickBtn, background: 
     )
 }
 
-pub(crate) fn set_value(name: &str, value: &str, clear: bool) -> Result<i32> {
+pub(crate) fn set_value(name: &str, value: &str, clear: bool, record: &Option<String>) -> Result<i32> {
     let n = name.to_string();
     let v = if clear { String::new() } else { value.to_string() };
+    let argv = if record.is_some() {
+        crate::record_argv(record)
+    } else {
+        vec!["locator".into(), "set-value".into(), n.clone()]
+    };
     crate::guarded_action(
         "locator-set-value",
-        vec!["locator".into(), "set-value".into(), n.clone()],
-        &None,
+        argv,
+        record,
         || Ok(resolve(&n)?.target),
         |cfg, t| crate::safety_gate(cfg, t),
         |t| {

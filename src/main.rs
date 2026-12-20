@@ -150,16 +150,16 @@ enum PerceptionOp {
     MatchText {
         #[arg(long)]
         observation_id: String,
-        #[arg(long, conflicts_with = "regex")]
+        #[arg(long, conflicts_with = "regex", allow_hyphen_values = true)]
         contains: Option<String>,
-        #[arg(long, conflicts_with = "contains")]
+        #[arg(long, conflicts_with = "contains", allow_hyphen_values = true)]
         regex: Option<String>,
         #[arg(long, default_value_t = false)]
         case_sensitive: bool,
         #[arg(long, default_value_t = 50)]
         max: usize,
         /// Image-pixel region x,y,w,h; only match centers inside it
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         region: Option<String>,
         /// Drop matches below this confidence/score
         #[arg(long, default_value_t = 0.0)]
@@ -199,7 +199,7 @@ enum PerceptionOp {
         #[arg(long, default_value_t = 120)]
         interval_ms: u64,
         /// Image-pixel region x,y,w,h to search inside
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         region: Option<String>,
         /// Append per-frame scores to <dir>/watch-debug.jsonl
         #[arg(long)]
@@ -632,7 +632,7 @@ enum Cmd {
         idle_ms: u64,
         #[arg(long, default_value_t = 5000)]
         timeout_ms: u64,
-        #[arg(long, help = "only hash this region: x,y,w,h")]
+        #[arg(long, help = "only hash this region: x,y,w,h", allow_hyphen_values = true)]
         rect: Option<String>,
     },
     /// Per-step trajectory recording (JSON outputs + screenshots)
@@ -837,7 +837,7 @@ enum Cmd {
         #[arg(long, conflicts_with = "window")]
         screen: bool,
         /// Image-pixel crop x,y,w,h (after capture; no coordinate guard for the crop)
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         region: Option<String>,
         /// Downscale so the long edge is at most this many pixels (0 keeps native)
         #[arg(long, default_value_t = 0)]
@@ -860,7 +860,7 @@ enum Cmd {
     Grounding {
         #[arg(long)]
         window: String,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         query: String,
     },
     /// Find elements and print one compact line each (token-lean locator)
@@ -868,17 +868,17 @@ enum Cmd {
         #[arg(long)]
         window: String,
         /// case-insensitive substring of the accessible name
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         name: Option<String>,
         /// control type or alias: button, edit, menu item, listitem, pane, ...
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         role: Option<String>,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         aid: Option<String>,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         class: Option<String>,
         /// case-insensitive substring of the name or the value
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         text: Option<String>,
         /// only control types an agent can act on
         #[arg(long)]
@@ -905,7 +905,7 @@ enum Cmd {
         #[arg(long)]
         window: String,
         /// case-insensitive substring of the on-screen text
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         query: String,
         /// which match to use when several lines contain the query (0-based)
         #[arg(long, default_value_t = 0)]
@@ -944,7 +944,7 @@ enum Cmd {
         #[arg(long, default_value_t = 200)]
         max_lines: usize,
         /// Only lines matching this regex
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         regex: Option<String>,
         /// OCR backend: windows (fast, no confidence) or ppocr (PP-OCRv4, confidence available)
         #[arg(long, default_value = "windows")]
@@ -1019,7 +1019,7 @@ enum Cmd {
     },
     /// Type text into the focused (or given) window via SendInput unicode
     Type {
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         text: String,
         #[arg(long)]
         window: Option<String>,
@@ -1087,7 +1087,7 @@ enum Cmd {
     /// straight interpolation would miss)
     DragPath {
         /// JSON points: [[x,y],[x,y],...] or [x,y,x,y,...] (2–1024 points)
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         points: String,
         #[arg(long)]
         shot_id: Option<String>,
@@ -1130,7 +1130,7 @@ enum Cmd {
         index: Option<usize>,
         #[arg(long, help = "set a saved locator by name instead of a live index")]
         locator: Option<String>,
-        #[arg(long, conflicts_with = "clear", required_unless_present = "clear")]
+        #[arg(long, conflicts_with = "clear", required_unless_present = "clear", allow_hyphen_values = true)]
         value: Option<String>,
         #[arg(long, help = "set the field to an empty string")]
         clear: bool,
@@ -1147,7 +1147,7 @@ enum Cmd {
         /// target this element's own field instead of the first edit-like child
         #[arg(long)]
         index: Option<usize>,
-        #[arg(long, default_value = "")]
+        #[arg(long, default_value = "", allow_hyphen_values = true)]
         text: String,
         /// read the text back and fail when it does not match
         #[arg(long)]
@@ -1264,7 +1264,7 @@ enum Cmd {
         #[arg(long)]
         name: String,
         /// JSON argument, e.g. '{"x":10,"y":20}'; omit for no-argument actions
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         argument: Option<String>,
         /// required for the destructive Close action
         #[arg(long)]
@@ -1280,13 +1280,13 @@ enum Cmd {
         #[arg(long)]
         index: usize,
         /// literal text to select; must be non-empty
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         text: String,
         /// text immediately before the occurrence, used to disambiguate
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         prefix: Option<String>,
         /// text immediately after the occurrence, used to disambiguate
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         suffix: Option<String>,
         /// text | cursor_before | cursor_after
         #[arg(long, default_value = "text", value_parser = ["text", "cursor_before", "cursor_after"])]
@@ -1501,7 +1501,7 @@ enum Cmd {
         foreground: bool,
         #[arg(long, help = "cached element index to poll (requires at least one condition)")]
         index: Option<usize>,
-        #[arg(long, help = "with --index: wait until ValuePattern/RangeValue equals this")]
+        #[arg(long, help = "with --index: wait until ValuePattern/RangeValue equals this", allow_hyphen_values = true)]
         value: Option<String>,
         #[arg(long, help = "with --index: wait until TogglePattern is on|off|indeterminate")]
         toggle: Option<String>,
@@ -1736,7 +1736,7 @@ pub(crate) enum ClipOp {
         child: bool,
     },
     Set {
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         text: String,
         #[arg(long)]
         record: Option<String>,
@@ -1799,7 +1799,7 @@ enum SandboxOp {
         double: bool,
     },
     Type {
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         text: String,
         #[arg(long)]
         window: Option<String>,
@@ -1992,7 +1992,7 @@ enum SandboxOp {
         window: String,
         #[arg(long)]
         index: usize,
-        #[arg(long, conflicts_with = "clear", required_unless_present = "clear")]
+        #[arg(long, conflicts_with = "clear", required_unless_present = "clear", allow_hyphen_values = true)]
         value: Option<String>,
         #[arg(long, help = "set the field to an empty string")]
         clear: bool,
@@ -2282,9 +2282,9 @@ fn dispatch(cmd: Cmd) -> i32 {
                     } else {
                         input::ClickBtn::Left
                     };
-                    locator::click(&name, double, btn, background)
+                    locator::click(&name, double, btn, background, &None)
                 }
-                LocatorOp::SetValue { name, value, clear } => locator::set_value(&name, &value, clear),
+                LocatorOp::SetValue { name, value, clear } => locator::set_value(&name, &value, clear, &None),
                 LocatorOp::GetValue { name } => locator::get_value(&name),
                 LocatorOp::Toggle { name, on, off } => {
                     locator::toggle(&name, if on { Some(true) } else if off { Some(false) } else { None })
@@ -2670,7 +2670,12 @@ fn dispatch(cmd: Cmd) -> i32 {
                     if index.is_some() || x.is_some() || y.is_some() || x_pct.is_some() || y_pct.is_some() {
                         bail!("--locator cannot be combined with --index/--x/--y/--x-pct/--y-pct");
                     }
-                    return locator::click(&name, double, btn, background);
+                    // A locator names an element of a window on the live desktop;
+                    // inside the sandbox there is nothing to resolve it against.
+                    if sandbox {
+                        bail!("--locator cannot be combined with --sandbox: locators resolve against the live desktop");
+                    }
+                    return locator::click(&name, double, btn, background, &record);
                 }
                 cmd_click(window, index, x, y, x_pct, y_pct, shot_id, btn, double, &strategy, background, delivery, consume_shot, record, sandbox)
             }
@@ -2699,7 +2704,10 @@ fn dispatch(cmd: Cmd) -> i32 {
                     if window.is_some() || index.is_some() {
                         bail!("--locator cannot be combined with --window/--index");
                     }
-                    return locator::set_value(&name, &v, clear);
+                    if sandbox {
+                        bail!("--locator cannot be combined with --sandbox: locators resolve against the live desktop");
+                    }
+                    return locator::set_value(&name, &v, clear, &record);
                 }
                 let window = window.ok_or_else(|| anyhow!("--window is required"))?;
                 let index = index.ok_or_else(|| anyhow!("--index is required"))?;
@@ -3154,6 +3162,60 @@ fn pre_dispatch(req: &ActionRequest, t: &Target) -> Result<PreDispatch, ActionRe
         recovered,
     })
 }
+
+/// The input lease and the quiet re-check that follows it. `guarded_action_req`
+/// and the actions that print their own receipt share this, so a second entry
+/// point cannot take the lease and skip the re-check (or the reverse).
+fn acquire_lane(
+    req: &ActionRequest,
+    t: &Target,
+    pre_ctx: Option<&PreDispatch>,
+) -> Result<Option<lease::Lease>, ActionRefusal> {
+    let mut guard: Option<lease::Lease> = None;
+    let mut lease_error: Option<ActionRefusal> = None;
+    if lease::applies() {
+        match lease::acquire_for(&req.cmd, lease::ACTION_TTL, t.info.hwnd) {
+            Ok(g) => guard = Some(g),
+            Err(lease::LeaseError::Busy(h)) => {
+                lease_error = Some(
+                    ActionRefusal::new(
+                        "BUSY",
+                        format!(
+                            "desktop input is busy: '{}' (pid {}, session {}, since {})",
+                            h.cmd, h.pid, h.session, h.since
+                        ),
+                    )
+                    .with_suggestion(
+                        "another cua session is driving the desktop; wait for it, or use cua child/sandbox for parallel work",
+                    ),
+                );
+            }
+            Err(lease::LeaseError::Io(e)) => {
+                lease_error = Some(ActionRefusal::new(
+                    "lease_unavailable",
+                    format!("input lease unavailable: {e}; set CUA_NO_INPUT_LEASE=1 to bypass"),
+                ));
+            }
+        }
+    }
+    if lease_error.is_none() {
+        if let Some(a) = pre_ctx.and_then(|c| c.admission.as_ref()) {
+            if !admission::still_quiet(a) {
+                lease_error = Some(
+                    ActionRefusal::new(
+                        "USER_ACTIVE",
+                        "the user resumed typing while cua waited for the input lease",
+                    )
+                    .with_suggestion("retry when the desktop is quiet, or use --background / cua child"),
+                );
+            }
+        }
+    }
+    match lease_error {
+        Some(r) => Err(r),
+        None => Ok(guard),
+    }
+}
 /// Run an action with receipt + optional recording. Returns exit code.
 pub(crate) fn guarded_action<F>(
     cmd_name: &str,
@@ -3239,45 +3301,9 @@ where
                 (tj, outcome)
             } else {
                 let mut lease_error: Option<ActionRefusal> = None;
-                if lease::applies() {
-                    match lease::acquire_for(&req.cmd, lease::ACTION_TTL, t.info.hwnd) {
-                        Ok(guard) => _lease_guard = Some(guard),
-                        Err(lease::LeaseError::Busy(h)) => {
-                            lease_error = Some(
-                                ActionRefusal::new(
-                                    "BUSY",
-                                    format!(
-                                        "desktop input is busy: '{}' (pid {}, session {}, since {})",
-                                        h.cmd, h.pid, h.session, h.since
-                                    ),
-                                )
-                                .with_suggestion(
-                                    "another cua session is driving the desktop; wait for it, or use cua child/sandbox for parallel work",
-                                ),
-                            );
-                        }
-                        Err(lease::LeaseError::Io(e)) => {
-                            lease_error = Some(ActionRefusal::new(
-                                "lease_unavailable",
-                                format!("input lease unavailable: {e}; set CUA_NO_INPUT_LEASE=1 to bypass"),
-                            ));
-                        }
-                    }
-                }
-                if lease_error.is_none() {
-                    if let Some(a) = pre_ctx.as_ref().and_then(|c| c.admission.as_ref()) {
-                        if !admission::still_quiet(a) {
-                            lease_error = Some(
-                                ActionRefusal::new(
-                                    "USER_ACTIVE",
-                                    "the user resumed typing while cua waited for the input lease",
-                                )
-                                .with_suggestion(
-                                    "retry when the desktop is quiet, or use --background / cua child",
-                                ),
-                            );
-                        }
-                    }
+                match acquire_lane(&req, &t, pre_ctx.as_ref()) {
+                    Ok(guard) => _lease_guard = guard,
+                    Err(r) => lease_error = Some(r),
                 }
                 if let Some(r) = lease_error {
                     let outcome = ActionOutcome::refused(r.detail.clone());
@@ -4821,6 +4847,64 @@ fn cmd_perception(op: PerceptionOp) -> Result<i32> {
             let rid: Vec<i32> = e["uia_rid"].as_array()
                 .map(|a| a.iter().filter_map(|v| v.as_i64().map(|n| n as i32)).collect())
                 .unwrap_or_default();
+            // The click is real input, so it meets the same gates as every other
+            // action, in the CLI's order: the modal and self-target guards, app
+            // approval, stale held-input recovery, the quiet window, then the
+            // input lease, which is held until the click below has dispatched.
+            let mode = if background {
+                InputMode::Background
+            } else if rid.is_empty() {
+                InputMode::Event
+            } else {
+                InputMode::Auto
+            };
+            let gate_req = ActionRequest::new(
+                "click",
+                vec![
+                    "perception".into(),
+                    "click-element".into(),
+                    format!("--observation-id={observation_id}"),
+                    format!("--element-id={element_id}"),
+                ],
+                &None,
+                mode,
+            )
+            .with_delivery(if background { Delivery::Background } else { Delivery::Auto });
+            let gate_root = crate::win::root_window(h);
+            let gate_target = Target {
+                info: crate::win::snapshot_window(gate_root)
+                    .ok_or_else(|| anyhow!("observation window no longer exists"))?,
+                hwnd: gate_root,
+            };
+            let mut _gate_lease: Option<lease::Lease> = None;
+            let gate = (|| -> Result<PreDispatch, ActionRefusal> {
+                if let Some(r) = target_refusal(&gate_req.cmd, &gate_target) {
+                    return Err(r);
+                }
+                let ctx = pre_dispatch(&gate_req, &gate_target)?;
+                _gate_lease = acquire_lane(&gate_req, &gate_target, Some(&ctx))?;
+                Ok(ctx)
+            })();
+            if let Err(r) = gate {
+                let mut out = json!({
+                    "schema": "cua-perception-click-v1",
+                    "observation_id": observation_id,
+                    "element_id": element_id,
+                    "status": "refused",
+                    "dispatched": false,
+                    "method": Value::Null,
+                    "point": Value::Null,
+                    "code": r.code,
+                    "detail": r.detail,
+                    "suggestion": r.suggestion,
+                });
+                for (k, v) in &r.extra {
+                    out[k.as_str()] = v.clone();
+                }
+                util::print_json(&out);
+                return Ok(2);
+            }
+            let gate_ctx = gate.ok();
             let mut method;
             let mut point = Value::Null;
             let pbtn = if right { input::ClickBtn::Right } else { input::ClickBtn::Left };
@@ -4896,7 +4980,7 @@ fn cmd_perception(op: PerceptionOp) -> Result<i32> {
                 }
                 point = json!([cx, cy]);
             }
-            util::print_json(&json!({
+            let mut out = json!({
                 "schema": "cua-perception-click-v1",
                 "observation_id": observation_id,
                 "element_id": element_id,
@@ -4906,7 +4990,19 @@ fn cmd_perception(op: PerceptionOp) -> Result<i32> {
                 "point": point,
                 "verified": false,
                 "note": "a returned call is not proof of an effect; re-observe before retrying",
-            }));
+            });
+            if let Some(ctx) = gate_ctx.as_ref() {
+                if let Some(c) = &ctx.consent {
+                    out["consent"] = c.to_json();
+                }
+                if let Some(a) = &ctx.admission {
+                    out["admission"] = a.to_json();
+                }
+                if ctx.recovered > 0 {
+                    out["held_recovered"] = json!(ctx.recovered);
+                }
+            }
+            util::print_json(&out);
             Ok(0)
         }
         PerceptionOp::Visualize { image, window, observation_id, out, detail, ocr_profile } => {
@@ -7645,6 +7741,12 @@ fn cmd_window_op(sel: &str, op: &str, record: Option<String>, confirm: bool) -> 
                             t.hwnd,
                             Some(&mut pid),
                         );
+                        // Only a window that still belongs to the process that was
+                        // asked may be force-closed: the handle value can pass to a
+                        // new window the moment the old one is destroyed.
+                        if pid == 0 || pid != t.info.pid {
+                            return Ok(("window closed gracefully".into(), None));
+                        }
                         let killed = win::kill_process_tree(pid);
                         Ok((format!("window did not close in 3s; force-terminated {killed} process(es)"), None))
                     }

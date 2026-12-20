@@ -963,9 +963,36 @@ pub fn process_creation_time(pid: u32) -> Option<u64> {
     }
 }
 
+/// Terminate `pid` and the processes it started. Returns how many went down.
+///
+/// Two guards keep this off processes that merely look like the target. An
+/// orphan keeps its dead parent's pid in `th32ParentProcessID`, so once that
+/// pid is reused the new process "owns" a family it never started; a real
+/// child is never older than its parent, which is what tells them apart. And a
+/// window that died between its lookup and this call resolves to pid 0, whose
+/// parent links start at the System process.
 pub fn kill_process_tree(pid: u32) -> u32 {
+    kill_tree(pid, None)
+}
+
+fn kill_tree(pid: u32, expected_created: Option<u64>) -> u32 {
+    // Never the idle/system placeholder or this process.
+    if pid == 0 || pid == std::process::id() {
+        return 0;
+    }
+    // Already gone, or not ours to read: nothing about it can be verified.
+    let Some(created) = process_creation_time(pid) else {
+        return 0;
+    };
+    // The caller described the process that had this pid a moment ago; this is
+    // a different one.
+    if expected_created.is_some_and(|expected| expected != created) {
+        return 0;
+    }
     unsafe {
-        let mut killed = 0;
+        // Collect before terminating anything: each child is re-identified by
+        // its own creation time when its turn comes.
+        let mut children: Vec<(u32, u64)> = Vec::new();
         if let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
             let mut entry = PROCESSENTRY32W {
                 dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
@@ -973,8 +1000,13 @@ pub fn kill_process_tree(pid: u32) -> u32 {
             };
             if Process32FirstW(snap, &mut entry).is_ok() {
                 loop {
-                    if entry.th32ParentProcessID == pid {
-                        killed += kill_process_tree(entry.th32ProcessID);
+                    let child = entry.th32ProcessID;
+                    if entry.th32ParentProcessID == pid && child != pid {
+                        if let Some(child_created) = process_creation_time(child) {
+                            if child_created >= created {
+                                children.push((child, child_created));
+                            }
+                        }
                     }
                     if Process32NextW(snap, &mut entry).is_err() {
                         break;
@@ -982,6 +1014,10 @@ pub fn kill_process_tree(pid: u32) -> u32 {
                 }
             }
             let _ = windows::Win32::Foundation::CloseHandle(snap);
+        }
+        let mut killed = 0;
+        for (child, child_created) in children {
+            killed += kill_tree(child, Some(child_created));
         }
         if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) {
             if TerminateProcess(h, 1).is_ok() {
