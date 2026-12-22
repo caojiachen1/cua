@@ -141,7 +141,7 @@ pub fn serve_stdio() -> ! {
                 Ok(Ok(result)) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
                 Ok(Err((code, message))) => json!({
                     "jsonrpc": "2.0", "id": id,
-                    "error": {"code": code, "message": message, "data": Value::Null},
+                    "error": {"code": code, "message": crate::util::scrub_diagnostic(&message), "data": Value::Null},
                 }),
                 Err(_) => json!({
                     "jsonrpc": "2.0", "id": id,
@@ -674,7 +674,13 @@ fn tool(name: &str, description: &str, mut input_schema: Value) -> Value {
     }
     let read_only = read_only_tool(name);
     let cmd = name.strip_prefix("cua_").unwrap_or(name);
-    let title = crate::surface::about(cmd).unwrap_or(description);
+    // The CLI's "window" command mints handles. The MCP tool instead
+    // dispatches window lifecycle actions, including close.
+    let title = if name == "cua_window" {
+        description
+    } else {
+        crate::surface::about(cmd).unwrap_or(description)
+    };
     json!({
         "name": name,
         "title": title,
@@ -1176,7 +1182,7 @@ fn tools_call(params: &Value, cancel: &Arc<AtomicBool>) -> Result<Value, RpcErro
     let argv = build_argv(name, &args).map_err(|e| (-32602, e))?;
     let timeout_ms = tool_timeout_ms(name, &args);
     let stdin_text = s(&args, "stdin");
-    let run = run_cua(
+    let mut run = run_cua(
         &argv,
         timeout_ms,
         name == "cua_batch",
@@ -1184,6 +1190,12 @@ fn tools_call(params: &Value, cancel: &Arc<AtomicBool>) -> Result<Value, RpcErro
         cancel,
     )
     .map_err(|e| (-32000, e))?;
+    run.stderr = crate::util::scrub_diagnostic(&run.stderr).into_owned();
+    if run.code != 0 {
+        // Scrub the object before producing either MCP representation or
+        // caching the error. Avoid regex edits to JSON escape sequences.
+        run.stdout = scrub_failure(&run.stdout);
+    }
     if run.code == 124 || run.code == 130 {
         let (error, text) = if run.code == 124 {
             ("MCP_TOOL_TIMEOUT", run.stderr)
@@ -1302,7 +1314,17 @@ fn attach_image(content: &mut Vec<Value>, path: &str) {
     content.push(json!({"type": "image", "data": data, "mimeType": mime}));
 }
 
+fn scrub_failure(text: &str) -> String {
+    if let Ok(mut value) = serde_json::from_str::<Value>(text) {
+        crate::util::redact_diagnostics(&mut value, &[]);
+        value.to_string()
+    } else {
+        crate::util::scrub_diagnostic(text).into_owned()
+    }
+}
+
 fn tool_error(message: &str) -> Value {
+    let message = crate::util::scrub_diagnostic(message);
     json!({
         "content": [{"type": "text", "text": message}],
         "structuredContent": {"error": message},
@@ -1971,6 +1993,12 @@ mod tests {
     }
 
     #[test]
+    fn window_tool_title_describes_its_mutating_actions() {
+        let window = catalog().into_iter().find(|tool| tool["name"] == "cua_window").unwrap();
+        assert_eq!(window["title"], window["description"]);
+        assert_eq!(window["annotations"]["readOnlyHint"], false);
+    }
+
     #[test]
     fn find_advise_and_set_text_reach_the_cli() {
         let f = build_argv(
@@ -2028,6 +2056,15 @@ mod tests {
                 "cua_cli rejected registered command {name}"
             );
         }
+    }
+
+    #[test]
+    fn diagnostic_errors_scrub_json_and_plain_text() {
+        let text = scrub_failure(r#"{"error":"Bearer demo.token","password":"a b"}"#);
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["password"], "[redacted]");
+        assert_eq!(parsed["error"], "Bearer [redacted]");
+        assert_eq!(scrub_failure("403 ?token=demo&v=2"), "403 ?token=[redacted]&v=2");
     }
 
     #[test]

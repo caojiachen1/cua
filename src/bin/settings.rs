@@ -367,6 +367,8 @@ struct SettingsView {
     /// Read-only environment probes, refreshed on open and on demand. They
     /// never write anything — they only answer "is this feature usable here?".
     health: Vec<Probe>,
+    probing: bool,
+    python: Option<PythonPaths>,
     /// gpui only routes wheel events to an overflow_y_scroll element when a
     /// ScrollHandle is tracked on it.
     scroll: gpui::ScrollHandle,
@@ -430,6 +432,25 @@ fn env_python_override() -> Option<PathBuf> {
         .ok()
         .filter(|p| !p.trim().is_empty())
         .and_then(|p| python_runtime::normalize(Path::new(p.trim())))
+}
+
+#[derive(Default)]
+struct PythonPaths {
+    bundled: Option<PathBuf>,
+    path: Option<PathBuf>,
+    custom: Option<PathBuf>,
+    env: Option<PathBuf>,
+}
+
+impl PythonPaths {
+    fn detect(custom: &str) -> Self {
+        Self {
+            bundled: python_runtime::bundled(&exe_dir(), source_python_dir().as_deref()),
+            path: python_runtime::find_on_path(),
+            custom: python_runtime::normalize(Path::new(custom.trim())),
+            env: env_python_override(),
+        }
+    }
 }
 
 fn session_host_path() -> std::path::PathBuf {
@@ -701,8 +722,17 @@ fn probe_child_sessions() -> (ProbeState, String) {
 
 fn probe_session_host() -> (ProbeState, String) {
     let p = session_host_path();
+    let viewer = std::env::var_os("CUA_VIEWER_EXE").map(PathBuf::from)
+        .filter(|path| path.is_file()).unwrap_or_else(|| exe_dir().join("cua-rdp-viewer.exe"));
+    if !viewer.is_file() {
+        return (ProbeState::Fail, format!("缺少 {} · 重跑 install.ps1", viewer.display()));
+    }
+    let agent = viewer.with_file_name("cua-agent.exe");
+    if !agent.is_file() {
+        return (ProbeState::Fail, format!("缺少 {} · 重跑 install.ps1", agent.display()));
+    }
     if p.is_file() {
-        (ProbeState::Ok, p.display().to_string())
+        (ProbeState::Ok, format!("原生观察窗 {} · 设置助手就绪", viewer.display()))
     } else {
         (
             ProbeState::Fail,
@@ -805,7 +835,7 @@ fn http_get_health(port: u16) -> Option<Value> {
     use std::time::Duration;
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(300)).ok()?;
-    let _ = s.set_read_timeout(Some(Duration::from_millis(600)));
+    let deadline = std::time::Instant::now() + Duration::from_millis(900);
     let _ = s.set_write_timeout(Some(Duration::from_millis(600)));
     let req =
         format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
@@ -813,6 +843,8 @@ fn http_get_health(port: u16) -> Option<Value> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
+        let remaining = deadline.checked_duration_since(std::time::Instant::now())?;
+        s.set_read_timeout(Some(remaining)).ok()?;
         match s.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
@@ -896,6 +928,34 @@ fn probe_config() -> (ProbeState, String) {
     }
 }
 
+fn probe_output(cmd: &mut std::process::Command, timeout: std::time::Duration) -> std::io::Result<String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let mut child = cmd.creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        let error = match child.try_wait() {
+            Ok(Some(status)) if status.success() => {
+                let output = child.wait_with_output()?;
+                return Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned());
+            }
+            Ok(Some(_)) => return Err(std::io::Error::other("检测程序执行失败")),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            Ok(None) => std::io::ErrorKind::TimedOut.into(),
+            Err(e) => e,
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
+}
+
 /// Is an NVIDIA CUDA toolkit / driver present? Checks the three things that
 /// actually matter for `cargo build --features cuda`: the toolkit directory,
 /// nvcc on PATH, and a usable driver via nvidia-smi.
@@ -905,14 +965,19 @@ fn probe_cuda() -> (ProbeState, String) {
         .filter(|p| std::path::Path::new(p).is_dir());
     let nvcc = which("nvcc.exe");
     let smi = which("nvidia-smi.exe");
-    let driver = smi.as_ref().and_then(|p| {
-        std::process::Command::new(p)
-            .args(["--query-gpu=name,driver_version", "--format=csv,noheader"])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-    });
+    let driver = if let Some(p) = smi {
+        let mut cmd = std::process::Command::new(p);
+        cmd.args(["--query-gpu=name,driver_version", "--format=csv,noheader"]);
+        match probe_output(&mut cmd, std::time::Duration::from_secs(3)) {
+            Ok(d) if !d.is_empty() => Some(d),
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                return (ProbeState::Unknown, "NVIDIA 驱动检测超时，可稍后重新检测".into());
+            }
+            _ => return (ProbeState::Unknown, "无法读取 NVIDIA 驱动信息".into()),
+        }
+    } else {
+        None
+    };
     match (toolkit.as_deref(), nvcc.as_deref(), driver.as_deref()) {
         (Some(tk), Some(_), Some(drv)) => (
             ProbeState::Ok,
@@ -1112,11 +1177,11 @@ enum Num {
 }
 
 impl SettingsView {
-    fn new() -> Self {
+    fn new(cx: &mut Context<Self>) -> Self {
         let cfg = Settings::load();
         let data_root_at_open = cfg.data_root.clone();
         let model_dir_at_open = cfg.model_dir.clone();
-        SettingsView {
+        let mut view = SettingsView {
             cfg,
             data_root_at_open,
             model_dir_at_open,
@@ -1124,9 +1189,13 @@ impl SettingsView {
             pending_moves: Vec::new(),
             status: None,
             error: None,
-            health: run_probes(),
+            health: Vec::new(),
+            probing: false,
+            python: None,
             scroll: gpui::ScrollHandle::new(),
-        }
+        };
+        view.refresh(cx);
+        view
     }
 
     fn toggle(&mut self, t: Toggle, cx: &mut Context<Self>) {
@@ -1155,10 +1224,29 @@ impl SettingsView {
         cx.notify();
     }
 
-    /// Re-run every environment probe. Cheap (a 300ms TCP connect worst case)
-    /// but done on the UI thread so the result is consistent with one click.
+    // Publish diagnostics only. Edits made while probes run must win.
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.health = run_probes();
+        if self.probing {
+            return;
+        }
+        self.probing = true;
+        let custom = self.cfg.python_path.clone();
+        let task = cx.background_executor().spawn(async move {
+            let paths = PythonPaths::detect(&custom);
+            (custom, paths, run_probes())
+        });
+        cx.spawn(async move |this, cx| {
+            let (custom, mut paths, health) = task.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.cfg.python_path != custom {
+                    paths.custom = view.python.take().and_then(|p| p.custom);
+                }
+                view.python = Some(paths);
+                view.health = health;
+                view.probing = false;
+                cx.notify();
+            });
+        }).detach();
         cx.notify();
     }
 
@@ -1372,6 +1460,8 @@ impl SettingsView {
 
     fn pick_python_dir(&mut self, cx: &mut Context<Self>) {
         if let Some(path) = choose_python_dir() {
+            self.python.get_or_insert_with(Default::default).custom =
+                python_runtime::normalize(Path::new(&path));
             self.cfg.python_path = path;
             self.cfg.python_mode = PythonMode::Custom;
             self.status = None;
@@ -1380,6 +1470,9 @@ impl SettingsView {
     }
 
     fn clear_python_path(&mut self, cx: &mut Context<Self>) {
+        if let Some(p) = &mut self.python {
+            p.custom = None;
+        }
         self.cfg.python_path.clear();
         self.cfg.python_mode = PythonMode::Bundled;
         self.status = None;
@@ -1594,7 +1687,7 @@ impl Render for SettingsView {
         let deny_processes = self.cfg.deny_processes.clone();
         let deny_mods = self.cfg.deny_key_modifiers.clone();
 
-        let mut row = |label: &'static str,
+        let row = |label: &'static str,
                        hint: &'static str,
                        on: bool,
                        t: Toggle,
@@ -1630,7 +1723,7 @@ impl Render for SettingsView {
                 .child(toggle_switch(on))
         };
 
-        let mut chips = |title: &'static str,
+        let chips = |title: &'static str,
                          items: &'static [&'static str],
                          active: &[String],
                          chip: fn(usize) -> Chip,
@@ -1991,13 +2084,12 @@ impl Render for SettingsView {
 
         // Python：cua python 使用哪个解释器。默认使用随包附带的嵌入版，
         // 也可以明确选 PATH 或一个安装目录；两者都比 CUA_PYTHON/--python 低。
-        let source_python = source_python_dir();
-        let bundled_python = python_runtime::bundled(&exe_dir(), source_python.as_deref());
-        let path_python = python_runtime::find_on_path();
-        let custom_python = python_runtime::normalize(Path::new(self.cfg.python_path.trim()));
-        let env_python = env_python_override();
+        let empty = PythonPaths::default();
+        let PythonPaths { bundled: bundled_python, path: path_python, custom: custom_python, env: env_python } =
+            self.python.as_ref().unwrap_or(&empty);
         let (python_display, python_color, python_note) = match self.cfg.python_mode {
-            PythonMode::Bundled => match &bundled_python {
+            _ if self.python.is_none() => ("正在检测 Python…".into(), 0xc9c9c9, "可以继续修改设置".into()),
+            PythonMode::Bundled => match bundled_python {
                 Some(p) => (
                     p.display().to_string(),
                     0xd6d6d6,
@@ -2009,7 +2101,7 @@ impl Render for SettingsView {
                     "重新运行 install.ps1，或改选系统 PATH / 选择目录".to_string(),
                 ),
             },
-            PythonMode::Path => match &path_python {
+            PythonMode::Path => match path_python {
                 Some(p) => (
                     p.display().to_string(),
                     0xd6d6d6,
@@ -2028,7 +2120,7 @@ impl Render for SettingsView {
                         0xc9c9c9,
                         "目录中必须包含 python.exe".to_string(),
                     )
-                } else if let Some(p) = &custom_python {
+                } else if let Some(p) = custom_python {
                     (
                         p.display().to_string(),
                         0xd6d6d6,
@@ -2043,7 +2135,7 @@ impl Render for SettingsView {
                 }
             }
         };
-        let python_note = if let Some(p) = &env_python {
+        let python_note = if let Some(p) = env_python {
             format!("CUA_PYTHON 正在覆盖设置：{}", p.display())
         } else {
             python_note
@@ -2393,7 +2485,7 @@ impl Render for SettingsView {
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(0x2b2b2b)))
                     .on_click(cx.listener(|this, _ev, _window, cx| this.refresh(cx)))
-                    .child("重新检测"),
+                    .child(if self.probing { "正在后台检测…" } else { "重新检测" }),
             );
         body = body.child(section("状态检测（只读）", probe_body, cx));
 
@@ -2647,7 +2739,7 @@ fn main() {
             }),
             ..Default::default()
         };
-        cx.open_window(options, |_, cx| cx.new(|_| SettingsView::new()))
+        cx.open_window(options, |_, cx| cx.new(SettingsView::new))
             .unwrap();
         cx.activate(true);
     });
@@ -2712,6 +2804,18 @@ fn choose_folder(title: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostic_child_is_bounded() {
+        use std::{process::Command, time::Duration};
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/d", "/c", "echo ready"]);
+        assert_eq!(probe_output(&mut cmd, Duration::from_secs(3)).unwrap(), "ready");
+        let mut slow = Command::new("cmd.exe");
+        slow.args(["/d", "/c", "for /L %i in (1,1,2147483647) do @rem"]);
+        assert_eq!(probe_output(&mut slow, Duration::from_millis(60)).unwrap_err().kind(),
+                   std::io::ErrorKind::TimedOut);
+    }
 
     fn isolated_dir() -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("cua-settings-test-{}", std::process::id()));

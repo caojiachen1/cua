@@ -3318,25 +3318,17 @@ where
                     } else {
                         None
                     };
+                    let dispatch_start = effect_probe.as_ref().map(|_| std::time::Instant::now());
                     match f(&t) {
                         Ok(result) => {
+                            let dispatch_us = dispatch_start.map(|t| t.elapsed().as_micros());
                             let mut r: ActionReport = result.into();
                             if let Some(probe) = effect_probe {
-                                match probe {
-                                    Ok(p) => {
-                                        let v = p.finish();
-                                        if r.effect.is_none() {
-                                            r.effect = v["effect"].as_str().map(str::to_string);
-                                        }
-                                        r.extra.insert("effect".into(), v);
-                                    }
-                                    Err(reason) => {
-                                        r.extra.insert(
-                                            "effect".into(),
-                                            json!({"effect": "unverifiable", "reason": reason}),
-                                        );
-                                    }
-                                }
+                                let evidence = match probe {
+                                    Ok(p) => p.finish(dispatch_us.unwrap_or_default()),
+                                    Err(reason) => json!({"verdict": "unverifiable", "reason": reason}),
+                                };
+                                attach_effect_evidence(&mut r, evidence);
                             }
                             let outcome = ActionOutcome {
                                 status: if r.failed {
@@ -3525,11 +3517,24 @@ where
     Ok(receipt.exit_code())
 }
 
+fn attach_effect_evidence(report: &mut ActionReport, mut evidence: Value) {
+    // The flattened extras must never overwrite the schema's string effect.
+    if report.effect.is_none() {
+        report.effect = evidence["verdict"].as_str().map(str::to_owned);
+        evidence["pixel_only"] = json!(true);
+    }
+    report.extra.insert("effect_evidence".into(), evidence);
+}
+
 fn classify_outcome(r: &Receipt) -> &'static str {
     match (r.status.as_str(), r.verification.as_str()) {
         ("refused", _) => "refused",
         ("ok", "passed") => "confirmed",
         ("ok", "failed") => "partial",
+        // An animation can change pixels without completing the requested
+        // action. Preserve independent semantic verification above.
+        ("ok", _) if r.effect.as_deref() == Some("verified") && r.extra.get("effect_evidence").is_some_and(|e| e["pixel_only"] == true)
+            => "unverifiable",
         ("ok", _) if r.effect.as_deref() == Some("verified") => "confirmed",
         ("ok", _) if r.effect.as_deref() == Some("suspected_noop") => "suspected_noop",
         ("ok", _) if !r.dispatched => "suspected_noop",
@@ -8520,5 +8525,31 @@ mod batch_tests {
         assert!(steps[0].capture.is_none());
         assert_eq!(steps[1].capture.as_deref(), Some("st2"));
         assert_eq!(steps[1].argv[2], "${st.nodes[1].i}");
+    }
+}
+
+#[cfg(test)]
+mod effect_receipt_tests {
+    use super::*;
+
+    #[test]
+    fn pixel_change_keeps_wire_type_and_needs_semantic_confirmation() {
+        let mut report = ActionReport::new("ok", None);
+        attach_effect_evidence(&mut report, json!({"verdict": "verified", "changed_px": 70}));
+        let mut r = Receipt::new("click").ok(Value::Null, "delivered");
+        r.effect = report.effect;
+        r.extra.extend(report.extra);
+        let wire = serde_json::to_value(&r).unwrap();
+        assert_eq!(wire["effect"], "verified");
+        assert_eq!(wire["effect_evidence"]["changed_px"], 70);
+        assert_eq!(classify_outcome(&r), "unverifiable");
+        r.verification = "passed".into();
+        assert_eq!(classify_outcome(&r), "confirmed");
+        let mut semantic = ActionReport::new("read back", None).with_effect("verified");
+        attach_effect_evidence(&mut semantic, json!({"verdict": "suspected_noop"}));
+        r.verification = "not_requested".into();
+        r.effect = semantic.effect;
+        r.extra.extend(semantic.extra);
+        assert_eq!(classify_outcome(&r), "confirmed");
     }
 }

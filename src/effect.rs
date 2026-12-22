@@ -17,10 +17,12 @@ use serde_json::{json, Value};
 use windows::Win32::Foundation::HWND;
 
 use crate::capture;
+use std::time::Instant;
 
 pub struct Probe {
     hwnd: HWND,
     before: Frame,
+    observation_us: u128,
 }
 
 struct Frame {
@@ -33,6 +35,7 @@ struct Frame {
 /// Take the baseline. Returns the error string on failure so the action can put
 /// it into the receipt instead of silently downgrading to `unverifiable`.
 pub fn begin(hwnd: HWND) -> Result<Probe, String> {
+    let start = Instant::now();
     let shot = capture::shot_window(hwnd, true)
         .map_err(|e| format!("effect probe: baseline capture failed: {e:#}"))?;
     if !shot.rendered || shot.width == 0 || shot.height == 0 {
@@ -40,6 +43,7 @@ pub fn begin(hwnd: HWND) -> Result<Probe, String> {
     }
     Ok(Probe {
         hwnd,
+        observation_us: start.elapsed().as_micros(),
         before: Frame {
             width: shot.width,
             height: shot.height,
@@ -66,29 +70,44 @@ fn threshold(area: u64) -> u64 {
 impl Probe {
     /// Read the window back and classify the change. Never fails: a capture that
     /// breaks after the action is reported as `unverifiable` with the reason.
-    pub fn finish(self) -> Value {
-        std::thread::sleep(std::time::Duration::from_millis(
-            crate::util::effect_settle_ms(),
-        ));
-        let after = match capture::shot_window(self.hwnd, true) {
-            Ok(s) if s.rendered && s.width == self.before.width && s.height == self.before.height => {
-                s
-            }
-            Ok(_) => {
-                return json!({
-                    "effect": "unverifiable",
-                    "reason": "capture_size_changed",
-                    "verdict": "unverifiable",
-                })
-            }
-            Err(e) => {
-                return json!({
-                    "effect": "unverifiable",
-                    "reason": format!("post capture failed: {e:#}"),
-                    "verdict": "unverifiable",
-                })
-            }
+    pub fn finish(self, dispatch_us: u128) -> Value {
+        let settle_ms = crate::util::effect_settle_ms();
+        let wait = Instant::now();
+        std::thread::sleep(std::time::Duration::from_millis(settle_ms));
+        let settle_us = wait.elapsed().as_micros();
+        let feedback = Instant::now();
+        let after = capture::shot_window(self.hwnd, true);
+        let feedback_us = feedback.elapsed().as_micros();
+        let mut evidence = match after {
+            Ok(shot) => self.compare(&shot),
+            Err(e) => unverifiable(&format!("post capture failed: {e:#}")),
         };
+        evidence["settle_ms"] = json!(settle_ms);
+        // The chosen sleep is not an observed application response time.
+        evidence["timing_us"] = json!({
+            "observation": self.observation_us,
+            "dispatch": dispatch_us,
+            "settle_wait": settle_us,
+            "feedback": feedback_us,
+        });
+        evidence
+    }
+
+    fn compare(&self, after: &capture::Shot) -> Value {
+        if !after.rendered {
+            return unverifiable("no_pixels");
+        }
+        if after.width != self.before.width || after.height != self.before.height {
+            return unverifiable("capture_size_changed");
+        }
+        if after.source != self.before.source {
+            return unverifiable("capture_source_changed");
+        }
+        let pixels = u64::from(after.width) * u64::from(after.height);
+        if pixels == 0 || pixels.checked_mul(4) != Some(after.rgba.len() as u64)
+            || self.before.rgba.len() != after.rgba.len() {
+            return unverifiable("invalid_pixel_buffer");
+        }
         let w = self.before.width as usize;
         let h = self.before.height as usize;
         let area = (w as u64) * (h as u64);
@@ -125,7 +144,38 @@ impl Probe {
             "changed_ratio": (changed_px as f64) / (area.max(1) as f64),
             "region": region,
             "source": self.before.source,
-            "settle_ms": crate::util::effect_settle_ms(),
+            "basis": "pixel_change",
         })
+    }
+}
+
+fn unverifiable(reason: &str) -> Value {
+    json!({ "effect": "unverifiable", "verdict": "unverifiable", "reason": reason })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pixel_evidence_requires_comparable_frames() {
+        let before = Frame { width: 10, height: 10, rgba: vec![0; 400], source: "fake" };
+        let probe = Probe { hwnd: HWND::default(), before, observation_us: 0 };
+        let mut after = capture::Shot {
+            width: 10, height: 10, rgba: vec![0; 400], rendered: true, status: "captured", source: "fake",
+        };
+        after.rgba[..63 * 4].fill(255);
+        assert_eq!(probe.compare(&after)["verdict"], "suspected_noop");
+        after.rgba[63 * 4] = 1;
+        let v = probe.compare(&after);
+        assert_eq!(v["verdict"], "verified");
+        assert_eq!(v["region"], json!([0, 0, 10, 7]));
+        after.source = "other";
+        assert_eq!(probe.compare(&after)["reason"], "capture_source_changed");
+        after.source = "fake";
+        after.rgba.clear();
+        assert_eq!(probe.compare(&after)["reason"], "invalid_pixel_buffer");
+        after.rendered = false;
+        assert_eq!(probe.compare(&after)["reason"], "no_pixels");
     }
 }

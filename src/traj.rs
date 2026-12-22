@@ -63,7 +63,7 @@ pub fn start(name: &str, dir: Option<&str>, redact: &[String], shots: bool) -> R
     };
     std::fs::create_dir_all(&root)
         .with_context(|| format!("create trajectory dir {}", root.display()))?;
-    let meta = json!({
+    let mut meta = json!({
         "schema": "cua-trajectory-v1",
         "name": name,
         "dir": root.to_string_lossy(),
@@ -75,6 +75,9 @@ pub fn start(name: &str, dir: Option<&str>, redact: &[String], shots: bool) -> R
         "steps": 0,
     });
     write_state(&meta)?;
+    // Keep the matching rules in the active recorder only. They can
+    // themselves be sensitive and must not travel with an exported run.
+    meta.as_object_mut().unwrap().remove("redact");
     let _ = std::fs::write(
         root.join("metadata.json"),
         serde_json::to_vec_pretty(&meta).unwrap_or_default(),
@@ -113,6 +116,9 @@ pub fn stop() -> Result<Value> {
 pub fn status() -> Value {
     match read_state() {
         Some(mut s) => {
+            if let Some(obj) = s.as_object_mut() {
+                obj.remove("redact");
+            }
             s["active"] = Value::Bool(true);
             s["state_file"] = json!(state_path().to_string_lossy());
             s
@@ -344,13 +350,23 @@ fn next_step(dir: &Path) -> u64 {
     1
 }
 
-fn apply_redaction(mut text: String, redact: &[String]) -> String {
-    for needle in redact {
-        if !needle.is_empty() {
-            text = text.replace(needle, REDACTED);
+fn redact_argv(argv: &mut [String]) {
+    let mut next = false;
+    for arg in argv {
+        if next {
+            *arg = REDACTED.to_owned();
+            next = false;
+            continue;
+        }
+        let (name, value) = arg.split_once('=').map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
+        if matches!(name, "--password" | "--api-key" | "--token" | "--access-token" | "--secret") {
+            if value.is_some() {
+                *arg = format!("{name}={REDACTED}");
+            } else {
+                next = true;
+            }
         }
     }
-    text
 }
 
 fn screenshot_path(v: &Value) -> Option<PathBuf> {
@@ -387,8 +403,9 @@ pub fn capture_output(v: &Value) {
         let mut state = read_state().unwrap_or_else(|| json!({"dir": dir.to_string_lossy(), "redact": [], "shots": true}));
         let n = next_step(&dir);
         let step = dir.join(format!("step-{n:04}.json"));
-        let argv: Vec<String> = std::env::args().skip(1).collect();
-        let payload = json!({
+        let mut argv: Vec<String> = std::env::args().skip(1).collect();
+        redact_argv(&mut argv);
+        let mut payload = json!({
             "schema": "cua-trajectory-step-v1",
             "step": n,
             "ts": now_iso(),
@@ -400,7 +417,8 @@ pub fn capture_output(v: &Value) {
             .as_array()
             .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
             .unwrap_or_default();
-        let text = apply_redaction(serde_json::to_string_pretty(&payload)?, &redact);
+        crate::util::redact_diagnostics(&mut payload, &redact);
+        let text = serde_json::to_string_pretty(&payload)?;
         std::fs::write(&step, text)?;
         if state["shots"].as_bool().unwrap_or(true) {
             if let Some(src) = screenshot_path(v) {
@@ -423,4 +441,14 @@ pub fn capture_output(v: &Value) {
         eprintln!("cua: trajectory step not recorded: {e:#}");
     }
     IN_CAPTURE.with(|c| c.set(false));
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn masks_separate_and_inline_secret_options() {
+        let mut args = ["--token", "sensitive", "--password=sensitive", "--out", "result"].map(String::from);
+        super::redact_argv(&mut args);
+        assert_eq!(args, ["--token", "[redacted]", "--password=[redacted]", "--out", "result"]);
+    }
 }

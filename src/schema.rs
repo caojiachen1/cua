@@ -98,6 +98,19 @@ fn receipt_schema() -> Value {
             "actual_delivery": {"enum": ["background", "foreground", "a11y"]},
             "route": {"enum": ["uia_pixel", "uia", "pen", "post_message", "send_input", "none"]},
             "effect": {"enum": ["verified", "suspected_noop", "unverifiable"]},
+            "effect_evidence": {
+                "type": "object",
+                "required": ["verdict"],
+                "properties": {
+                    "verdict": {"enum": ["verified", "suspected_noop", "unverifiable"]},
+                    "changed_px": {"type": "integer", "minimum": 0},
+                    "timing_us": {
+                        "type": "object",
+                        "required": ["observation", "dispatch", "settle_wait", "feedback"],
+                        "additionalProperties": {"type": "integer", "minimum": 0}
+                    }
+                }
+            },
             "outcome": {"enum": ["confirmed", "partial", "unverifiable", "suspected_noop", "refused"]},
             "code": {"type": "string"},
             "suggestion": {"type": "string"},

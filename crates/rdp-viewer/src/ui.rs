@@ -31,12 +31,11 @@ use windows::Win32::Graphics::Gdi::{
     FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, FillRect, FillRgn, FrameRgn, GetMonitorInfoW,
     GetTextExtentPoint32W, HALFTONE, SetDIBitsToDevice,
     HBRUSH, HDC, HFONT, HGDIOBJ, HBITMAP, InvalidateRect, IntersectClipRect,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, OUT_DEFAULT_PRECIS,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow, OUT_DEFAULT_PRECIS,
     PAINTSTRUCT, SRCCOPY, SaveDC, RestoreDC, PS_SOLID,
     SelectObject, SetBkMode, SetStretchBltMode, SetTextColor, StretchDIBits, TRANSPARENT,
-    ScreenToClient, UpdateWindow, SetWindowRgn,
+    ScreenToClient, UpdateWindow,
 };
-use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
@@ -47,28 +46,28 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, MapVirtualKeyW, ReleaseCapture, SetCapture, SetFocus,
+    GetAsyncKeyState, GetCapture, GetFocus, GetKeyState, MapVirtualKeyW, ReleaseCapture, SetCapture, SetFocus,
     TrackMouseEvent, TRACKMOUSEEVENT, TME_LEAVE,
-    MAPVK_VK_TO_VSC_EX, VK_CAPITAL, VK_CONTROL, VK_ESCAPE, VK_F11, VK_F4, VK_SHIFT,
+    MAPVK_VK_TO_VSC_EX, VK_LBUTTON, VK_CAPITAL, VK_CONTROL, VK_ESCAPE, VK_F11, VK_F4, VK_SHIFT,
 };
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW,
     CS_VREDRAW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, DI_NORMAL,
     DrawIconEx, GWLP_USERDATA, GetClientRect, GetMessageW, GetSystemMetrics, GetWindowRect,
-    GetWindowLongPtrW, GetCursorPos, GWL_STYLE, HCURSOR, HICON, HTCLIENT, HTCAPTION,
+    GetWindowLongPtrW, GetCursorPos, GetForegroundWindow, GWL_EXSTYLE, GWL_STYLE, HICON, HTCLIENT, HTCAPTION,
     HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
     HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, ICON_BIG, IsIconic, IsWindowVisible, IsZoomed,
     ICON_SMALL, IDC_ARROW, IMAGE_ICON, KillTimer, LR_SHARED, LoadCursorW, LoadImageW,
     MF_CHECKED, MF_GRAYED, MF_OWNERDRAW, MF_STRING, MINMAXINFO, MSG,
     MIM_BACKGROUND, MIM_APPLYTOSUBMENUS, MENUINFO, SetMenuInfo,
     MessageBoxW, MB_YESNO, MB_ICONWARNING, MB_DEFBUTTON2, IDYES,
-    FindWindowW, PostMessageW,
+    PostMessageW,
     PostQuitMessage, RegisterClassW, SetForegroundWindow, SM_CXICON, SM_CXSCREEN,
     SM_CXSMICON, SM_CYSCREEN, SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
-    SW_SHOWNORMAL,
-    SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    SW_SHOWNOACTIVATE, SW_SHOWNA, MA_ACTIVATE, MA_NOACTIVATE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOPMOST,
+    SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     SystemParametersInfoW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     TrackPopupMenuEx, TranslateMessage, WM_CLOSE,
     WM_CREATE, WM_CAPTURECHANGED, WM_DESTROY, WM_DPICHANGED,
@@ -76,10 +75,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE,
     WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_NCCREATE, WM_NCDESTROY, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETICON,
     WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_SYSCOMMAND, WM_TIMER, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW,
     WM_SIZING, WM_EXITSIZEMOVE,
-    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -90,7 +89,7 @@ use crate::childsession::{
 use crate::appfocus::{AppFocusWatcher, WgcStream};
 use crate::wgc::{WgcFrame, WgcReader};
 use crate::rdp::{DirtyRect, FocusRect, Frame, InputCommand, RdpCodec, RdpEvent, RdpHandle, WM_APP_FRAME};
-use crate::hostpipe::{HostCommand, HostPipeHandle};
+use crate::hostpipe::{HostCommand, HostPipeHandle, HostRequest};
 use crate::cursorpipe::CursorPipeHandle;
 
 pub const APP_TITLE: &str = "Cua 观察窗";
@@ -129,12 +128,15 @@ fn windowed_style() -> WINDOW_STYLE {
 const HEADER_H: i32 = 32;
 const FOOTER_H: i32 = 26;
 const CONTENT_CHROME_H: i32 = HEADER_H + FOOTER_H;
-const MIN_CLIENT_W: i32 = 720;
-const MIN_CLIENT_H: i32 = 480;
+const MIN_CLIENT_W: i32 = 360;
+const MIN_CLIENT_H: i32 = 220;
 // Keep this clear of WM_APP_FRAME (0x8001), which the RDP client posts for
 // every frame. Sharing that value made Explorer's tray callbacks land in the
 // frame handler, so right-clicking the tray icon never opened the menu.
 const WM_TRAY: u32 = 0x8003;
+// Destroy only after the current callback has unwound. WM_NCDESTROY
+// frees ViewerApp, including the channel used to acknowledge host requests.
+const WM_EXIT_VIEWER: u32 = 0x8004;
 const WM_TRAY_REFRESH: u32 = 0x8002;
 const TRAY_MENU_SCALE: f32 = 0.92;
 
@@ -179,6 +181,7 @@ pub struct Args {
     pub password: Option<String>,
     pub domain: Option<String>,
     pub read_only: bool,
+    pub no_cursor: bool,
     pub codec: RdpCodec,
     pub host_pipe: Option<String>,
     pub data_dir: Option<PathBuf>,
@@ -200,6 +203,10 @@ pub struct Args {
 
 impl Args {
     pub fn parse() -> Result<Self> {
+        Self::parse_from(std::env::args().skip(1))
+    }
+
+    fn parse_from(mut iter: impl Iterator<Item = String>) -> Result<Self> {
         let mut args = Self {
             width: 0,
             height: 0,
@@ -211,20 +218,20 @@ impl Args {
             username: None,
             password: None,
             domain: None,
-            read_only: false,
+            read_only: true,
+            no_cursor: false,
             codec: RdpCodec::Clear,
             host_pipe: None,
             data_dir: None,
             window_width_explicit: false,
             codec_explicit: false,
-            start_maximized: true,
-            fit_desktop_to_window: true,
+            start_maximized: false,
+            fit_desktop_to_window: false,
             start_hidden: false,
             keep_startup: false,
             restore_startup: false,
         };
 
-        let mut iter = std::env::args().skip(1);
         while let Some(arg) = iter.next() {
             match arg.as_str() {
                 "--width" => {
@@ -255,6 +262,7 @@ impl Args {
                         .context("missing value for --window-height")?
                         .parse()
                         .context("invalid --window-height")?;
+                    args.window_width_explicit = true;
                 }
                 "--title" => {
                     args.title = iter.next().context("missing value for --title")?;
@@ -272,6 +280,8 @@ impl Args {
                 "--domain" => {
                     args.domain = Some(iter.next().context("missing value for --domain")?);
                 }
+                "--interactive" => args.read_only = false,
+                "--no-cursor" => args.no_cursor = true,
                 "--read-only" => {
                     args.read_only = true;
                 }
@@ -298,6 +308,8 @@ impl Args {
                         .ok_or_else(|| anyhow!("invalid --codec (expected clear or smooth): {value}"))?;
                     args.codec_explicit = true;
                 }
+                "--maximize" => args.start_maximized = true,
+                "--fit-desktop" => args.fit_desktop_to_window = true,
                 "--no-maximize" | "--windowed" => {
                     args.start_maximized = false;
                 }
@@ -309,8 +321,8 @@ impl Args {
                         "{APP_TITLE}\n\n\
                          --width <px>       remote desktop width (default: console width)\n\
                          --height <px>      remote desktop height (default: console height)\n\
-                         --no-maximize      start as a restored window instead of maximized\n\
-                         --keep-desktop     do not fit the remote desktop to the window content\n\
+                         --maximize         start maximized (default: restored window)\n\
+                         --fit-desktop      size remote desktop to initial window content\n\
                          --window-width <px>  viewer window width (default 1280)\n\
                          --window-height <px> viewer window height (default 900)\n\
                          --title <text>     window title\n\
@@ -321,7 +333,9 @@ impl Args {
                          --host-pipe <name> named pipe used by `cua session ...`\n\
                          --data-dir <path>  directory holding session.json\n\
                          --codec <mode>     clear (H.264 4:4:4, default) or smooth (RemoteFX 60 fps)\n\
-                         --read-only        observe without sending mouse or keyboard\n\
+                         --interactive      start with foreground keyboard and mouse control\n\
+                         --no-cursor        hide the child agent pointer overlay\n\
+                         --read-only        observe without sending mouse or keyboard (default)\n\
                          --keep-startup     do not quarantine the console startup apps\n\
                          --restore-startup  watchdog mode: restore startup quarantine and exit"
                     );
@@ -348,8 +362,12 @@ impl Args {
                     GetSystemMetrics(SM_CYSCREEN).max(480),
                 )
             };
-            args.width = width as u16;
-            args.height = height as u16;
+            if args.width == 0 {
+                args.width = width as u16;
+            }
+            if args.height == 0 {
+                args.height = height as u16;
+            }
         }
         if args.width < 640 || args.height < 480 {
             bail!("desktop size must be at least 640x480");
@@ -399,17 +417,13 @@ pub fn run(args: Args) -> Result<()> {
     }
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        // Without this the default 15.6 ms timer coalescing turns the 4 ms
-        // WM_TIMER used for mouse sampling into a 15 ms tick. That alone adds
-        // more input latency than the whole RDP transport.
-        let _ = timeBeginPeriod(1);
     }
 
     let window_width = args.window_width;
     let window_height = args.window_height;
     let window_width_explicit = args.window_width_explicit;
     let start_hidden = args.start_hidden;
-    let start_maximized = args.start_maximized;
+    let read_only = args.read_only;
     let remote_width = i32::from(args.width).max(1);
     let remote_height = i32::from(args.height).max(1);
     force_dark_menu_theme();
@@ -441,86 +455,35 @@ pub fn run(args: Args) -> Result<()> {
             return Err(anyhow!("RegisterClassW failed"));
         }
 
-        let outer = RECT {
-            left: 0,
-            top: 0,
-            right: window_width,
-            bottom: window_height + CONTENT_CHROME_H,
+        let saved = if window_width_explicit { None } else { load_viewer_geometry() };
+        let work = saved.map(|(x, y, w, h)| {
+            let rect = RECT { left: x, top: y, right: x.saturating_add(w), bottom: y.saturating_add(h) };
+            monitor_work_area(rect)
+        }).unwrap_or_else(work_area);
+        let scale = (GetDpiForSystem() as f32 / 96.0).clamp(1.0, 2.5);
+        let dip = |v: i32| (v as f32 * scale).round() as i32;
+        let work_width = (work.right - work.left).max(1);
+        let work_height = (work.bottom - work.top).max(1);
+        let bounds = if let Some(bounds) = saved {
+            bounds
+        } else if window_width_explicit {
+            (work.left + (work_width - window_width) / 2,
+             work.top + (work_height - window_height) / 2, window_width, window_height)
+        } else {
+            let width = (work_width * 32 / 100).clamp(dip(440), dip(800));
+            let height = (width as f64 * remote_height as f64 / remote_width as f64).round() as i32
+                + dip(CONTENT_CHROME_H);
+            (work.right - width - dip(24), work.bottom - height - dip(24), width, height)
         };
-        let outer_width = (outer.right - outer.left).max(MIN_CLIENT_W);
-        let outer_height = (outer.bottom - outer.top).max(MIN_CLIENT_H);
+        let (x, y, fitted_width, fitted_height) = constrain_bounds(work, bounds, scale);
 
-        let mut work = RECT::default();
-        let _ = SystemParametersInfoW(
-            SPI_GETWORKAREA,
-            0,
-            Some(&mut work as *mut _ as *mut c_void),
-            Default::default(),
-        );
-        let work_width = (work.right - work.left).max(MIN_CLIENT_W);
-        let work_height = (work.bottom - work.top).max(MIN_CLIENT_H);
-        let fitted_width = outer_width.min(work_width);
-        let fitted_height = outer_height.min(work_height);
-        let saved = load_viewer_geometry();
-        let (x, y, fitted_width, fitted_height) = if let Some((sx, sy, sw, sh)) = saved {
-            let width = sw.clamp(MIN_CLIENT_W, work_width);
-            // The window is WS_POPUP: outer == client. Earlier builds added
-            // CONTENT_CHROME_H here, which grew the window by 82px on every
-            // restart. The geometry file stores the window size directly.
-            let height = sh.clamp(MIN_CLIENT_H, work_height);
-            let x = sx.clamp(work.left, (work.right - width).max(work.left));
-            let y = sy.clamp(work.top, (work.bottom - height).max(work.top));
-            (x, y, width, height)
-        } else if window_width_explicit {            (
-                work.left + (work_width - fitted_width) / 2,
-                work.top + (work_height - fitted_height) / 2,
-                fitted_width,
-                fitted_height,
-            )
-        } else {
-            // Same first-run geometry as HostForm.DefaultPipBounds: 28% of the
-            // work area width, child aspect ratio, bottom-right margin.
-            let width = ((work_width as f32 * 0.28).round() as i32)
-                .max(720)
-                .min(work_width - 16);
-            let height = ((width as f32 * remote_height as f32 / remote_width as f32).round()
-                as i32
-                + CONTENT_CHROME_H)
-                .max(MIN_CLIENT_H)
-                .min(work_height);
-            let margin = 24;
-            (
-                (work.right - width - margin).max(work.left + margin),
-                (work.bottom - height - margin).max(work.top + margin),
-                width,
-                height,
-            )
-        };
-        // A hidden start sizes the window to the whole work area so the remote
-        // desktop matches the panel and the later show needs no resize — a
-        // resize means a reconnect, and that reconnect is the stutter the user
-        // sees when the observation window opens.
-        let (x, y, fitted_width, fitted_height) = if start_hidden && start_maximized {
-            (work.left, work.top, work_width, work_height)
-        } else {
-            (x, y, fitted_width, fitted_height)
-        };
-        // Never let a hidden start paint a first frame: build it without
-        // WS_VISIBLE instead of creating it and hiding right after.
-        let style = if start_hidden {
-            windowed_style()
-        } else {
-            windowed_style() | WS_VISIBLE
-        };
-
+        // Create hidden even for an immediate show. WS_VISIBLE can activate
+        // the observation window before its first WM_MOUSEACTIVATE.
         let hwnd = CreateWindowExW(
-            // WS_EX_APPWINDOW: the viewer is a normal top-level app, so
-            // Windows gives it a taskbar button and Alt+Tab entry whenever it
-            // is visible. Closing still parks it in the tray.
-            WINDOW_EX_STYLE(0x0004_0000),
+            viewer_ex_style(read_only),
             class_name,
             PCWSTR::from_raw(wide(&APP_TITLE).as_ptr()),
-            style,
+            windowed_style(),
             x,
             y,
             fitted_width,
@@ -532,21 +495,12 @@ pub fn run(args: Args) -> Result<()> {
         )
         .context("CreateWindowExW")?;
 
-        let _ = SetWindowPos(
-            hwnd,
-            HWND_TOP,
-            x,
-            y,
-            fitted_width,
-            fitted_height,
-            SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-        if start_hidden {
-            let _ = ShowWindow(hwnd, SW_HIDE);
-        } else {
-            let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+        if !start_hidden {
+            if let Some(app) = app_from_window(hwnd) {
+                app.show_viewer();
+            }
+            let _ = UpdateWindow(hwnd);
         }
-        let _ = UpdateWindow(hwnd);
 
         let small_icon = app_icon(instance, GetSystemMetrics(SM_CXSMICON));
         let big_icon = app_icon(instance, GetSystemMetrics(SM_CXICON));
@@ -570,12 +524,8 @@ pub fn run(args: Args) -> Result<()> {
         if let Some(app) = app_from_window(hwnd) {
             app.init_tray();
             app.start_host_pipe();
-            if app.args.start_maximized && !start_hidden {
-                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
-            }
-            // The maximized client is the only size that can be shown 1:1 on
-            // this monitor. Header/footer are part of the window, so the RDP
-            // desktop is the client content, not the raw monitor size.
+            // Window geometry never changes the remote resolution unless
+            // explicitly requested. Resizing only changes local presentation.
             app.update_scale();
             if app.args.fit_desktop_to_window {
                 if let Some(content) = app.content_rect() {
@@ -592,7 +542,8 @@ pub fn run(args: Args) -> Result<()> {
             if let Err(error) = app.start_rdp() {
                 app.set_error(format!("{error:#}"));
                 let _ = InvalidateRect(hwnd, None, false);
-            }            let _ = SetTimer(hwnd, 1, 2, None);
+            }
+            let _ = SetTimer(hwnd, 1, 16, None);
         }
 
         let mut msg = MSG::default();
@@ -672,7 +623,6 @@ struct ViewerApp {
     app_watcher: Option<AppFocusWatcher>,
     app_message: Option<String>,
     app_error: Option<String>,
-    read_only_before_app: bool,
     shield: bool,
     shield_at: Instant,
     wgc_reader: Option<WgcReader>,
@@ -696,6 +646,7 @@ struct ViewerApp {
     gfx_label: String,
     hover_action: Option<HeaderAction>,
     settings_open: bool,
+    before_settings: Option<RECT>,
     settings_hover: Option<SettingsAction>,
     settings_notice: Option<String>,
     settings_position: Option<(i32, i32)>,
@@ -704,13 +655,14 @@ struct ViewerApp {
     mouse_local: Option<(i32, i32)>,
     tracking_leave: bool,
     edge_status: String,
+    edge_pending: Option<Receiver<String>>,
     is_fullscreen: bool,
     windowed_rect: RECT,
     windowed_style: u32,
     started_at: Instant,
     power_requested: bool,
     host_pipe: Option<HostPipeHandle>,
-    host_cmd_rx: Option<Receiver<HostCommand>>,
+    host_cmd_rx: Option<Receiver<HostRequest>>,
     host_pipe_name: String,
     last_state_write: Instant,
     viewer_shown: bool,
@@ -958,7 +910,6 @@ impl Drop for GlowSurface {
 
 impl ViewerApp {
     fn new(args: Args, power_requested: bool) -> Self {
-        let (event_tx, event_rx) = mpsc::channel();
         let saved_credential = crate::childsession::load_saved_child_credential();
         let credential_saved = saved_credential.is_some();
         let credential_user = saved_credential
@@ -966,6 +917,13 @@ impl ViewerApp {
             .or_else(|| args.credential().map(|credential| credential.username));
         let session_id = crate::appfocus::session_id().ok();
         let owned_session = session_id.filter(|id| session_state_owned(*id));
+        Self::with_session(args, power_requested, session_id, owned_session, credential_user, credential_saved, read_headless_setting())
+    }
+
+    fn with_session(args: Args, power_requested: bool, session_id: Option<u32>,
+                    owned_session: Option<u32>, credential_user: Option<String>, credential_saved: bool,
+                    headless_auto_disable: bool) -> Self {
+        let (event_tx, event_rx) = mpsc::channel();
         let host_pipe_name = args
             .host_pipe
             .clone()
@@ -1034,7 +992,6 @@ impl ViewerApp {
             app_watcher: None,
             app_message: None,
             app_error: None,
-            read_only_before_app: false,
             shield: false,
             shield_at: Instant::now(),
             wgc_reader: None,
@@ -1054,10 +1011,11 @@ impl ViewerApp {
             vnc_status: None,
             credential_user,
             credential_saved,
-            headless_auto_disable: read_headless_setting(),
+            headless_auto_disable,
             gfx_label: String::new(),
             hover_action: None,
             settings_open: false,
+            before_settings: None,
             settings_hover: None,
             settings_notice: None,
             settings_position: None,
@@ -1066,6 +1024,7 @@ impl ViewerApp {
             mouse_local: None,
             tracking_leave: false,
             edge_status: "浏览器状态：尚未读取".to_owned(),
+            edge_pending: None,
             is_fullscreen: false,
             windowed_rect: RECT::default(),
             windowed_style: windowed_style().0,
@@ -1075,7 +1034,7 @@ impl ViewerApp {
             host_cmd_rx: None,
             host_pipe_name,
             last_state_write: Instant::now() - Duration::from_secs(5),
-            viewer_shown: true,
+            viewer_shown: false,
             agent_cursor: None,
             agent_cursor_click_at: None,
             agent_cursor_last_at: None,
@@ -1107,8 +1066,8 @@ impl ViewerApp {
             "width": self.args.width,
             "height": self.args.height,
             "scale": self.args.scale_factor,
-            "viewer_visible": true,
-            "viewer_shown": true,
+            "viewer_visible": self.viewer_shown,
+            "viewer_shown": self.viewer_shown,
             "child_owned": self.owned_session.is_some(),
             "power_request": self.power_requested,
             "viewer_mode": if self.view_mode == ViewMode::Vnc { "vnc" } else { "rdp" },
@@ -1162,7 +1121,8 @@ impl ViewerApp {
             .agent_cursor_last_at
             .map(|at| at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64)
             .unwrap_or(0);
-        let cursor_visible = self.agent_cursor.is_some()
+        let cursor_visible = !self.args.no_cursor && self.mouse_inside && !self.mouse_over_titlebar()
+            && self.agent_cursor.is_some()
             && cursor_idle_ms < 8_000
             && unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() };
         let mut state = serde_json::json!({
@@ -1187,6 +1147,7 @@ impl ViewerApp {
             "codec": self.args.codec.as_str(),
             "settings_open": self.settings_open,
             "read_only": self.args.read_only,
+            "viewer_input_enabled": self.accepts_input(),
             "connected": self.connected,
             "fps": self.fps,
             "rx_fps": self.rx_fps,
@@ -1196,7 +1157,7 @@ impl ViewerApp {
             "bitmap_copy_us": bitmap_copy_us,
             "credential_saved": self.credential_saved,
             "headless": self.headless_auto_disable,
-            "cursor_overlay": true,
+            "cursor_overlay": !self.args.no_cursor,
             "cursor_events": self.agent_cursor_events,
             "cursor_visible": cursor_visible,
             "cursor_idle_ms": cursor_idle_ms,
@@ -1229,27 +1190,19 @@ impl ViewerApp {
                 .host_cmd_rx
                 .as_ref()
                 .and_then(|rx| rx.try_recv().ok());
-            let Some(command) = command else { break };
-            match command {
-                HostCommand::View { view_only } => {
-                    self.args.read_only = view_only;
-                    self.show_viewer();
-                    self.viewer_shown = true;
-                }
+            let Some(request) = command else { break };
+            if Instant::now() >= request.deadline {
+                continue;
+            }
+            match request.command {
+                HostCommand::View { view_only: true } => self.show_viewer_shielded(),
                 HostCommand::Hide => self.hide_to_tray(),
-                HostCommand::Takeover => {
-                    self.show_viewer();
-                    if self.args.read_only {
-                        self.toggle_control();
-                    }
+                HostCommand::View { view_only: false } | HostCommand::Takeover => {
+                    self.take_control();
                 }
-                HostCommand::Release => {
-                    if !self.args.read_only {
-                        self.toggle_control();
-                    }
-                }
+                HostCommand::Release => self.observe(),
                 HostCommand::VncChild => {
-                    self.show_viewer();
+                    self.show_viewer_shielded();
                     self.switch_view_mode(ViewMode::Vnc);
                 }
                 HostCommand::Stop => {
@@ -1258,6 +1211,7 @@ impl ViewerApp {
                 }
             }
             self.sync_host_state(true);
+            let _ = request.applied.send(());
         }
     }
 
@@ -1404,41 +1358,38 @@ impl ViewerApp {
     }
 
     fn show_viewer(&mut self) {
+        let maximize = self.args.start_maximized && !self.viewer_shown;
+        self.viewer_shown = true;
         unsafe {
-            if IsIconic(self.hwnd).as_bool() {
-                let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            if maximize {
+                let _ = ShowWindow(self.hwnd, SW_MAXIMIZE);
+            } else if self.args.read_only {
+                let how = if IsIconic(self.hwnd).as_bool() { SW_SHOWNOACTIVATE } else { SW_SHOWNA };
+                let _ = ShowWindow(self.hwnd, how);
+                let _ = SetWindowPos(self.hwnd, HWND_TOP, 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             } else {
-                let _ = ShowWindow(self.hwnd, SW_SHOW);
+                let how = if IsIconic(self.hwnd).as_bool() { SW_RESTORE } else { SW_SHOW };
+                let _ = ShowWindow(self.hwnd, how);
             }
-            let _ = SetForegroundWindow(self.hwnd);
+            if !self.args.read_only && SetForegroundWindow(self.hwnd).as_bool() {
+                let _ = SetFocus(self.hwnd);
+            }
+            let _ = InvalidateRect(self.hwnd, None, false);
         }
-        let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
     }
 
-    /// Tray double-click / "打开观察窗" is the look-only entry point: it always
-    /// comes back in the shielded read-only mode instead of restoring whatever
-    /// mode the viewer was last in. Control mode is an explicit action (header
-    /// button or tray "接管控制"); reviving it from the tray meant a restored
-    /// viewer could forward input into the child session (and an active RDP
-    /// surface keeps the session pointer glued to the host pointer).
     fn show_viewer_shielded(&mut self) {
-        self.last_mouse = None;
-        self.pending_move = None;
-        if !self.args.read_only {
-            self.args.read_only = true;
-            self.release_all_keys();
-            self.shield = self.app_mode;
-            self.status = if self.connected {
-                "Connected · observing".to_owned()
-            } else {
-                self.status.clone()
-            };
-            self.update_tray();
-        }
+        self.observe();
         self.show_viewer();
     }
 
     fn hide_to_tray(&mut self) {
+        self.set_settings_open(false);
+        self.observe();
+        if self.resizing() {
+            self.finish_resize();
+        }
         self.mouse_inside = false;
         self.mouse_local = None;
         self.tracking_leave = false;
@@ -1519,33 +1470,6 @@ impl ViewerApp {
                 return;
             }
             let _ = SetForegroundWindow(self.hwnd);
-            // Match TrayMenuRenderer.RoundCorners: the stock popup is the
-            // undocumented #32768 class; round it once Explorer has shown it.
-            std::thread::spawn(|| {
-                std::thread::sleep(Duration::from_millis(80));
-                let hwnd = FindWindowW(w!("#32768"), PCWSTR::null());
-                let Ok(hwnd) = hwnd else {
-                    return;
-                };
-                // The stock #32768 popup draws its 1px light frame at the
-                // window edge. Keep the region one pixel inside that frame
-                // so the frame itself is clipped away; this is the version
-                // that visually removes the white line on this desktop.
-                let mut outer = RECT::default();
-                if GetWindowRect(hwnd, &mut outer).is_ok() {
-                    let width = outer.right - outer.left;
-                    let height = outer.bottom - outer.top;
-                    let region = CreateRoundRectRgn(
-                        1,
-                        1,
-                        (width - 1).max(1),
-                        (height - 1).max(1),
-                        16,
-                        16,
-                    );
-                    let _ = SetWindowRgn(hwnd, region, true);
-                }
-            });
             let command = TrackPopupMenuEx(
                 menu,
                 TPM_RETURNCMD.0 | TPM_RIGHTBUTTON.0,
@@ -1635,14 +1559,8 @@ impl ViewerApp {
             0 => {}
             1 => self.show_viewer_shielded(),
             2 => {
-                self.show_viewer();
-                self.settings_open = true;
-                self.settings_hover = None;
-                // Match SessionSettingsForm.OnShown: populate the Edge
-                // summary as soon as the tray opens the panel, not only when
-                // the header button is used.
-                self.refresh_edge_status();
-                let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
+                self.show_viewer_shielded();
+                self.set_settings_open(true);
             }
             3 => self.open_edge(),
             4 => self.switch_view_mode(ViewMode::Rdp),
@@ -1763,7 +1681,7 @@ impl ViewerApp {
                 y: rect.bottom + 4,
             };
             let _ = ClientToScreen(self.hwnd, &mut point);
-            let _ = SetForegroundWindow(self.hwnd);
+            self.release_inputs();
             let command = TrackPopupMenuEx(
                 menu,
                 TPM_RETURNCMD.0 | TPM_RIGHTBUTTON.0,
@@ -1788,6 +1706,7 @@ impl ViewerApp {
         if self.view_mode == mode {
             return;
         }
+        self.observe();
         if mode == ViewMode::Vnc {
             if self.app_mode {
                 self.toggle_app_mode();
@@ -1874,6 +1793,7 @@ impl ViewerApp {
     }
 
     fn set_error(&mut self, error: String) {
+        self.observe();
         self.error = Some(error);
         self.connected = false;
         self.status = "Connection failed".to_owned();
@@ -2193,18 +2113,15 @@ impl ViewerApp {
     }
 
     fn disarm_shield(&mut self) {
-        self.shield = false;
-        self.args.read_only = false;
-        self.last_mouse = None;
-        self.pending_move = None;
-        self.status = "Connected · control".to_owned();
-        let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
+        self.set_read_only(false);
+        self.show_viewer();
     }
 
     fn shutdown(&mut self) {
+        self.release_inputs();
         self.remove_tray();
-        self.stop_vnc();
         self.stop_transport();
+        self.stop_vnc();
         self.release_startup_quarantine();
     }
 
@@ -2241,6 +2158,21 @@ impl ViewerApp {
     fn on_timer(&mut self) {
         self.process_host_commands();
         let mut full_repaint = false;
+        if let Some(rx) = &self.edge_pending {
+            match rx.try_recv() {
+                Ok(summary) => {
+                    self.edge_status = summary;
+                    self.edge_pending = None;
+                    full_repaint = self.settings_open;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.edge_status = "读取浏览器状态失败".into();
+                    self.edge_pending = None;
+                    full_repaint = self.settings_open;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
         let mut damage: Option<RECT> = None;
         if self.poll_wgc() {
             if let Some(content) = self.content_rect() {
@@ -2357,8 +2289,12 @@ impl ViewerApp {
                     if self.view_mode != ViewMode::Rdp {
                         continue;
                     }
-                    if self.frame.as_ref().map(|f| f.seq) != Some(frame.seq) {
-                        let first = self.frame.is_none();
+                    if self.frame.as_ref().is_none_or(|f| {
+                        f.seq != frame.seq || !Arc::ptr_eq(&f.surface, &frame.surface)
+                    }) {
+                        let first = self.frame.as_ref().is_none_or(|f| {
+                            !Arc::ptr_eq(&f.surface, &frame.surface)
+                        });
                         let dirty = if first || self.settings_open {
                             None
                         } else {
@@ -2484,6 +2420,7 @@ impl ViewerApp {
                 RdpEvent::VncStatus(message) => {
                     self.vnc_status = Some(message.clone());
                     if self.view_mode == ViewMode::Vnc {
+                        self.observe();
                         self.status = message;
                         full_repaint = true;
                     }
@@ -2579,6 +2516,7 @@ impl ViewerApp {
                     full_repaint = true;
                 }
                 RdpEvent::Disconnected => {
+                    self.observe();
                     self.connected = false;
                     if self.error.is_none() {
                         self.status = "Disconnected".to_owned();
@@ -2615,6 +2553,11 @@ impl ViewerApp {
         self.flush_mouse_move(false);
         self.maybe_retry();
         self.sync_host_state(false);
+        // Keep consuming transport events while hidden, but defer painting
+        // until show/restore, which always invalidates the entire surface.
+        if !unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() } {
+            return;
+        }
         if full_repaint {
             let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
         } else if let Some(rect) = damage {
@@ -2690,6 +2633,10 @@ impl ViewerApp {
         if hidden {
             return;
         }
+        let topmost = unsafe { GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0 != 0;
+        if topmost == (self.always_on_top && !maximized) {
+            return;
+        }
         let insert_after = if self.always_on_top && !maximized {
             HWND_TOPMOST
         } else {
@@ -2754,7 +2701,21 @@ impl ViewerApp {
         }
     }
 
+    // Background windows may receive capture messages only while the
+    // pointer is over them. Sample only during an explicit local drag, and
+    // finish on release even if the pointer left the window between frames.
+    fn track_drag(&mut self) {
+        if self.resizing() {
+            if unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) } < 0 {
+                self.update_resize();
+            } else {
+                self.finish_resize();
+            }
+        }
+    }
+
     fn begin_resize(&mut self, hit: u32) {
+        self.release_inputs();
         let mut point = POINT::default();
         let mut rect = RECT::default();
         unsafe {
@@ -2771,19 +2732,30 @@ impl ViewerApp {
     }
 
     fn update_resize(&mut self) {
+        let mut point = POINT::default();
+        if unsafe { GetCursorPos(&mut point) }.is_ok() {
+            self.resize_to(point);
+        }
+    }
+
+    fn resize_to(&mut self, point: POINT) {
         let (Some(hit), Some((origin_x, origin_y, start))) =
             (self.resize_hit, self.resize_origin)
         else {
             return;
         };
-        let mut point = POINT::default();
-        let _ = unsafe { GetCursorPos(&mut point) };
         let dx = point.x - origin_x;
         let dy = point.y - origin_y;
         let min_w = self.s(MIN_CLIENT_W).max(320);
         let min_h = self.s(MIN_CLIENT_H).max(220);
         let mut rect = start;
         match hit {
+            HTCAPTION => {
+                rect.left += dx;
+                rect.right += dx;
+                rect.top += dy;
+                rect.bottom += dy;
+            }
             HTLEFT => {
                 rect.left = (start.left + dx).min(start.right - min_w);
             }
@@ -2814,6 +2786,10 @@ impl ViewerApp {
             }
             _ => {}
         }
+        let mut current = RECT::default();
+        if unsafe { GetWindowRect(self.hwnd, &mut current) }.is_ok() && rect == current {
+            return;
+        }
         let _ = unsafe {
             SetWindowPos(
                 self.hwnd,
@@ -2828,9 +2804,10 @@ impl ViewerApp {
     }
 
     fn finish_resize(&mut self) {
-        let _ = unsafe { ReleaseCapture() };
-        self.resize_hit = None;
-        self.resize_origin = None;
+        self.cancel_resize();
+        if unsafe { GetCapture() } == self.hwnd {
+            let _ = unsafe { ReleaseCapture() };
+        }
         self.save_bounds();
     }
 
@@ -2840,7 +2817,7 @@ impl ViewerApp {
     }
 
     fn save_bounds(&self) {
-        if self.is_fullscreen || unsafe { IsZoomed(self.hwnd) }.as_bool() {
+        if self.is_fullscreen || self.settings_open || unsafe { IsZoomed(self.hwnd).as_bool() || IsIconic(self.hwnd).as_bool() } {
             return;
         }
         save_viewer_geometry(self.hwnd);
@@ -3136,7 +3113,10 @@ impl ViewerApp {
                 );
             }
 
-            let state_text = if self.app_mode && self.shield {
+            let state_text = if width < self.s(480) {
+                if self.error.is_some() { "连接错误" }
+                else if self.args.read_only { "只读" } else { "可控" }
+            } else if self.app_mode && self.shield {
                 "只读观察 · 键鼠已屏蔽"
             } else if self.view_mode == ViewMode::Vnc {
                 if self.vnc_status.is_some() {
@@ -3175,7 +3155,7 @@ impl ViewerApp {
             let pill_w = self.s(24).max(12)
                 + text_width(self.font_small, state_text)
                 + self.s(10).max(6);
-            let pill_right_limit = width - self.s(440).max(150);
+            let pill_right_limit = width - self.s(if width < self.s(480) { 258 } else if compact { 310 } else { 512 });
             if pill_x + pill_w < pill_right_limit {
                 draw_status_pill(
                     memdc,
@@ -3208,7 +3188,7 @@ impl ViewerApp {
                     RECT {
                         left: meta_left,
                         top: 0,
-                        right: width - self.s(440).max(150),
+                        right: pill_right_limit,
                         bottom: header,
                     },
                     self.font_tiny,
@@ -3517,11 +3497,11 @@ impl ViewerApp {
                 if saved != 0 {
                     let _ = unsafe { RestoreDC(memdc, saved) };
                 }
-                // Control input is local: the remote pointer is delayed and
-                // can be hidden or fully transparent, which left the surface
-                // with no cursor at all. Always paint the local arrow instead.
-                self.draw_agent_cursor(memdc, fit, &frame, src_x, src_y, clip);
-                self.draw_local_cursor(memdc, clip);
+                // Windows owns the real arrow, including during control.
+                // Only the child agent's independent marker belongs in the frame.
+                if !self.args.no_cursor {
+                    self.draw_agent_cursor(memdc, fit, &frame, src_x, src_y, clip);
+                }
                 if self.app_mode && self.shield {
                     self.draw_shield(memdc, fit);
                 }
@@ -3600,12 +3580,15 @@ impl ViewerApp {
             RECT {
                 left: pad,
                 top: text_top,
-                right: width - self.s(250).max(90),
+                right: if width < self.s(580) { width - pad } else { width - self.s(250) },
                 bottom: height - self.s(2),
             },
             self.font_tiny,
             if self.error.is_some() { rgb(255, 255, 255) } else { rgb(160, 160, 160) },
         );
+        if width < self.s(580) {
+            return;
+        }
         let right = if !self.gfx_label.is_empty() {
             format!(
                 "{}  ·  {}  ·  UI {:.0}%",
@@ -3877,6 +3860,43 @@ impl ViewerApp {
         }
     }
 
+    fn set_settings_open(&mut self, open: bool) {
+        if self.settings_open == open {
+            return;
+        }
+        self.release_inputs();
+        self.settings_hover = None;
+        self.settings_open = open;
+        // The settings panel has a fixed layout. Temporarily make room
+        // for it without changing the user's saved small-window bounds.
+        unsafe {
+            if !self.is_fullscreen && !IsZoomed(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() {
+                if open {
+                    let mut r = RECT::default();
+                    if GetWindowRect(self.hwnd, &mut r).is_ok() {
+                        let w = (r.right - r.left).max(self.s(SETTINGS_W + 24));
+                        let h = (r.bottom - r.top).max(self.s(SETTINGS_H + CONTENT_CHROME_H + 24));
+                        if w > r.right - r.left || h > r.bottom - r.top {
+                            self.before_settings = Some(r);
+                            let work = monitor_work_area(r);
+                            let (x, y, w, h) = constrain_bounds(work, (r.left, r.top, w, h), self.ui_scale);
+                            let _ = SetWindowPos(self.hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+                        }
+                    }
+                } else if let Some(r) = self.before_settings.take() {
+                    let _ = SetWindowPos(self.hwnd, None, r.left, r.top, r.right - r.left,
+                        r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+            }
+            let _ = InvalidateRect(self.hwnd, None, false);
+        }
+        if open {
+            self.refresh_edge_status();
+        } else {
+            self.before_settings = None;
+        }
+    }
+
     fn current_settings_panel(&self, content: RECT) -> RECT {
         let base = settings_panel(content, self.ui_scale);
         let Some((left, top)) = self.settings_position else {
@@ -4033,25 +4053,16 @@ impl ViewerApp {
             HeaderAction::Mode => self.show_mode_menu(),
             HeaderAction::Edge => self.open_edge(),
             HeaderAction::Fit => self.fit_window_to_content(),
-            HeaderAction::Settings => {
-                self.settings_open = !self.settings_open;
-                self.settings_hover = None;
-                if self.settings_open {
-                    // Match SessionSettingsForm.OnShown: the Edge summary is
-                    // populated as the panel opens, not left at "尚未读取".
-                    self.refresh_edge_status();
-                }
-                let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
-            }
+            HeaderAction::Settings => self.set_settings_open(!self.settings_open),
             HeaderAction::Minimize => {
                 // Normal app semantics: minimize keeps the taskbar button,
                 // so the user can restore from the taskbar. Closing (or the
                 // tray command) is what hides the window to the tray.
-                self.settings_open = false;
-                self.settings_hover = None;
+                self.set_settings_open(false);
                 let _ = unsafe { ShowWindow(self.hwnd, SW_MINIMIZE) };
             }
             HeaderAction::Maximize => {
+                self.set_settings_open(false);
                 let maximized = unsafe { IsZoomed(self.hwnd) }.as_bool();
                 if !maximized {
                     let mut rect = RECT::default();
@@ -4060,7 +4071,8 @@ impl ViewerApp {
                     }
                     let _ = unsafe { ShowWindow(self.hwnd, SW_MAXIMIZE) };
                 } else {
-                    let _ = unsafe { ShowWindow(self.hwnd, SW_RESTORE) };
+                    let how = if self.args.read_only { SW_SHOWNOACTIVATE } else { SW_RESTORE };
+                    let _ = unsafe { ShowWindow(self.hwnd, how) };
                     if let Some(bounds) = self.pip_bounds {
                         let _ = unsafe {
                             SetWindowPos(
@@ -4070,7 +4082,7 @@ impl ViewerApp {
                                 bounds.top,
                                 (bounds.right - bounds.left).max(self.s(MIN_CLIENT_W)),
                                 (bounds.bottom - bounds.top).max(self.s(MIN_CLIENT_H)),
-                                SWP_NOZORDER,
+                                SWP_NOZORDER | SWP_NOACTIVATE,
                             )
                         };
                     }
@@ -4087,23 +4099,42 @@ impl ViewerApp {
     }
 
     fn toggle_control(&mut self) {
-        let taking = self.args.read_only;
-        if taking {
-            // Taking control while the APP-only mask is up used to leave
-            // shield=true, so the button turned green but every click was
-            // still swallowed. Drop out of APP-only first, then grant input.
-            if self.app_mode {
-                self.toggle_app_mode();
-            }
-            self.args.read_only = false;
-            self.shield = false;
-            self.status = "Connected · control".to_owned();
+        if self.args.read_only {
+            self.take_control();
         } else {
-            self.args.read_only = true;
-            self.release_all_keys();
-            self.status = "Connected · observing".to_owned();
+            self.observe();
         }
-        let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
+    }
+
+    fn take_control(&mut self) {
+        if self.app_mode {
+            self.toggle_app_mode();
+        }
+        self.set_settings_open(false);
+        self.set_read_only(false);
+        self.show_viewer();
+    }
+
+    fn observe(&mut self) {
+        self.set_read_only(true);
+    }
+
+    fn set_read_only(&mut self, read_only: bool) {
+        self.release_inputs();
+        self.shield = read_only && self.app_mode;
+        if self.args.read_only == read_only {
+            return;
+        }
+        self.args.read_only = read_only;
+        unsafe {
+            let style = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32;
+            let style = (style & !WS_EX_NOACTIVATE.0) | viewer_ex_style(read_only).0;
+            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, style as isize);
+            let _ = InvalidateRect(self.hwnd, None, false);
+        }
+        if self.connected {
+            self.status = if read_only { "Connected · observing" } else { "Connected · control" }.into();
+        }
         self.update_tray();
     }
 
@@ -4129,11 +4160,10 @@ impl ViewerApp {
     }
 
     fn toggle_app_mode(&mut self) {
+        self.observe();
         self.app_mode = !self.app_mode;
         self.cursor_rect = None;
         if self.app_mode {
-            self.read_only_before_app = self.args.read_only;
-            self.args.read_only = true;
             self.shield = true;
             self.shield_at = Instant::now();
             self.app_error = None;
@@ -4158,7 +4188,6 @@ impl ViewerApp {
             self.app_message = None;
             self.app_error = None;
             self.shield = false;
-            self.args.read_only = self.read_only_before_app;
         }
         let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
     }
@@ -4234,7 +4263,19 @@ impl ViewerApp {
     }
 
     fn refresh_edge_status(&mut self) {
+        if self.edge_pending.is_some() {
+            return;
+        }
         self.edge_status = "浏览器状态：读取中…".to_owned();
+        let (tx, rx) = mpsc::channel();
+        self.edge_pending = Some(rx);
+        let _ = std::thread::Builder::new().name("viewer-browser-status".into()).spawn(move || {
+            let _ = tx.send(Self::edge_summary());
+        });
+        let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
+    }
+
+    fn edge_summary() -> String {
         match crate::appfocus::edge_status() {
             Ok(value) => {
                 let profile = value
@@ -4309,17 +4350,17 @@ impl ViewerApp {
                     }
                 };
                 let exists = Path::new(profile).is_dir();
-                self.edge_status = format!(
+                format!(
                     "{browser_label} profile：{profile}{}\n版本：{version}\n状态：{state}\nCDP：{cdp}（仅浏览器运行时）",
                     if exists { "" } else { "（未创建）" }
-                );
+                )
             }
-            Err(error) => self.edge_status = format!("读取浏览器状态失败：{error:#}"),
+            Err(error) => format!("读取浏览器状态失败：{error:#}"),
         }
-        let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
     }
 
     fn reconnect(&mut self) {
+        self.observe();
         if self.is_fullscreen {
             self.toggle_fullscreen();
         }
@@ -4461,6 +4502,7 @@ impl ViewerApp {
     }
 
     fn stop_transport(&mut self) {
+        self.release_inputs();
         if let Some(rdp) = self.rdp.take() {
             rdp.stop.store(true, std::sync::atomic::Ordering::SeqCst);
             let _ = rdp.input.send(InputCommand::Close);
@@ -4545,10 +4587,11 @@ impl ViewerApp {
             }
         }
         self.shutdown();
-        let _ = unsafe { DestroyWindow(self.hwnd) };
+        let _ = unsafe { PostMessageW(self.hwnd, WM_EXIT_VIEWER, WPARAM(0), LPARAM(0)) };
     }
 
     fn logoff_current_session(&mut self, exit: bool) {
+        self.observe();
         let Some(session_id) = self.session_id.or_else(crate::childsession::child_session_id)
         else {
             self.settings_notice = Some("当前没有可注销的子会话".to_owned());
@@ -4580,7 +4623,7 @@ impl ViewerApp {
         }
         if exit {
             self.shutdown();
-            let _ = unsafe { DestroyWindow(self.hwnd) };
+            let _ = unsafe { PostMessageW(self.hwnd, WM_EXIT_VIEWER, WPARAM(0), LPARAM(0)) };
         } else {
             self.update_tray();
             let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
@@ -4592,6 +4635,7 @@ impl ViewerApp {
     }
 
     fn restart_child_session(&mut self) {
+        self.observe();
         if !self.connected {
             self.start_child_session_action();
             return;
@@ -4660,8 +4704,7 @@ impl ViewerApp {
                 }
             }
             SettingsAction::HideToTray => {
-                self.settings_open = false;
-                self.settings_hover = None;
+                self.set_settings_open(false);
                 self.hide_to_tray();
             }
             SettingsAction::Credentials => self.open_credentials_dialog(),
@@ -4687,8 +4730,7 @@ impl ViewerApp {
                 // Old SessionSettingsForm's 关闭窗口 only closed the settings
                 // dialog; it never hid the viewer.  Do the same here: dismiss
                 // the in-window panel and leave the observation window as-is.
-                self.settings_open = false;
-                self.settings_hover = None;
+                self.set_settings_open(false);
             }
             SettingsAction::Headless => {
                 self.headless_auto_disable = !self.headless_auto_disable;
@@ -4699,8 +4741,7 @@ impl ViewerApp {
                 ));
             }
             SettingsAction::Dismiss => {
-                self.settings_open = false;
-                self.settings_hover = None;
+                self.set_settings_open(false);
             }
         }
         let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
@@ -4982,6 +5023,7 @@ impl ViewerApp {
     }
 
     fn on_mouse_leave(&mut self) {
+        self.pending_move = None;
         self.mouse_inside = false;
         self.mouse_local = None;
         self.tracking_leave = false;
@@ -4991,20 +5033,7 @@ impl ViewerApp {
 
     fn on_mouse_move(&mut self, x: i32, y: i32) {
         let was_over_titlebar = self.mouse_over_titlebar();
-        let previous_local = self.mouse_local;
         self.mouse_local = Some((x, y));
-        // The controlling surface hides the system cursor; keep the custom
-        // arrow's old and new cells dirty so it never leaves a trail.
-        if !self.args.read_only {
-            if let Some((old_x, old_y)) = previous_local {
-                if let Some(rect) = self.local_cursor_rect_at(old_x, old_y) {
-                    let _ = unsafe { InvalidateRect(self.hwnd, Some(&rect), false) };
-                }
-            }
-            if let Some(rect) = self.local_cursor_rect_at(x, y) {
-                let _ = unsafe { InvalidateRect(self.hwnd, Some(&rect), false) };
-            }
-        }
         if was_over_titlebar != self.mouse_over_titlebar() {
             let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
         }
@@ -5014,13 +5043,13 @@ impl ViewerApp {
         if self.settings_open {
             let hover = self.settings_hit(x, y);
             if hover != self.settings_hover {
-                wgc_log(&format!("settings hover x={x} y={y} -> {hover:?}"));
                 self.settings_hover = hover;
                 let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
             }
             return;
         }
         if y < self.header_height() {
+            self.pending_move = None;
             let hover = self.hit_header(x, y);
             if hover != self.hover_action {
                 self.hover_action = hover;
@@ -5039,8 +5068,7 @@ impl ViewerApp {
         // must never move the remote pointer. Sending MOVE here made the
         // remote cursor chase the local one over RDP and was the main source
         // of the "viewer steals the mouse and lags" feeling.
-        if self.args.read_only {
-            self.last_mouse = None;
+        if !self.accepts_input() {
             self.pending_move = None;
             return;
         }
@@ -5065,17 +5093,41 @@ impl ViewerApp {
             if let Some(rect) = union_cursor(old, self.cursor_rect_now()) {
                 let _ = unsafe { InvalidateRect(self.hwnd, Some(&rect), false) };
             }
+        } else {
+            self.pending_move = None;
         }
     }
 
+    fn accepts_input(&self) -> bool {
+        !self.args.read_only && !self.shield && !self.settings_open && !self.resizing()
+            && self.frame.is_some()
+            && match self.view_mode {
+                ViewMode::Rdp => self.connected,
+                ViewMode::Vnc => self.vnc_status.is_none() && self.vnc.is_some(),
+            }
+            && unsafe {
+                GetForegroundWindow() == self.hwnd && GetFocus() == self.hwnd
+                    && IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool()
+            }
+    }
+
     fn on_mouse_button(&mut self, button: MouseButton, down: bool, x: i32, y: i32) {
-        if self.app_mode && self.shield {
+        if !self.accepts_input() {
+            if !down && self.vnc_pointer_mask() != 0 {
+                self.release_inputs();
+            }
             return;
         }
-        if self.args.read_only {
+        let held = match button {
+            MouseButton::Left => self.left_down,
+            MouseButton::Right => self.right_down,
+            MouseButton::Middle => self.middle_down,
+        };
+        // Ignore the release of a local control (including the takeover button).
+        if held == down {
             return;
         }
-        let Some((rx, ry)) = self.map_mouse(x, y) else {
+        let Some((rx, ry)) = self.map_mouse(x, y).or_else(|| if held { self.last_mouse } else { None }) else {
             return;
         };
         let flag = match button {
@@ -5102,22 +5154,29 @@ impl ViewerApp {
         self.send_mouse(PointerFlags::MOVE, 0, rx, ry);
         self.send_mouse(flags, 0, rx, ry);
         self.last_move_sent = Instant::now();
+        unsafe {
+            if down {
+                let _ = SetCapture(self.hwnd);
+            } else if self.vnc_pointer_mask() == 0 && GetCapture() == self.hwnd {
+                let _ = ReleaseCapture();
+            }
+        }
     }
 
-    fn on_wheel(&mut self, delta: i16) {
-        if self.app_mode && self.shield {
+    fn on_wheel(&mut self, delta: i16, x: i32, y: i32) {
+        if !self.accepts_input() || delta == 0 {
             return;
         }
-        if self.args.read_only {
-            return;
-        }
-        let Some((rx, ry)) = self.last_mouse else { return };
+        let Some((rx, ry)) = self.map_mouse(x, y) else { return };
+        self.pending_move = None;
+        self.last_mouse = Some((rx, ry));
+        self.send_mouse(PointerFlags::MOVE, 0, rx, ry);
         let mut flags = PointerFlags::VERTICAL_WHEEL;
         if delta < 0 {
             flags |= PointerFlags::WHEEL_NEGATIVE;
         }
         let units = (delta / 120) as i16;
-        self.send_mouse(flags, if units == 0 { 1 } else { units }, rx, ry);
+        self.send_mouse(flags, if units == 0 { delta.signum() } else { units }, rx, ry);
     }
 
     fn on_key(&mut self, vk: u32, down: bool, extended_hint: bool) -> bool {
@@ -5130,13 +5189,10 @@ impl ViewerApp {
         // A read-only window must never forward keystrokes into the child
         // session. Viewer shortcuts (Ctrl+Shift+…, F11, Esc) are handled in
         // WndProc before this point; everything else is swallowed.
-        if self.args.read_only {
+        if !self.accepts_input() {
             return true;
         }
         if self.view_mode == ViewMode::Vnc {
-            if self.args.read_only {
-                return true;
-            }
             let Some(keysym) = vk_to_keysym(vk) else {
                 return true;
             };
@@ -5144,8 +5200,8 @@ impl ViewerApp {
                 if !self.vnc_pressed.insert(keysym) {
                     return true;
                 }
-            } else {
-                self.vnc_pressed.remove(&keysym);
+            } else if !self.vnc_pressed.remove(&keysym) {
+                return true;
             }
             if let Some(vnc) = &self.vnc {
                 vnc.key(keysym, down);
@@ -5162,8 +5218,8 @@ impl ViewerApp {
         if down && !self.pressed_keys.insert(pressed_key) {
             return true;
         }
-        if !down {
-            self.pressed_keys.remove(&pressed_key);
+        if !down && !self.pressed_keys.remove(&pressed_key) {
+            return true;
         }
         let mut flags = if down { KeyboardFlags::empty() } else { KeyboardFlags::RELEASE };
         if extended {
@@ -5171,6 +5227,29 @@ impl ViewerApp {
         }
         self.send_input(FastPathInputEvent::KeyboardEvent(flags, code));
         true
+    }
+
+    // Release on the original transport before enabling read-only or
+    // changing modes. A queued MOVE must never outlive the input grant.
+    fn release_inputs(&mut self) {
+        self.pending_move = None;
+        self.release_all_keys();
+        let held = self.vnc_pointer_mask();
+        self.left_down = false;
+        self.right_down = false;
+        self.middle_down = false;
+        if let Some((x, y)) = self.last_mouse.take() {
+            for (mask, flag) in [(1, PointerFlags::LEFT_BUTTON),
+                                 (2, PointerFlags::MIDDLE_BUTTON_OR_WHEEL),
+                                 (4, PointerFlags::RIGHT_BUTTON)] {
+                if held & mask != 0 {
+                    self.send_mouse(flag, 0, x, y);
+                }
+            }
+        }
+        if held != 0 && unsafe { GetCapture() } == self.hwnd {
+            let _ = unsafe { ReleaseCapture() };
+        }
     }
 
     fn release_all_keys(&mut self) {
@@ -5216,6 +5295,9 @@ impl ViewerApp {
             return None;
         }
         let fit = self.fitted_rect(content, i32::from(frame.width()), i32::from(frame.height()));
+        if x < fit.left || x >= fit.right || y < fit.top || y >= fit.bottom {
+            return None;
+        }
         let dst_w = (fit.right - fit.left).max(1) as f64;
         let dst_h = (fit.bottom - fit.top).max(1) as f64;
         let nx = src_x as f64 + (x - fit.left) as f64 / dst_w * src_w as f64;
@@ -5232,6 +5314,13 @@ impl ViewerApp {
     }
 
     fn flush_mouse_move(&mut self, force: bool) {
+        if self.pending_move.is_none() {
+            return;
+        }
+        if !self.accepts_input() {
+            self.pending_move = None;
+            return;
+        }
         if self.view_mode == ViewMode::Vnc {
             if let Some((x, y)) = self.pending_move.take() {
                 if let Some(vnc) = &self.vnc {
@@ -5461,88 +5550,6 @@ impl ViewerApp {
         true
     }
 
-    /// Bounding box of the custom arrow for damage tracking. The viewer hides
-    /// the system cursor over the remote surface; without this fallback a
-    /// session that never publishes a remote pointer bitmap has no cursor at
-    /// all.
-    fn local_cursor_rect_at(&self, x: i32, y: i32) -> Option<RECT> {
-        if self.args.read_only
-            || !self.mouse_inside
-            || self.mouse_over_titlebar()
-            || self.settings_open
-            || self.app_mode && self.shield
-        {
-            return None;
-        }
-        let content = self.content_rect()?;
-        if x < content.left || x >= content.right || y < content.top || y >= content.bottom {
-            return None;
-        }
-        let unit = self.s(32).max(16);
-        let pad = self.s(1).max(2);
-        let rect = RECT {
-            left: x - pad,
-            top: y - pad,
-            right: x + unit + pad,
-            bottom: y + unit + pad,
-        };
-        let clipped = intersect(rect, content);
-        (clipped.right > clipped.left && clipped.bottom > clipped.top).then_some(clipped)
-    }
-
-    fn draw_local_cursor(&mut self, hdc: HDC, clip: RECT) -> bool {
-        if self.args.read_only
-            || !self.mouse_inside
-            || self.mouse_over_titlebar()
-            || self.settings_open
-            || self.app_mode && self.shield
-        {
-            return false;
-        }
-        let mut point = POINT::default();
-        if unsafe { GetCursorPos(&mut point) }.is_err() {
-            return false;
-        }
-        if !unsafe { ScreenToClient(self.hwnd, &mut point) }.as_bool() {
-            return false;
-        }
-        let Some(rect) = self.local_cursor_rect_at(point.x, point.y) else {
-            return false;
-        };
-        if !intersects(rect, clip) {
-            return false;
-        }
-        let size = self.s(32).max(16);
-        let x = point.x;
-        let y = point.y;
-        // Use the native Windows arrow as the locally painted shape. It keeps
-        // the exact proportions and hotspot users expect, while the system
-        // cursor itself stays hidden over the control surface.
-        unsafe {
-            let Ok(cursor) = LoadCursorW(None, IDC_ARROW) else {
-                return false;
-            };
-            let saved = SaveDC(hdc);
-            let _ = IntersectClipRect(hdc, clip.left, clip.top, clip.right, clip.bottom);
-            let _ = DrawIconEx(
-                hdc,
-                x,
-                y,
-                HICON(cursor.0),
-                size,
-                size,
-                0,
-                None,
-                DI_NORMAL,
-            );
-            if saved != 0 {
-                let _ = RestoreDC(hdc, saved);
-            }
-        }
-        self.cursor_rect = Some(rect);
-        true
-    }
-
     fn draw_agent_cursor(
         &self,
         hdc: HDC,
@@ -5639,11 +5646,6 @@ impl Drop for ViewerApp {
         self.shutdown();
         self.release_backbuffer();
         self.release_pointer_cache();
-        unsafe {
-            // The 1 ms timer resolution requested in WmCreate is process-wide;
-            // a tray icon is long-lived, so it has to be handed back.
-            let _ = timeEndPeriod(1);
-        }
         unsafe {
             for font in [self.font_title, self.font_body, self.font_small, self.font_menu, self.font_tiny, self.font_icon] {
                 if !font.0.is_null() {
@@ -5770,7 +5772,10 @@ unsafe extern "system" fn wndproc(
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
-        WM_MOUSEACTIVATE => LRESULT(1), // MA_ACTIVATE: never swallow the first click
+        WM_MOUSEACTIVATE => {
+            let mode = if app.is_some_and(|a| a.args.read_only) { MA_NOACTIVATE } else { MA_ACTIVATE };
+            LRESULT(mode as isize)
+        }
         WM_NCCALCSIZE => {
             if wparam.0 != 0 {
                 LRESULT(0)
@@ -5794,7 +5799,7 @@ unsafe extern "system" fn wndproc(
         }
         WM_NCHITTEST => {
             if let Some(app) = app {
-                if app.is_fullscreen || IsZoomed(hwnd).as_bool() {
+                if app.is_fullscreen || app.settings_open || IsZoomed(hwnd).as_bool() {
                     return LRESULT(HTCLIENT as isize);
                 }
                 let x = (lparam.0 & 0xffff) as i16 as i32;
@@ -5832,6 +5837,9 @@ unsafe extern "system" fn wndproc(
         }
         WM_SIZE => {
             if let Some(app) = app {
+                if IsIconic(hwnd).as_bool() {
+                    app.observe();
+                }
                 app.update_scale();
                 app.apply_topmost();
             }
@@ -5853,6 +5861,7 @@ unsafe extern "system" fn wndproc(
         }
         WM_TIMER => {
             if let Some(app) = app {
+                app.track_drag();
                 app.on_timer();
             }
             LRESULT(0)
@@ -5869,8 +5878,8 @@ unsafe extern "system" fn wndproc(
                     app.update_resize();
                     return LRESULT(0);
                 }
-                let x = lparam.0 as i32 & 0xffff;
-                let y = ((lparam.0 >> 16) & 0xffff) as i32;
+                let x = lparam.0 as i16 as i32;
+                let y = (lparam.0 >> 16) as i16 as i32;
                 app.note_mouse_enter();
                 app.on_mouse_move(x, y);
             }
@@ -5884,8 +5893,8 @@ unsafe extern "system" fn wndproc(
         }
         WM_LBUTTONDBLCLK => {
             if let Some(app) = app {
-                let x = lparam.0 as i32 & 0xffff;
-                let y = ((lparam.0 >> 16) & 0xffff) as i32;
+                let x = lparam.0 as i16 as i32;
+                let y = (lparam.0 >> 16) as i16 as i32;
                 let on_header = !app.is_fullscreen
                     && y >= 0
                     && y < app.header_height()
@@ -5896,6 +5905,7 @@ unsafe extern "system" fn wndproc(
                 }
                 if !app.is_fullscreen
                     && app.args.read_only
+                    && !app.settings_open
                     && !app.app_mode
                     && app
                         .content_rect()
@@ -5915,7 +5925,6 @@ unsafe extern "system" fn wndproc(
                 // child session only ever sees a single click.
                 if !app.settings_open {
                     app.on_mouse_button(MouseButton::Left, true, x, y);
-                    let _ = unsafe { SetFocus(hwnd) };
                 }
             }
             LRESULT(0)
@@ -5930,8 +5939,8 @@ unsafe extern "system" fn wndproc(
                 if msg == WM_LBUTTONUP && app.end_settings_drag() {
                     return LRESULT(0);
                 }
-                let x = lparam.0 as i32 & 0xffff;
-                let y = ((lparam.0 >> 16) & 0xffff) as i32;
+                let x = lparam.0 as i16 as i32;
+                let y = (lparam.0 >> 16) as i16 as i32;
                 let button = match msg {
                     WM_LBUTTONDOWN | WM_LBUTTONUP => MouseButton::Left,
                     WM_RBUTTONDOWN | WM_RBUTTONUP => MouseButton::Right,
@@ -5939,33 +5948,12 @@ unsafe extern "system" fn wndproc(
                 };
                 let down = matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN);
                 if down && matches!(button, MouseButton::Left) {
-                    wgc_log(&format!(
-                        "lbutton down x={x} y={y} hwnd={:?} open={} full={} header={}",
-                        hwnd, app.settings_open, app.is_fullscreen, app.header_height()
-                    ));
                     if let Some(action) = app.hit_header(x, y) {
-                        wgc_log(&format!("header click x={x} y={y} action={action:?}"));
                         app.perform_header_action(action);
                         return LRESULT(0);
                     }
                     if app.settings_open {
-                        if let Some(content) = app.content_rect() {
-                            let panel = app.current_settings_panel(content);
-                            wgc_log(&format!(
-                                "settings click x={x} y={y} scale={:.4} content={},{},{},{} panel={},{},{},{}",
-                                app.ui_scale,
-                                content.left,
-                                content.top,
-                                content.right,
-                                content.bottom,
-                                panel.left,
-                                panel.top,
-                                panel.right,
-                                panel.bottom
-                            ));
-                        }
                         if let Some(action) = app.settings_hit(x, y) {
-                            wgc_log(&format!("settings action {action:?}"));
                             app.apply_settings_action(action);
                         } else if let Some(content) = app.content_rect() {
                             let panel = app.current_settings_panel(content);
@@ -5996,64 +5984,35 @@ unsafe extern "system" fn wndproc(
                             }
                         }
                     }
-                    if !app.is_fullscreen && y < app.header_height() {
-                        let mut point = POINT { x, y };
-                        let _ = unsafe { ClientToScreen(hwnd, &mut point) };
-                        let _ = unsafe { ReleaseCapture() };
-                        let packed = ((point.y as isize) << 16) | (point.x as isize & 0xffff);
-                        let _ = unsafe {
-                            SendMessageW(
-                                hwnd,
-                                WM_NCLBUTTONDOWN,
-                                WPARAM(HTCAPTION as usize),
-                                LPARAM(packed),
-                            )
-                        };
-                        return LRESULT(0);
-                    }
-                    // Read-only is a picture-in-picture surface: drag from the
-                    // remote image moves the window, matching HostForm. When
-                    // controlling, clicks belong to the child session.
-                    if app.args.read_only
-                        && !app.app_mode
-                        && !unsafe { IsZoomed(hwnd) }.as_bool()
-                        && app
-                            .content_rect()
-                            .map(|content| {
-                                x >= content.left
-                                    && x < content.right
-                                    && y >= content.top
-                                    && y < content.bottom
-                            })
-                            .unwrap_or(false)
-                    {
-                        let mut point = POINT { x, y };
-                        let _ = unsafe { ClientToScreen(hwnd, &mut point) };
-                        let _ = unsafe { ReleaseCapture() };
-                        let packed = ((point.y as isize) << 16) | (point.x as isize & 0xffff);
-                        let _ = unsafe {
-                            SendMessageW(
-                                hwnd,
-                                WM_NCLBUTTONDOWN,
-                                WPARAM(HTCAPTION as usize),
-                                LPARAM(packed),
-                            )
-                        };
-                        app.save_bounds();
+                    let caption = y < app.header_height();
+                    let picture = app.args.read_only && !app.app_mode
+                        && app.content_rect().is_some_and(|r| x >= r.left && x < r.right
+                            && y >= r.top && y < r.bottom);
+                    if !app.is_fullscreen && (caption || picture) {
+                        if !IsZoomed(hwnd).as_bool() {
+                            app.begin_resize(HTCAPTION);
+                        } else if caption {
+                            // The shell implements drag-to-restore for maximized windows.
+                            let mut point = POINT { x, y };
+                            let _ = ClientToScreen(hwnd, &mut point);
+                            let packed = ((point.y as isize) << 16) | (point.x as isize & 0xffff);
+                            let _ = SendMessageW(hwnd, WM_NCLBUTTONDOWN,
+                                WPARAM(HTCAPTION as usize), LPARAM(packed));
+                        }
                         return LRESULT(0);
                     }
                 }
                 app.on_mouse_button(button, down, x, y);
-                if down {
-                    let _ = unsafe { SetFocus(hwnd) };
-                }
             }
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
             if let Some(app) = app {
                 let delta = ((wparam.0 >> 16) & 0xffff) as i16;
-                app.on_wheel(delta);
+                let mut pt = POINT { x: lparam.0 as i16 as i32, y: (lparam.0 >> 16) as i16 as i32 };
+                if ScreenToClient(hwnd, &mut pt).as_bool() {
+                    app.on_wheel(delta, pt.x, pt.y);
+                }
             }
             LRESULT(0)
         }
@@ -6111,42 +6070,9 @@ unsafe extern "system" fn wndproc(
             }
             LRESULT(0)
         }
-        WM_SETCURSOR => {
-            if ((lparam.0 as u32) & 0xffff) == HTCLIENT {
-                {
-                    let mut point = POINT::default();
-                    let _ = unsafe { GetCursorPos(&mut point) };
-                    let _ = unsafe { ScreenToClient(hwnd, &mut point) };
-                    let mut client = RECT::default();
-                    let _ = unsafe { GetClientRect(hwnd, &mut client) };
-                    let (header, footer, settings_open, read_only, has_surface) =
-                        app.map_or((0, 0, false, false, false), |app| {
-                            (
-                                app.header_height(),
-                                app.footer_height(),
-                                app.settings_open,
-                                app.args.read_only,
-                                app.frame.is_some()
-                                    || app.app_mode
-                                        && (app.wgc_frame.is_some() || app.wgc_error.is_some()),
-                            )
-                        });
-                    let over_chrome = point.y < header || point.y >= client.bottom - footer;
-                    let cursor = if settings_open || over_chrome || read_only || !has_surface {
-                        unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default()
-                    } else {
-                        HCURSOR(ptr::null_mut())
-                    };
-                    let _ = unsafe { SetCursor(cursor) };
-                }
-                LRESULT(1)
-            } else {
-                DefWindowProcW(hwnd, msg, wparam, lparam)
-            }
-        }
         WM_KILLFOCUS => {
             if let Some(app) = app {
-                app.release_all_keys();
+                app.observe();
             }
             LRESULT(0)
         }
@@ -6177,7 +6103,7 @@ unsafe extern "system" fn wndproc(
                 let scale = app.map(|a| a.ui_scale).unwrap_or(1.0);
                 let s = |v: i32| ((v as f32) * scale).round() as i32;
                 (*info).ptMinTrackSize.x = s(MIN_CLIENT_W).max(320);
-                (*info).ptMinTrackSize.y = (s(MIN_CLIENT_H) + s(CONTENT_CHROME_H)).max(220);
+                (*info).ptMinTrackSize.y = s(MIN_CLIENT_H).max(220);
                 let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
                 let mut monitor_info = MONITORINFO {
                     cbSize: size_of::<MONITORINFO>() as u32,
@@ -6189,7 +6115,10 @@ unsafe extern "system" fn wndproc(
                 } else {
                     work_area()
                 };
-                (*info).ptMaxPosition = POINT { x: work.left, y: work.top };
+                (*info).ptMaxPosition = POINT {
+                    x: work.left - monitor_info.rcMonitor.left,
+                    y: work.top - monitor_info.rcMonitor.top,
+                };
                 (*info).ptMaxSize = POINT {
                     x: work.right - work.left,
                     y: work.bottom - work.top,
@@ -6204,6 +6133,9 @@ unsafe extern "system" fn wndproc(
         }
         WM_CAPTURECHANGED => {
             if let Some(app) = app {
+                if app.vnc_pointer_mask() != 0 {
+                    app.release_inputs();
+                }
                 if app.resizing() {
                     app.cancel_resize();
                 }
@@ -6264,6 +6196,10 @@ unsafe extern "system" fn wndproc(
                     _ => {}
                 }
             }
+            LRESULT(0)
+        }
+        WM_EXIT_VIEWER => {
+            let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -6607,11 +6543,13 @@ fn header_buttons(
         } else {
             HeaderAction::ReleaseControl
         },
-        if read_only { "接管控制" } else { "释放控制" },
-        s(104),
+        if width < s(480) {
+            if read_only { "接管" } else { "释放" }
+        } else if read_only { "接管控制" } else { "释放控制" },
+        if width < s(480) { s(56) } else { s(104) },
     );
     let items: Vec<(HeaderAction, &'static str, i32)> = if compact {
-        vec![takeover]
+        vec![takeover, (HeaderAction::Settings, "设置", s(46))]
     } else {
         vec![
             takeover,
@@ -6996,6 +6934,27 @@ fn source_region(
         return full;
     }
     (left, top, width, height)
+}
+
+fn monitor_work_area(rect: RECT) -> RECT {
+    unsafe {
+        let monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetMonitorInfoW(monitor, &mut info).as_bool() { info.rcWork } else { work_area() }
+    }
+}
+
+fn viewer_ex_style(read_only: bool) -> WINDOW_EX_STYLE {
+    if read_only { WS_EX_APPWINDOW | WS_EX_NOACTIVATE } else { WS_EX_APPWINDOW }
+}
+
+fn constrain_bounds(work: RECT, (x, y, w, h): (i32, i32, i32, i32), scale: f32) -> (i32, i32, i32, i32) {
+    let fit = |n: i32, min: i32, available: i32| {
+        n.max((min as f32 * scale).round() as i32).min(available.max(1))
+    };
+    let w = fit(w, MIN_CLIENT_W, work.right - work.left);
+    let h = fit(h, MIN_CLIENT_H, work.bottom - work.top);
+    (x.clamp(work.left, work.right - w), y.clamp(work.top, work.bottom - h), w, h)
 }
 
 fn work_area() -> RECT {
@@ -7495,3 +7454,142 @@ fn write_wide_tip(buffer: &mut [u16], text: &str) {
 
 
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(extra: &[&str]) -> Args {
+        Args::parse_from(["--codec", "clear"].into_iter()
+            .chain(extra.iter().copied()).map(String::from)).unwrap()
+    }
+
+    #[test]
+    fn remote_size_is_independent_of_window_and_missing_dimensions() {
+        let a = args(&["--width", "1280", "--window-width", "360", "--window-height", "220"]);
+        assert_eq!((a.width, a.window_width, a.window_height), (1280, 360, 220));
+        assert!(a.read_only && !a.start_maximized && !a.fit_desktop_to_window);
+        let interactive = args(&["--interactive", "--no-cursor"]);
+        assert!(!interactive.read_only && interactive.no_cursor);
+        let b = args(&["--height", "720", "--maximize", "--fit-desktop"]);
+        assert_eq!(b.height, 720);
+        assert!(b.start_maximized && b.fit_desktop_to_window);
+    }
+
+    #[test]
+    fn small_window_fits_negative_coordinates_and_removed_monitors() {
+        let work = RECT { left: -1920, top: -100, right: 0, bottom: 940 };
+        assert_eq!(constrain_bounds(work, (-870, 100, 640, 400), 1.5), (-870, 100, 640, 400));
+        assert_eq!(constrain_bounds(work, (9999, 9999, 0, 0), 1.5), (-540, 610, 540, 330));
+        assert_eq!(constrain_bounds(work, (-5000, -5000, 5000, 5000), 1.0), (-1920, -100, 1920, 1040));
+    }
+
+    #[test]
+    fn compact_header_leaves_drag_space_at_all_scales() {
+        for scale in [1.0, 1.25, 1.5, 2.0, 2.5] {
+            let width = (MIN_CLIENT_W as f32 * scale) as i32;
+            let height = (HEADER_H as f32 * scale) as i32;
+            let buttons = header_buttons(width, height, true, false, scale, None, true);
+            let caption = caption_buttons(width, height, scale, false);
+            let leftmost = caption.iter().map(|b| b.1.left).min().unwrap();
+            assert!(buttons[0].1.left >= (100.0 * scale) as i32);
+            assert!(buttons.last().unwrap().1.right < leftmost);
+        }
+    }
+
+    // A real HWND with a synthetic frame and a channel instead of a connection.
+    // No login, startup changes, tray, global hooks, or real input generation.
+    #[test]
+    fn passive_window_and_input_release() {
+        unsafe {
+            let instance = HINSTANCE(GetModuleHandleW(None).unwrap().0);
+            let class = w!("CuaViewerOfflineTest");
+            let wc = WNDCLASSW {
+                hInstance: instance, lpszClassName: class, lpfnWndProc: Some(wndproc),
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassW(&wc), 0);
+            let mut app = Box::new(ViewerApp::with_session(args(&[]), false, None, None, None, false, false));
+            app.connected = true;
+            app.frame = Some(Frame {
+                surface: Arc::new(crate::rdp::FrameSurface::new(800, 400)),
+                dirty: None, seq: 1, created_at: Instant::now(),
+            });
+            let (tx, rx) = mpsc::channel();
+            app.rdp = Some(RdpHandle {
+                stop: Default::default(), input: tx, join: std::thread::spawn(|| {}),
+            });
+            let foreground = GetForegroundWindow();
+            let hwnd = CreateWindowExW(viewer_ex_style(true), class, class, windowed_style(),
+                -26000, -26000, 700, 700, None, None, instance,
+                Some(Box::into_raw(app) as *const c_void)).unwrap();
+            let app = app_from_window(hwnd).unwrap();
+            app.show_viewer_shielded();
+            assert!(IsWindowVisible(hwnd).as_bool());
+            assert_ne!(GetForegroundWindow(), hwnd);
+            if !foreground.is_invalid() {
+                assert_ne!(GetFocus(), hwnd);
+            }
+            let activate = SendMessageW(hwnd, WM_MOUSEACTIVATE, WPARAM(0), LPARAM(0));
+            assert_eq!(activate.0, MA_NOACTIVATE as isize);
+            let r = app.content_rect().unwrap();
+            assert!(app.map_mouse(150, r.top + 1).is_none());
+            assert!(app.map_mouse(150, (r.top + r.bottom) / 2).is_some());
+            app.on_mouse_move(150, 300);
+            app.on_mouse_button(MouseButton::Left, true, 150, 300);
+            app.on_wheel(120, 150, 300);
+            app.on_key(0x41, true, false);
+            assert!(rx.try_recv().is_err());
+
+            let mut start = RECT::default();
+            GetWindowRect(hwnd, &mut start).unwrap();
+            app.resize_hit = Some(HTCAPTION);
+            app.resize_origin = Some((10, 20, start));
+            app.resize_to(POINT { x: -15, y: 60 });
+            let mut moved = RECT::default();
+            GetWindowRect(hwnd, &mut moved).unwrap();
+            assert_eq!((moved.left, moved.top), (start.left - 25, start.top + 40));
+            app.resize_hit = Some(HTBOTTOMRIGHT);
+            app.resize_to(POINT { x: -4000, y: -4000 });
+            let mut small = RECT::default();
+            GetWindowRect(hwnd, &mut small).unwrap();
+            assert_eq!(small.right - small.left, app.s(MIN_CLIENT_W));
+            assert_eq!(small.bottom - small.top, app.s(MIN_CLIENT_H));
+            app.cancel_resize();
+            assert_ne!(GetForegroundWindow(), hwnd);
+
+            app.set_read_only(false);
+            assert!(!app.accepts_input()); // background, even after an explicit grant
+            app.left_down = true;
+            app.right_down = true;
+            app.last_mouse = Some((80, 70));
+            app.pending_move = Some((90, 90));
+            app.pressed_keys.insert(0x11d);
+            SendMessageW(hwnd, WM_KILLFOCUS, WPARAM(0), LPARAM(0));
+            assert!(app.args.read_only && app.pending_move.is_none() && app.last_mouse.is_none());
+            assert_eq!(app.vnc_pointer_mask(), 0);
+            assert!(app.pressed_keys.is_empty());
+            let events: Vec<_> = rx.try_iter().flat_map(|cmd| match cmd {
+                InputCommand::Events { events, .. } => events,
+                _ => vec![],
+            }).collect();
+            assert_eq!(events.len(), 3);
+            assert!(matches!(events[0], FastPathInputEvent::KeyboardEvent(flags, 0x1d)
+                if flags.contains(KeyboardFlags::RELEASE | KeyboardFlags::EXTENDED)));
+            for event in &events[1..] {
+                assert!(matches!(event, FastPathInputEvent::MouseEvent(m)
+                    if !m.flags.intersects(PointerFlags::DOWN | PointerFlags::MOVE)));
+            }
+            app.hide_to_tray();
+            assert!(!IsWindowVisible(hwnd).as_bool());
+            app.show_viewer_shielded();
+            assert_ne!(GetForegroundWindow(), hwnd);
+            app.perform_header_action(HeaderAction::Minimize);
+            assert!(IsIconic(hwnd).as_bool());
+            app.show_viewer_shielded();
+            assert!(!IsIconic(hwnd).as_bool());
+            assert_ne!(GetForegroundWindow(), hwnd);
+            DestroyWindow(hwnd).unwrap();
+        }
+    }
+}

@@ -101,10 +101,12 @@ cua session start --keep-startup                       # allow child-session sta
 cua session start --no-cursor                          # no fake cursor in the viewer
 cua session login                                      # optional: save Windows password for PIN/Hello logon
 cua session start --hide                               # background; no viewer
-cua session view                                       # reopen the viewer from the CLI (tray icon also works)
+cua session view --interactive                         # show and explicitly request control
 cua viewer --width 1280 --height 800                  # native Rust viewer, no ActiveX; auto-starts the child agent
 cua viewer --interactive                              # start with keyboard/mouse control instead of read-only
 cua session takeover                                   # user takes over the mouse/keyboard
+cua session release                                    # return to observation
+cua session hide                                       # hide without logging off
 cua child state --window Notepad                       # any normal command inside the child session
 cua child edge https://example.com                      # independent CuaEdge profile in the child session
 cua child edge --automation                             # + --force-renderer-accessibility for UIA
@@ -148,6 +150,28 @@ Core properties ride a UIA cache request bundled into the walk (~1.6× faster; `
 opts out). Every command accepts `--observation-id <id>` to resolve `--index` against that
 immutable snapshot — a wrong id fails instead of silently re-observing. Screenshots report a
 graded `status` (`captured` / `suspected_black` / `no_pixels` / `capture_failed`).
+
+### Child-session viewer
+
+`cua session start` normally stays hidden. Open it with `cua session view` or
+the tray icon. The native viewer opens as a read-only window without requesting
+foreground focus. Drag its title bar or the read-only picture, resize from an
+edge or corner, and double-click the title bar to maximize or restore. The
+minimum size is 360 × 220 logical pixels. Resizing changes the local view only.
+`--width` and `--height` set the remote resolution when creating a session.
+Reopening `cua viewer` reuses a running native viewer unless you supply a pipe.
+
+Choose **接管** or `cua session takeover` to control the child. Input requires a
+visible, focused foreground window with a usable frame. Switching away,
+minimizing, hiding or losing the connection returns to observation. Check
+`viewer_input_enabled` in `cua session status` for actual input availability.
+Minimize keeps the taskbar button. Closing parks the viewer in the tray.
+The native viewer and `cua-agent.exe` must be installed together. New sessions
+require the native viewer because the legacy ActiveX transport can reposition
+the host pointer.
+
+`cua settings` runs health checks in the background. You can edit settings
+while the checks finish. Refresh runs at most one check suite at a time.
 
 ## Agent surface
 
@@ -197,6 +221,16 @@ element's name/type/rect moved; `on` adds a two-frame pixel check of the target 
 `--revision` pin refuses with `code:"stale_revision"`, and every receipt carries a five-state
 `outcome` (`confirmed|partial|unverifiable|suspected_noop|refused`) instead of overloading
 `effect`.
+
+With `--verify-effect`, the top-level `effect` remains a string. Pixel counts,
+the changed region and local capture, action, wait and recapture durations are
+in `effect_evidence` and `effect_evidence.timing_us`. A screen change alone leaves
+`outcome` at `unverifiable` until there is independent evidence. A fixed wait
+does not measure how long the application took to respond.
+
+Action receipt output, trajectory steps and MCP errors mask common credential
+patterns. Keep recordings private. Screenshots, arbitrary text and the active
+trajectory's local list of literal redaction rules can still contain secrets.
 
 ## Resident executor
 

@@ -338,7 +338,7 @@ pub struct Receipt {
     /// uia_pixel | uia | pen | post_message | send_input | none
     #[serde(skip_serializing_if = "Option::is_none")]
     pub route: Option<String>,
-    /// verified | unverifiable
+    /// verified | suspected_noop | unverifiable
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effect: Option<String>,
     /// Five-state outcome for agent escalation:
@@ -491,7 +491,8 @@ impl Receipt {
     pub fn print(&self) {
         // Route all receipts through print_json so --brief applies to action
         // results as well as state/app/check output.
-        if let Ok(v) = serde_json::to_value(self) {
+        if let Ok(mut v) = serde_json::to_value(self) {
+            redact_diagnostics(&mut v, &[]);
             print_json(&v);
         }
     }
@@ -1465,5 +1466,79 @@ mod obs_tests {
             .count();
         assert_eq!(left, 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Scrub diagnostic strings only. Never rewrite live command arguments,
+/// credential storage, image bytes or input destined for an application.
+pub(crate) fn scrub_diagnostic(text: &str) -> std::borrow::Cow<'_, str> {
+    use std::sync::LazyLock;
+    static SECRET: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(
+        r#"(?ix)
+        (?P<label>
+            \bBearer\s+
+            |[?&;](?:key|api[_-]?key|access[_-]?token|token|secret|password)=
+            |\b(?:x-(?:goog-)?api-key|api[_-]?key|access[_-]?token|password|client_secret)["']?\s*[:=]\s*["']?
+            |\bauthorization["']?\s*[:=]\s*["']?(?:(?:bearer|basic|token|apikey|oauth)\s+)?
+        )[^\s"',;&}<>]+
+        |\b(?:sk-[a-z0-9_-]{8,}|AIza[a-z0-9_-]{30,}|eyJ[a-z0-9_-]{8,}\.[a-z0-9_-]{4,}\.[a-z0-9_-]{4,})
+        "#).expect("diagnostic redaction pattern"));
+    SECRET.replace_all(text, "$label[redacted]")
+}
+
+pub(crate) fn redact_diagnostics(value: &mut serde_json::Value, literals: &[String]) {
+    use serde_json::Value;
+    match value {
+        Value::String(s) => {
+            for needle in literals.iter().filter(|needle| !needle.is_empty()) {
+                if s.contains(needle) {
+                    *s = s.replace(needle, "[redacted]");
+                }
+            }
+            if let std::borrow::Cow::Owned(clean) = scrub_diagnostic(s) {
+                *s = clean;
+            }
+        }
+        Value::Array(items) => {
+            for item in items { redact_diagnostics(item, literals); }
+        }
+        Value::Object(map) => {
+            for (key, item) in map {
+                if item.is_string() && matches!(key.to_ascii_lowercase().as_str(),
+                    "authorization" | "x-api-key" | "api_key" | "apikey" | "access_token"
+                    | "refresh_token" | "password" | "client_secret") {
+                    *item = Value::String("[redacted]".into());
+                } else {
+                    redact_diagnostics(item, literals);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+
+    #[test]
+    fn diagnostic_redaction_retains_structure_and_status() {
+        let mut v = serde_json::json!({
+            "detail": "HTTP 403 https://local/?key=test_value&mode=ok",
+            "nested": [{"API_KEY": "a b c"}, "Authorization: Bearer test.token", "sk-example_012345"],
+            "literal": "a\"b\\c",
+            "status": "failed",
+            "password": false
+        });
+        redact_diagnostics(&mut v, &["a\"b\\c".into()]);
+        assert_eq!(v["detail"], "HTTP 403 https://local/?key=[redacted]&mode=ok");
+        assert_eq!(v["nested"][0]["API_KEY"], "[redacted]");
+        assert_eq!(v["nested"][1], "Authorization: Bearer [redacted]");
+        assert_eq!(v["nested"][2], "[redacted]");
+        assert_eq!(v["literal"], "[redacted]");
+        assert_eq!(v["status"], "failed");
+        assert_eq!(v["password"], false);
+        assert_eq!(scrub_diagnostic("Basic settings"), "Basic settings");
+        assert_eq!(scrub_diagnostic("Authorization: Basic ZGVtbw=="), "Authorization: Basic [redacted]");
     }
 }

@@ -1,7 +1,7 @@
 // session.rs — Windows Child Session backend.
 //
-// The child session itself is hosted by `cua-session-host.exe` (RDP ActiveX +
-// ConnectToChildSession). This module owns the CLI side: setup/start/stop,
+// The native viewer owns the transport. The legacy host still supplies
+// elevated setup helpers. This module owns the CLI side: setup/start/stop,
 // viewer control, and the `cua child ...` proxy to the `cua __agent` process
 // that runs inside the child session. The child agent executes the normal cua
 // commands, so every existing command works with one extra prefix.
@@ -15,10 +15,10 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_BUSY, GetLastError, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_BUSY, GetLastError};
 use windows::Win32::System::Pipes::CallNamedPipeW;
 use windows::Win32::System::Threading::{
-    INFINITE, OpenProcess, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+    INFINITE, WaitForSingleObject,
 };
 use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -398,13 +398,11 @@ fn cmd_credentials(login: bool) -> Result<i32> {
 /// 主会话 tvnviewer 显示）；`cua vnc main`：从子会话远程到主会话。
 /// 全程不依赖子会话路由开关。
 fn cmd_vnc(main_view: bool) -> Result<i32> {
-    let mut ensured = false;
     if let Some(st) = load_state() {
         if host_alive(&st) {
             let op = if main_view { "vnc.main" } else { "vnc.child" };
             let v = host_call(&st, op, json!({}))?;
-            ensured = v["ok"].as_bool().unwrap_or(false);
-            if ensured {
+            if v["ok"].as_bool().unwrap_or(false) {
                 print_value(&json!({ "ok": true, "mode": if main_view { "main" } else { "child" } }));
                 return Ok(0);
             }
@@ -501,6 +499,19 @@ fn cmd_start(
     // 无头模式：CLI 显式指定，或设置里的「后台电脑控制」，或托盘「自动关闭路由」。
     let headless = headless || cfg_headless || headless_auto_disable_setting();
 
+    if let Some(st) = load_state().filter(host_alive) {
+        let v = if show_viewer || interactive {
+            host_call(&st, "view", json!({ "view_only": !interactive }))?
+        } else {
+            host_call(&st, "status", json!({}))?
+        };
+        print_value(&v);
+        return Ok(if v["ok"] == true { 0 } else { 1 });
+    }
+
+    // Validate the required native host before changing any system flags.
+    let exe = viewer_exe()?;
+
     // A previous stop turns the system-wide child-sessions flag off (it steals
     // remote-desktop logons otherwise). Starting again must re-enable it, so
     // run the elevated setup helper here instead of failing later.
@@ -508,17 +519,7 @@ fn cmd_start(
         cmd_setup(false)?;
     }
 
-    if let Some(st) = load_state() {
-        if host_alive(&st) {
-            if show_viewer || interactive {
-                let v = host_call(&st, "view", json!({ "view_only": !interactive }))?;
-                print_value(&v);
-            } else {
-                let v = host_call(&st, "status", json!({}))?;
-                print_value(&v);
-            }
-            return Ok(0);
-        }
+    if load_state().is_some() {
         remove_stale_files();
     }
 
@@ -531,48 +532,17 @@ fn cmd_start(
     let dir = crate::util::ensure_data_dir();
     let _ = std::fs::remove_file(error_path());
     let _ = std::fs::remove_file(state_path());
-    let cua = std::env::current_exe().context("current_exe")?;
-
-    // 观察窗必须是自绘的原生 viewer，不能是 RDP ActiveX：mstscax 处理 RDP 的
-    // 指针位置更新时会用 SetCursorPos 把控制台光标拽到会话指针上——屏蔽键鼠、
-    // 禁用 Input Capture、窗口在托盘里都拦不住。原生 viewer 自己画帧和光标，
-    // 从不碰宿主光标，所以观察窗和子会话的鼠标互不影响。ActiveX host 留作没有
-    // 原生 viewer 时的兜底。
-    let viewer = viewer_exe().ok();
-    let exe: std::path::PathBuf;
-    let mut cmd;
-    if let Some(v) = &viewer {
-        exe = v.clone();
-        cmd = Command::new(&exe);
-        cmd.arg("--data-dir").arg(&dir);
-        if !interactive {
-            cmd.arg("--read-only");
-        }
-        if !show_viewer && !interactive {
-            cmd.arg("--start-hidden");
-        }
-        if keep_startup {
-            cmd.arg("--keep-startup");
-        }
-    } else {
-        exe = host_exe()?;
-        cmd = Command::new(&exe);
-        cmd.arg("--start")
-            .arg("--cua-exe")
-            .arg(&cua)
-            .arg("--data-dir")
-            .arg(&dir);
-        if keep_startup {
-            cmd.arg("--keep-startup");
-        }
-        if no_cursor {
-            cmd.arg("--no-cursor");
-        }
-        if interactive {
-            cmd.arg("--interactive");
-        } else if show_viewer {
-            cmd.arg("--view");
-        }
+    // ActiveX can move the console pointer even when its viewer is hidden.
+    // Do not silently switch transports when the native binary is missing.
+    let mut cmd = viewer_command(&exe, &dir, interactive);
+    if !show_viewer && !interactive {
+        cmd.arg("--start-hidden");
+    }
+    if keep_startup {
+        cmd.arg("--keep-startup");
+    }
+    if no_cursor {
+        cmd.arg("--no-cursor");
     }
     if let Some(width) = width {
         cmd.arg("--width").arg(width.clamp(640, 8192).to_string());
@@ -679,7 +649,9 @@ fn decorate_status(mut v: Value) -> Value {
         "agent": agent_ready,
         "viewer": v["viewer_visible"].as_bool().unwrap_or(false),
         "cursor": v["cursor"].as_bool().unwrap_or(false),
-        "interactive": !v["view_only"].as_bool().unwrap_or(false),
+        "interactive": v["viewer_input_enabled"].as_bool().unwrap_or_else(|| {
+            v["viewer_visible"] == true && v["view_only"] == false
+        }),
         "actionable": owned && connected && agent_ready,
     });
     v
@@ -764,7 +736,14 @@ fn cmd_view(interactive: bool) -> Result<i32> {
     };
     let v = host_call(&st, "view", json!({ "view_only": !interactive }))?;
     print_value(&v);
-    Ok(0)
+    Ok(if v["ok"] == true { 0 } else { 1 })
+}
+
+fn viewer_command(exe: &Path, data_dir: &Path, interactive: bool) -> Command {
+    let mut command = Command::new(exe);
+    command.arg("--data-dir").arg(data_dir)
+        .arg(if interactive { "--interactive" } else { "--read-only" });
+    command
 }
 
 fn viewer_exe() -> Result<PathBuf> {
@@ -779,7 +758,6 @@ fn viewer_exe() -> Result<PathBuf> {
     for candidate in [
         dir.join("cua-rdp-viewer.exe"),
         dir.join("target").join("release").join("cua-rdp-viewer.exe"),
-        PathBuf::from(r"D:\Codebase\cua\target\release\cua-rdp-viewer.exe"),
     ] {
         if candidate.is_file() {
             return Ok(candidate);
@@ -794,41 +772,25 @@ pub fn cmd_viewer_native(
     height: Option<u16>,
     pipe: Option<String>,
 ) -> Result<i32> {
-    // The .NET host owns the ActiveX child-session transport. A native viewer
-    // cannot create a second transport while that host is alive, but the child
-    // session and its agent keep running after the host process exits. Detach
-    // the legacy host so `cua viewer` is a standalone entry point.
-    let mut detached_legacy_host = false;
+    // Reopening a viewer must not spawn a competing transport or kill an
+    // existing host. An explicit pipe still requests a separate attachment.
     if pipe.is_none() {
-        if let Some(state) = load_state() {
-            // The pid in a leftover state file is only a hint: the host may
-            // have died long ago and the pid been reused by anything at all.
-            // Terminating on the number alone is how a stale session.json ends
-            // up killing the user's explorer or another cua instance.
-            let is_host = state.host_pid > 0
-                && crate::win::process_name(state.host_pid)
-                    .map(|name| name.eq_ignore_ascii_case("cua-session-host.exe"))
-                    .unwrap_or(false);
-            if is_host {
-                let host = unsafe { OpenProcess(PROCESS_TERMINATE, false, state.host_pid) };
-                if let Ok(handle) = host {
-                    unsafe {
-                        let _ = TerminateProcess(handle, 1);
-                        let _ = CloseHandle(handle);
-                    }
-                    detached_legacy_host = true;
-                    std::thread::sleep(Duration::from_millis(350));
-                }
+        if let Some(state) = load_state().filter(host_alive) {
+            if !state.host_pipe.starts_with("cua-session-viewer-") {
+                bail!("a legacy viewer is already running; use cua session view or stop it before starting a native viewer");
             }
+            let mut status = host_call(&state, "view", json!({ "view_only": !interactive }))?;
+            status["pid"] = json!(state.host_pid);
+            status["reused"] = json!(true);
+            status["interactive"] = json!(status["view_only"] == false);
+            status["detached_legacy_host"] = json!(false);
+            print_value(&status);
+            return Ok(if status["ok"] == true { 0 } else { 1 });
         }
     }
     let exe = viewer_exe()?;
     let data_dir = crate::util::ensure_data_dir();
-    let mut cmd = Command::new(&exe);
-    if !interactive {
-        cmd.arg("--read-only");
-    }
-    cmd.args(["--data-dir", &data_dir.display().to_string()]);
+    let mut cmd = viewer_command(&exe, &data_dir, interactive);
     if let Some(width) = width {
         cmd.args(["--width", &width.to_string()]);
     }
@@ -860,7 +822,8 @@ pub fn cmd_viewer_native(
         "viewer": exe.display().to_string(),
         "host_pipe": pipe_name,
         "interactive": interactive,
-        "detached_legacy_host": detached_legacy_host
+        "detached_legacy_host": false,
+        "reused": false
     }));
     Ok(0)
 }
@@ -1012,4 +975,20 @@ fn exec_remote(args: &[String]) -> Result<i32> {
         eprintln!("error: {err}");
     }
     Ok(v["code"].as_i64().unwrap_or(1) as i32)
+}
+
+#[cfg(test)]
+mod viewer_tests {
+    use super::*;
+
+    #[test]
+    fn viewer_requires_an_explicit_control_grant() {
+        for interactive in [false, true] {
+            let cmd = viewer_command(Path::new("viewer.exe"), Path::new("data root"), interactive);
+            let args = cmd.get_args().collect::<Vec<_>>();
+            assert_eq!(args.len(), 3);
+            assert_eq!(args[1], "data root");
+            assert_eq!(args[2], if interactive { "--interactive" } else { "--read-only" });
+        }
+    }
 }

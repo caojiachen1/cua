@@ -21,6 +21,7 @@ $stamp = (Get-Date).ToUniversalTime().ToString("yyyyMMddTHHmmssZ")
 $zipName = "cua-$version-win64.zip"
 $release = Join-Path $root "release"
 $stage = Join-Path $root "target\package-stage"
+. (Join-Path $root "scripts\windows-build.ps1")
 
 if (-not $SkipBuild) {
     Write-Host "== [1/4] cargo build --release" -ForegroundColor Cyan
@@ -43,7 +44,7 @@ if (-not $SkipBuild) {
     if ($Cuda) { $features += "cuda" }
     if ($Autotune) { $features += "autotune" }
     Push-Location $root
-    $env:GPUI_FXC_PATH = $env:GPUI_FXC_PATH
+    Initialize-CuaWindowsSdk
     if ($features.Count -gt 0) {
         cargo build --release --bin cua --bin cua-lite --bin cua-settings --bin testpad ("--features=" + ($features -join ","))
     } else {
@@ -69,6 +70,7 @@ if (-not $SkipBuild) {
 }
 
 Write-Host "== [3/4] stage files" -ForegroundColor Cyan
+Test-CuaBuildOutputs (Join-Path $root "target\release")
 # A broken extension script ships silently (the shield just never appears), so
 # refuse to pack one. The CSS lives in a JS template literal — a stray backtick
 # in a comment closes it early and breaks the whole content script.
@@ -81,11 +83,6 @@ if (Get-Command node -ErrorAction SilentlyContinue) {
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
-$required = @("cua-lite.exe", "cua.exe", "cua-settings.exe", "testpad.exe")
-foreach ($name in $required) {
-    $src = Join-Path "$root\target\release" $name
-    if (-not (Test-Path $src)) { throw "missing build output: $src" }
-}
 # Ship the small launcher as cua.exe and the real CLI as cua-core.exe. This
 # keeps `cua help`/cold fallback fully functional while ordinary commands use
 # the resident host without loading the ~100 MB core binary.
@@ -102,7 +99,7 @@ if (Test-Path $hostExe) { Copy-Item $hostExe (Join-Path $stage "cua-session-host
 $hostCfg = Join-Path $root "target\session-host\cua-session-host.exe.config"
 if (Test-Path $hostCfg) { Copy-Item $hostCfg (Join-Path $stage "cua-session-host.exe.config") -Force }
 $viewerExe = Join-Path $root "target\release\cua-rdp-viewer.exe"
-if (Test-Path $viewerExe) { Copy-Item $viewerExe (Join-Path $stage "cua-rdp-viewer.exe") -Force }
+Copy-Item $viewerExe (Join-Path $stage "cua-rdp-viewer.exe") -Force
 # Python SDK + embeddable interpreter used by `cua python`; cua settings can
 # switch the runtime to PATH or a chosen directory.
 $pythonSdk = Join-Path $root "python"

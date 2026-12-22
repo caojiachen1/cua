@@ -87,6 +87,8 @@ if ($usePrebuilt) {
 }
 
 if (-not $usePrebuilt) {
+    . (Join-Path $root "scripts\windows-build.ps1")
+    Initialize-CuaWindowsSdk
     Write-Host "== [1/6] cargo build --release" -ForegroundColor Cyan
     # GPU choices come from the agent's install-time question (SKILL.md "Installing
     # with GPU acceleration"); nothing is enabled silently. No flags = WGPU only.
@@ -128,9 +130,11 @@ if (-not $usePrebuilt) {
     }
 
     Write-Host "== [3/6] copy binaries to bin\" -ForegroundColor Cyan
+    Test-CuaBuildOutputs (Join-Path $root "target\release")
     New-Item -ItemType Directory -Force -Path "$root\bin" | Out-Null
     Copy-Item "$root\target\release\cua-lite.exe" "$root\bin\cua.exe" -Force
     Copy-Item "$root\target\release\cua.exe" "$root\bin\cua-core.exe" -Force
+    Copy-Item "$root\target\release\cua.exe" "$root\bin\cua-agent.exe" -Force
     Copy-Item "$root\target\release\cua-settings.exe" "$root\bin\cua-settings.exe" -Force
     Copy-Item "$root\target\release\testpad.exe" "$root\bin\testpad.exe" -Force
     Copy-Item "$root\target\release\cua-rdp-viewer.exe" "$root\bin\cua-rdp-viewer.exe" -Force

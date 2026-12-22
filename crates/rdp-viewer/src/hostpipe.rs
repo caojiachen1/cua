@@ -24,6 +24,12 @@ use windows::Win32::System::Pipes::{
 };
 use windows::core::PCWSTR;
 
+pub struct HostRequest {
+    pub command: HostCommand,
+    pub deadline: std::time::Instant,
+    pub applied: std::sync::mpsc::Sender<()>,
+}
+
 #[derive(Debug, Clone)]
 pub enum HostCommand {
     View { view_only: bool },
@@ -97,7 +103,7 @@ pub fn start(
     name: String,
     data_dir: PathBuf,
     initial: Value,
-    commands: std::sync::mpsc::Sender<HostCommand>,
+    commands: std::sync::mpsc::Sender<HostRequest>,
 ) -> Result<HostPipeHandle> {
     let state_path = data_dir.join("session.json");
     let existing = read_existing(&state_path);
@@ -125,7 +131,7 @@ fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn pipe_loop(name: &str, snapshot: Arc<Mutex<Value>>, commands: std::sync::mpsc::Sender<HostCommand>) {
+fn pipe_loop(name: &str, snapshot: Arc<Mutex<Value>>, commands: std::sync::mpsc::Sender<HostRequest>) {
     let full = format!(r"\\.\pipe\{name}");
     let wide_name = wide(&full);
     let handle = unsafe {
@@ -196,10 +202,17 @@ fn read_request(file: &mut File) -> Result<String> {
 fn handle_request(
     body: &str,
     snapshot: &Arc<Mutex<Value>>,
-    commands: &std::sync::mpsc::Sender<HostCommand>,
+    commands: &std::sync::mpsc::Sender<HostRequest>,
 ) -> String {
-    let request: Value = serde_json::from_str(body.trim()).unwrap_or_else(|_| json!({}));
-    let op = request.get("op").and_then(Value::as_str).unwrap_or("status");
+    let failure = |error: &str| json!({
+        "ok": false, "schema": "cua-session-status-v1", "error": error
+    }).to_string();
+    let Ok(request) = serde_json::from_str::<Value>(body.trim()) else {
+        return failure("invalid request");
+    };
+    let Some(op) = request.get("op").and_then(Value::as_str) else {
+        return failure("missing op");
+    };
     let mut command = None;
     match op {
         "ping" | "status" => {}
@@ -215,17 +228,20 @@ fn handle_request(
         "release" => command = Some(HostCommand::Release),
         "vnc.child" => command = Some(HostCommand::VncChild),
         "stop" => command = Some(HostCommand::Stop),
-        other => {
-            return json!({
-                "ok": false,
-                "schema": "cua-session-status-v1",
-                "error": format!("unknown op: {other}")
-            })
-            .to_string();
-        }
+        _ => return failure("unknown op"),
     }
     if let Some(command) = command {
-        let _ = commands.send(command);
+        // Enqueued is not applied. Wait for the window thread to publish
+        // its new state, never holding the snapshot lock while it does so.
+        let (applied, ack) = std::sync::mpsc::channel();
+        let timeout = std::time::Duration::from_secs(2);
+        let deadline = std::time::Instant::now() + timeout;
+        if commands.send(HostRequest { command, deadline, applied }).is_err() {
+            return failure("viewer unavailable");
+        }
+        if ack.recv_timeout(timeout).is_err() {
+            return failure("viewer did not confirm the request; check session status");
+        }
     }
     let mut status = snapshot.lock().unwrap_or_else(|p| p.into_inner()).clone();
     if let Some(object) = status.as_object_mut() {
@@ -234,4 +250,48 @@ fn handle_request(
         object.insert("host_alive".into(), json!(true));
     }
     serde_json::to_string(&status).unwrap_or_else(|_| r#"{"ok":false}"#.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn view_defaults_to_observation_and_returns_published_state() {
+        let snapshot = Arc::new(Mutex::new(json!({"view_only": false})));
+        let state = snapshot.clone();
+        let (tx, rx) = std::sync::mpsc::channel::<HostRequest>();
+        let ui = thread::spawn(move || {
+            for expected in [true, true, false] {
+                let request = rx.recv().unwrap();
+                let HostCommand::View { view_only } = request.command else { panic!() };
+                state.lock().unwrap()["view_only"] = json!(view_only);
+                request.applied.send(()).unwrap();
+                assert_eq!(view_only, expected);
+            }
+        });
+        for (body, expected) in [
+            (r#"{"op":"view"}"#, true),
+            (r#"{"op":"view","view_only":"false"}"#, true),
+            (r#"{"op":"view","view_only":false}"#, false),
+        ] {
+            let response = handle_request(body, &snapshot, &tx);
+            let status: Value = serde_json::from_str(&response).unwrap();
+            assert_eq!(status["schema"], "cua-session-status-v1");
+            assert_eq!(status["ok"], true);
+            assert_eq!(status["view_only"], expected);
+        }
+        ui.join().unwrap();
+    }
+
+    #[test]
+    fn malformed_requests_and_closed_viewer_never_report_success() {
+        let state = Arc::new(Mutex::new(json!({})));
+        let (tx, rx) = std::sync::mpsc::channel();
+        drop(rx);
+        for body in ["{", "{}", r#"{"op":"typo"}"#, r#"{"op":"takeover"}"#] {
+            let result: Value = serde_json::from_str(&handle_request(body, &state, &tx)).unwrap();
+            assert_eq!(result["ok"], false);
+        }
+    }
 }
