@@ -320,8 +320,10 @@ timeout resets the namespace.
 MCP and CLI are
 equivalent. `cua_state` is controls-only unless `view:"image"`; `cua_shot` defaults to a
 1568 px long edge and returns real image blocks. Mutating tools dedup by `operation_id`; calls
-time out; `notifications/cancelled` kills the child. Install or verify with
-`cua mcp --install|--verify --client <name>`.
+time out; `notifications/cancelled` kills the child. Tool calls run on a pool of warm
+executor workers (default 4, `CUA_MCP_WORKERS`; `0` = one cold child per call), so repeated
+or parallel calls skip process startup; a timed-out worker is killed and replaced. Install or
+verify with `cua mcp --install|--verify --client <name>`.
 
 ## Discipline
 

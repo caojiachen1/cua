@@ -207,9 +207,15 @@ is refused as `OPERATION_ID_CONFLICT` instead of guessing. The cache lives under
 call also has a hard deadline (`MCP_TOOL_TIMEOUT`, default 20s for actions, 180s for
 `state`/`batch`, extended by an explicit `timeout_ms`; `CUA_MCP_TOOL_TIMEOUT_MS` overrides).
 `cua_state` defaults to `view:"controls"` (no screenshot, token-lean); pass
-`view:"image"`/`"both"` to capture one. MCP tool calls run the CLI directly rather than
-forwarding to the resident executor (`CUA_CLI_HOST_ACTIVE=1`) so a timed-out call can actually
-be killed instead of leaving the work running in the daemon.
+`view:"image"`/`"both"` to capture one. MCP tool calls run the CLI inside a small pool
+of warm executor workers (`cua-core.exe __exec-worker`, default 4, `CUA_MCP_WORKERS`;
+`0` restores one cold child per call) instead of forwarding to the resident executor
+(`CUA_CLI_HOST_ACTIVE=1`), so process start, UIA/COM init and module loading are paid
+once per worker while a timed-out call can still be killed for real. One worker prewarms
+at `initialize`; a call that times out, is cancelled or loses its worker kills that
+worker and the next call starts a fresh one, and concurrent calls run on separate
+workers. A worker that dies before accepting a request is replaced once; a call whose
+request was already accepted is never replayed — it reports `MCP_WORKER_LOST` instead.
 
 Recorded actions (`--record`) also compute a post-action tree fingerprint for replay
 verification. That walk is bounded by `CUA_SIG_TIMEOUT_MS` (1500 ms default) and is skipped
@@ -238,6 +244,17 @@ trajectory's local list of literal redaction rules can still contain secrets.
 is running, ordinary commands are sent over a per-user named pipe to the already-warm core
 instead of starting a ~108 MB process each time. Command syntax, JSON output, exit codes and
 safety checks are unchanged.
+
+The host listens on 8 pipe instances and runs commands on its own pool of 4 warm executor
+workers (`cua-core.exe __exec-worker`, one command per worker at a time), so a long `wait`
+no longer blocks a concurrent read, and several commands can be in flight at once. Workers are
+the same binary with the same CLI parser and receipt format; they are separate processes, so a
+stuck command is killed and discarded without taking the host or other commands down, and all
+input leases, admission gates, consent checks and job objects still apply inside them. The
+daemon has no request timeout (unlike MCP); a command runs until it returns or the client
+disconnects. Worker state is not shared between commands; each request carries its own `cwd`,
+`CUA_*` environment and stdin. A worker that dies while idle is replaced on the next command;
+one that dies after accepting a command is not retried (`resident worker lost after dispatch`).
 
 ### Compact agent output
 

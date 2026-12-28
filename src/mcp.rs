@@ -18,6 +18,10 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::exec_worker::{
+    call_worker, kill_worker, CallOutcome, CheckoutError, PooledWorker, WorkerPool,
+};
+
 const PROTOCOL: &str = "2025-06-18";
 const SUPPORTED_PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
@@ -178,6 +182,12 @@ fn dispatch(method: &str, params: &Value, cancel: &Arc<AtomicBool>) -> Result<Va
     match method {
         "initialize" => {
             let requested = params.get("protocolVersion").and_then(|v| v.as_str());
+            // Warm the first tool worker while the client is still composing
+            // its first call, so the first tools/call does not pay process
+            // startup. Skipped under cfg(test): current_exe is the test harness.
+            if !cfg!(test) {
+                prewarm_workers();
+            }
             Ok(json!({
                 "protocolVersion": negotiate_protocol(requested),
                 "capabilities": {"tools": {"listChanged": false}},
@@ -1355,7 +1365,231 @@ fn dedup_result(mut result: Value, operation_id: &str, age_ms: u64) -> Value {
     result
 }
 
+// ---- warm tool workers ----------------------------------------------------
+//
+// A fresh cua-core child costs ~80-150 ms of process startup before the
+// command even starts. The pool keeps a few `__exec-worker` processes warm:
+// same binary, same CLI, same captured-stdout receipt as a cold child, but
+// started once and reused for many tool calls. A timed-out or cancelled call
+// still kills its worker (the guarantee that used to force a cold child every
+// time); the pool replaces it on demand, and concurrent calls get concurrent
+// workers. Set CUA_MCP_WORKERS=0 to opt out and spawn one cold child per call.
+
+const CANCELLED_MESSAGE: &str = "MCP_TOOL_CANCELLED: the client cancelled this call; \
+                                 the action may have landed — observe the target before retrying.";
+
+fn workers_enabled() -> bool {
+    !matches!(
+        std::env::var("CUA_MCP_WORKERS").ok().as_deref(),
+        Some("0") | Some("off") | Some("false")
+    )
+}
+
+fn worker_cap() -> usize {
+    std::env::var("CUA_MCP_WORKERS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(4)
+        .clamp(1, 16)
+}
+
+fn pool() -> &'static Arc<WorkerPool> {
+    static POOL: OnceLock<Arc<WorkerPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let mut extra = vec![
+            ("CUA_MCP".to_string(), "1".to_string()),
+            ("CUA_CLI_HOST_ACTIVE".to_string(), "1".to_string()),
+        ];
+        let host = mcp_host_pid();
+        if host != 0 {
+            extra.push(("CUA_MCP_HOST_PID".to_string(), host.to_string()));
+        }
+        Arc::new(WorkerPool::new(worker_cap(), extra))
+    })
+}
+
+/// The CUA_* environment a tool call would have inherited as a one-shot
+/// child, plus the markers that keep the command inside the worker instead of
+/// forwarding to the resident executor.
+fn worker_env() -> HashMap<String, String> {
+    let mut env: HashMap<String, String> = std::env::vars()
+        .filter(|(key, _)| key.starts_with("CUA_"))
+        .collect();
+    env.insert("CUA_MCP".into(), "1".into());
+    env.insert("CUA_CLI_HOST_ACTIVE".into(), "1".into());
+    let host = mcp_host_pid();
+    if host != 0 {
+        env.insert("CUA_MCP_HOST_PID".into(), host.to_string());
+    }
+    env
+}
+
+/// Start one warm worker as soon as the client finishes the MCP handshake,
+/// so the first tool call does not pay process startup.
+fn prewarm_workers() {
+    if workers_enabled() {
+        pool().prewarm(1);
+    }
+}
+
 fn run_cua(
+    argv: &[String],
+    timeout_ms: u64,
+    kill_tree: bool,
+    stdin_text: Option<&str>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<Run, String> {
+    if workers_enabled() {
+        return run_cua_warm(argv, timeout_ms, kill_tree, stdin_text, cancel);
+    }
+    run_cua_child(argv, timeout_ms, kill_tree, stdin_text, cancel)
+}
+
+fn run_cua_warm(
+    argv: &[String],
+    timeout_ms: u64,
+    kill_tree: bool,
+    stdin_text: Option<&str>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<Run, String> {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let pool = pool();
+    let cwd = std::env::current_dir()
+        .ok()
+        .map(|p| p.to_string_lossy().to_string());
+    let env = worker_env();
+    // run_cli_argv parses argv the way main() does: slot 0 is the program
+    // name. A cold child gets it from std::env::args(); a pooled request has
+    // to carry it explicitly.
+    let mut full = Vec::with_capacity(argv.len() + 1);
+    full.push("cua".to_string());
+    full.extend_from_slice(argv);
+
+    let mut last_err = String::new();
+    for _attempt in 0..2 {
+        let mut worker = match pool.checkout(Some(deadline), Some(cancel)) {
+            Ok(w) => w,
+            Err(CheckoutError::Cancelled) => {
+                return Ok(Run {
+                    code: 130,
+                    stdout: String::new(),
+                    stderr: CANCELLED_MESSAGE.to_string(),
+                })
+            }
+            Err(CheckoutError::TimedOut) => {
+                return Ok(Run {
+                    code: 124,
+                    stdout: String::new(),
+                    stderr: format!(
+                        "MCP_TOOL_TIMEOUT: the tool did not start within {timeout_ms} ms because \
+                         every warm worker was busy; no action was dispatched. Raise \
+                         CUA_MCP_WORKERS or CUA_MCP_TOOL_TIMEOUT_MS."
+                    ),
+                })
+            }
+            Err(CheckoutError::Failed(e)) => return Err(e),
+        };
+        let outcome = call_worker(
+            &mut worker,
+            &full,
+            cwd.as_deref(),
+            &env,
+            stdin_text,
+            Some(deadline),
+            Some(cancel),
+        );
+        if let CallOutcome::Lost(detail) = &outcome {
+            if detail.starts_with("write request") {
+                // The request never reached the worker, so nothing ran: a
+                // single retry on a fresh worker is safe.
+                last_err = detail.clone();
+                kill_worker(&mut worker, false);
+                pool.discard();
+                continue;
+            }
+        }
+        return finish_warm(pool, worker, outcome, timeout_ms, kill_tree);
+    }
+    Err(format!("warm worker: {last_err}"))
+}
+
+fn finish_warm(
+    pool: &Arc<WorkerPool>,
+    mut worker: PooledWorker,
+    outcome: CallOutcome,
+    timeout_ms: u64,
+    kill_tree: bool,
+) -> Result<Run, String> {
+    match outcome {
+        CallOutcome::Reply(v) => {
+            if v.get("ok").and_then(Value::as_bool) == Some(true) {
+                let code = v.get("exit").and_then(Value::as_i64).unwrap_or(1) as i32;
+                let out = v
+                    .get("stdout")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let err = v
+                    .get("stderr")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                pool.release(worker);
+                Ok(Run {
+                    code,
+                    stdout: out,
+                    stderr: err,
+                })
+            } else {
+                let msg = v
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown error")
+                    .to_string();
+                pool.release(worker);
+                Err(format!("warm worker rejected the request: {msg}"))
+            }
+        }
+        CallOutcome::TimedOut => {
+            kill_worker(&mut worker, kill_tree);
+            pool.discard();
+            Ok(Run {
+                code: 124,
+                stdout: String::new(),
+                stderr: format!(
+                    "MCP_TOOL_TIMEOUT: the tool did not return within {timeout_ms} ms; \
+                     the action may have landed — observe the target before retrying. \
+                     Raise CUA_MCP_TOOL_TIMEOUT_MS if this command is legitimately slow."
+                ),
+            })
+        }
+        CallOutcome::Cancelled => {
+            kill_worker(&mut worker, kill_tree);
+            pool.discard();
+            Ok(Run {
+                code: 130,
+                stdout: String::new(),
+                stderr: CANCELLED_MESSAGE.to_string(),
+            })
+        }
+        CallOutcome::Lost(detail) => {
+            kill_worker(&mut worker, kill_tree);
+            pool.discard();
+            Ok(Run {
+                code: 1,
+                stdout: String::new(),
+                stderr: format!(
+                    "MCP_WORKER_LOST: the warm tool worker exited before replying ({detail}); \
+                     the action may have landed — observe the target before retrying."
+                ),
+            })
+        }
+    }
+}
+
+/// Cold path: one fresh cua-core child per tool call (CUA_MCP_WORKERS=0).
+fn run_cua_child(
     argv: &[String],
     timeout_ms: u64,
     kill_tree: bool,

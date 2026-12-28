@@ -18,12 +18,13 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::exec_worker::{call_worker, kill_worker, CallOutcome, CheckoutError, WorkerPool};
 use crate::spawn;
 
 const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
@@ -31,13 +32,9 @@ const PIPE_TYPE_BYTE: u32 = 0x0000_0000;
 const PIPE_READMODE_BYTE: u32 = 0x0000_0000;
 const PIPE_WAIT: u32 = 0x0000_0000;
 const ERROR_PIPE_CONNECTED: u32 = 535;
-const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5;
-const STD_ERROR_HANDLE: u32 = 0xFFFF_FFF4;
 const MAX_LINE: usize = 64 * 1024 * 1024;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -70,8 +67,6 @@ extern "system" {
     fn FlushFileBuffers(hfile: isize) -> i32;
     fn CloseHandle(hobject: isize) -> i32;
     fn GetLastError() -> u32;
-    fn GetStdHandle(nstdhandle: u32) -> isize;
-    fn SetStdHandle(nstdhandle: u32, hhandle: isize) -> i32;
 }
 
 #[derive(Subcommand, Debug)]
@@ -249,14 +244,14 @@ fn write_line(handle: isize, bytes: &[u8]) -> Result<()> {
     write_bytes(handle, b"\n")
 }
 
-fn create_pipe(name: &str) -> Result<isize> {
+fn create_pipe(name: &str, instances: u32) -> Result<isize> {
     let path = wide(&pipe_path(name));
     let handle = unsafe {
         CreateNamedPipeW(
             path.as_ptr(),
             PIPE_ACCESS_DUPLEX,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-            1,
+            instances,
             64 * 1024,
             64 * 1024,
             0,
@@ -324,127 +319,8 @@ fn env_snapshot() -> HashMap<String, String> {
         .collect()
 }
 
-fn apply_env(snapshot: &HashMap<String, String>) -> Vec<(String, Option<String>)> {
-    let old: Vec<(String, Option<String>)> = std::env::vars()
-        .filter(|(key, _)| key.starts_with("CUA_"))
-        .map(|(key, value)| (key, Some(value)))
-        .collect();
-    for (key, _) in &old {
-        std::env::remove_var(key);
-    }
-    for (key, value) in snapshot {
-        std::env::set_var(key, value);
-    }
-    std::env::set_var("CUA_CLI_HOST_ACTIVE", "1");
-    old
-}
-
-fn restore_env(old: &[(String, Option<String>)]) {
-    for (key, value) in old {
-        match value {
-            Some(value) => std::env::set_var(key, value),
-            None => std::env::remove_var(key),
-        }
-    }
-    std::env::remove_var("CUA_CLI_HOST_ACTIVE");
-}
-
-fn set_std_handles(out: &File, err: &File) -> (isize, isize) {
-    let old_out = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
-    let old_err = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
-    unsafe {
-        SetStdHandle(STD_OUTPUT_HANDLE, out.as_raw_handle() as isize);
-        SetStdHandle(STD_ERROR_HANDLE, err.as_raw_handle() as isize);
-    }
-    (old_out, old_err)
-}
-
-fn restore_std_handles(old_out: isize, old_err: isize) {
-    let _ = std::io::stdout().flush();
-    let _ = std::io::stderr().flush();
-    unsafe {
-        SetStdHandle(STD_OUTPUT_HANDLE, old_out);
-        SetStdHandle(STD_ERROR_HANDLE, old_err);
-    }
-}
-
-fn run_captured(
-    argv: &[String],
-    cwd: Option<&str>,
-    env: &HashMap<String, String>,
-) -> Result<Value> {
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let out_path = std::env::temp_dir().join(format!(
-        "cua-cli-host-{}-{stamp}-{seq}.out",
-        std::process::id()
-    ));
-    let err_path = std::env::temp_dir().join(format!(
-        "cua-cli-host-{}-{stamp}-{seq}.err",
-        std::process::id()
-    ));
-    let out_file = File::create(&out_path)?;
-    let err_file = File::create(&err_path)?;
-
-    let old_cwd = std::env::current_dir().ok();
-    if let Some(cwd) = cwd {
-        std::env::set_current_dir(Path::new(cwd))
-            .with_context(|| format!("set current directory to {cwd}"))?;
-    }
-    let old_env = apply_env(env);
-    let (old_out, old_err) = set_std_handles(&out_file, &err_file);
-
-    let code = match std::thread::Builder::new()
-        .name("cua-daemon-dispatch".into())
-        .stack_size(16 * 1024 * 1024)
-        .spawn({
-            let argv = argv.to_vec();
-            move || {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    crate::run_cli_argv(&argv)
-                }))
-            }
-        }) {
-        Ok(worker) => match worker.join() {
-            Ok(Ok(code)) => code,
-            Ok(Err(_)) | Err(_) => {
-                eprintln!("cua resident host: command panicked");
-                101
-            }
-        },
-        Err(e) => {
-            eprintln!("cua resident host: command worker failed to start: {e}");
-            101
-        }
-    };
-
-    restore_std_handles(old_out, old_err);
-    drop(out_file);
-    drop(err_file);
-    restore_env(&old_env);
-    if let Some(old) = old_cwd {
-        let _ = std::env::set_current_dir(old);
-    }
-
-    let stdout = std::fs::read(&out_path)
-        .map(|b| String::from_utf8_lossy(&b).to_string())
-        .unwrap_or_else(|e| format!("resident host could not read captured stdout: {e}"));
-    let stderr = std::fs::read(&err_path)
-        .map(|b| String::from_utf8_lossy(&b).to_string())
-        .unwrap_or_else(|e| format!("resident host could not read captured stderr: {e}"));
-    let _ = std::fs::remove_file(&out_path);
-    let _ = std::fs::remove_file(&err_path);
-
-    Ok(json!({
-        "ok": true,
-        "exit": code,
-        "stdout": stdout,
-        "stderr": stderr,
-    }))
-}
+const DAEMON_INSTANCES: usize = 8;
+const DAEMON_WORKERS: usize = 4;
 
 fn serve(pipe: Option<String>, token: Option<String>) -> Result<i32> {
     let pipe = pipe
@@ -458,7 +334,18 @@ fn serve(pipe: Option<String>, token: Option<String>) -> Result<i32> {
             bail!("resident CLI host already running (pid {})", old.pid);
         }
     }
-    let handle = create_pipe(&pipe)?;
+    // Create every pipe instance before advertising the host: a client that
+    // sees cli-host.json must be able to connect immediately.
+    let mut handles = Vec::with_capacity(DAEMON_INSTANCES);
+    for _ in 0..DAEMON_INSTANCES {
+        match create_pipe(&pipe, DAEMON_INSTANCES as u32) {
+            Ok(handle) => handles.push(handle),
+            Err(e) => eprintln!("cua resident host: {e:#}"),
+        }
+    }
+    if handles.is_empty() {
+        bail!("resident CLI host could not create its pipe");
+    }
     let info = HostInfo {
         schema: "cua-cli-host-v1".into(),
         pipe: pipe.clone(),
@@ -475,13 +362,63 @@ fn serve(pipe: Option<String>, token: Option<String>) -> Result<i32> {
     }))?);
     let _ = std::io::stdout().flush();
 
-    let mut stopping = false;
+    // One warm executor pool behind several pipe instances: a long `wait` no
+    // longer blocks a concurrent `state`, and commands run in worker processes
+    // (warm, isolated, restartable) instead of on the listener thread.
+    let pool = Arc::new(WorkerPool::new(DAEMON_WORKERS, Vec::new()));
+    let stopping = Arc::new(AtomicBool::new(false));
+    let mut threads = Vec::new();
+    for (index, handle) in handles.into_iter().enumerate() {
+        let pipe_name = pipe.clone();
+        let token = token.clone();
+        let pool = Arc::clone(&pool);
+        let stopping = Arc::clone(&stopping);
+        match std::thread::Builder::new()
+            .name(format!("cua-daemon-pipe-{index}"))
+            .spawn(move || serve_instance(handle, &pipe_name, &token, &pool, &stopping))
+        {
+            Ok(thread) => threads.push(thread),
+            Err(e) => {
+                eprintln!("cua resident host: listener thread failed to start: {e}");
+                close_pipe(handle);
+            }
+        }
+    }
+    if threads.is_empty() {
+        clear_info_owned_by(std::process::id());
+        bail!("resident CLI host could not start a request listener");
+    }
+    // Warm one executor worker while the first client is still connecting.
+    pool.prewarm(1);
+
+    for thread in threads {
+        let _ = thread.join();
+    }
+    clear_info_owned_by(std::process::id());
+    Ok(if stopping.load(Ordering::SeqCst) { 0 } else { 1 })
+}
+
+/// Serve one named-pipe instance until the host stops. Several of these run
+/// in parallel so independent commands (a read while an action is in flight)
+/// do not queue behind each other.
+fn serve_instance(
+    handle: isize,
+    pipe: &str,
+    token: &str,
+    pool: &Arc<WorkerPool>,
+    stopping: &Arc<AtomicBool>,
+) -> bool {
     loop {
+        if stopping.load(Ordering::SeqCst) {
+            break;
+        }
         let connected = unsafe { ConnectNamedPipe(handle, std::ptr::null_mut()) };
         if connected == 0 {
             let err = unsafe { GetLastError() };
             if err != ERROR_PIPE_CONNECTED {
-                eprintln!("cua resident host: ConnectNamedPipe failed (win32 error {err})");
+                if !stopping.load(Ordering::SeqCst) {
+                    eprintln!("cua resident host: ConnectNamedPipe failed (win32 error {err})");
+                }
                 break;
             }
         }
@@ -500,15 +437,17 @@ fn serve(pipe: Option<String>, token: Option<String>) -> Result<i32> {
         let request: Value = match serde_json::from_slice(&request_bytes) {
             Ok(v) => v,
             Err(e) => {
-                let _ = write_line(handle, serde_json::to_string(&json!({
+                let reply = serde_json::to_string(&json!({
                     "ok": false,
                     "error": format!("bad JSON: {e}"),
-                }))?.as_bytes());
+                }))
+                .unwrap_or_default();
+                let _ = write_line(handle, reply.as_bytes());
                 let _ = unsafe { DisconnectNamedPipe(handle) };
                 continue;
             }
         };
-        let authorized = request.get("token").and_then(Value::as_str) == Some(token.as_str());
+        let authorized = request.get("token").and_then(Value::as_str) == Some(token);
         let kind = request.get("kind").and_then(Value::as_str).unwrap_or("");
         let stop = authorized && kind == "stop";
         let response = if !authorized {
@@ -543,27 +482,105 @@ fn serve(pipe: Option<String>, token: Option<String>) -> Result<i32> {
                                     .collect()
                             })
                             .unwrap_or_default();
-                        match run_captured(&argv, cwd, &env) {
-                            Ok(v) => v,
-                            Err(e) => json!({"ok": false, "exit": 1, "error": format!("{e:#}")}),
-                        }
+                        run_via_worker(pool, &argv, cwd, &env)
                     }
                 }
                 _ => json!({"ok": false, "error": format!("unknown request kind: {kind}")}),
             }
         };
-        if let Err(e) = write_line(handle, serde_json::to_string(&response)?.as_bytes()) {
+        let reply = serde_json::to_string(&response).unwrap_or_default();
+        if let Err(e) = write_line(handle, reply.as_bytes()) {
             eprintln!("cua resident host: response write failed: {e:#}");
         }
         let _ = unsafe { DisconnectNamedPipe(handle) };
         if stop {
-            stopping = true;
+            stopping.store(true, Ordering::SeqCst);
+            wake_listeners(pipe);
             break;
         }
     }
     close_pipe(handle);
-    clear_info_owned_by(std::process::id());
-    Ok(if stopping { 0 } else { 1 })
+    true
+}
+
+/// Run one CLI argv on a warm executor worker. A worker that died while idle
+/// fails at the write before anything ran, so one retry on a fresh worker is
+/// safe; a worker that fails after the request was accepted is replaced, not
+/// retried (the command may have landed).
+fn run_via_worker(
+    pool: &Arc<WorkerPool>,
+    argv: &[String],
+    cwd: Option<&str>,
+    env: &HashMap<String, String>,
+) -> Value {
+    let mut last_err = String::new();
+    for _attempt in 0..2 {
+        let mut worker = match pool.checkout(None, None) {
+            Ok(worker) => worker,
+            Err(CheckoutError::Failed(e)) => return json!({"ok": false, "exit": 1, "error": e}),
+            Err(_) => continue,
+        };
+        match call_worker(&mut worker, argv, cwd, env, None, None, None) {
+            CallOutcome::Reply(v) => {
+                if v.get("ok").and_then(Value::as_bool) == Some(true) {
+                    pool.release(worker);
+                    return v;
+                }
+                let msg = v
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("warm worker rejected the request")
+                    .to_string();
+                pool.release(worker);
+                return json!({"ok": false, "exit": 1, "error": msg});
+            }
+            CallOutcome::Lost(detail) => {
+                kill_worker(&mut worker, false);
+                pool.discard();
+                if detail.starts_with("write request") {
+                    last_err = detail;
+                    continue;
+                }
+                return json!({
+                    "ok": false,
+                    "exit": 1,
+                    "error": format!("resident worker lost after dispatch: {detail}"),
+                });
+            }
+            CallOutcome::TimedOut | CallOutcome::Cancelled => {
+                kill_worker(&mut worker, false);
+                pool.discard();
+                return json!({"ok": false, "exit": 1, "error": "resident worker aborted"});
+            }
+        }
+    }
+    json!({"ok": false, "exit": 1, "error": format!("resident worker unavailable: {last_err}")})
+}
+
+/// Open and close one throwaway client per idle listener so its blocking
+/// ConnectNamedPipe returns; each listener then notices `stopping` and exits.
+fn wake_listeners(pipe: &str) {
+    let mut consecutive_failures = 0;
+    for _ in 0..(DAEMON_INSTANCES * 4) {
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(pipe_path(pipe))
+        {
+            Ok(file) => {
+                drop(file);
+                consecutive_failures = 0;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => {
+                consecutive_failures += 1;
+                if consecutive_failures >= 3 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
 }
 
 fn spawn_serve(exe: &Path, flags: u32) -> Result<u32> {

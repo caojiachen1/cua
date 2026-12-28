@@ -34,6 +34,7 @@ mod capture;
 mod capture_helper;
 mod capture_wgc;
 mod edge;
+mod exec_worker;
 mod form;
 mod guard;
 mod host;
@@ -2075,6 +2076,17 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("__activity-serve") {
         activity::serve();
     }
+    if std::env::args().nth(1).as_deref() == Some("__exec-worker") {
+        // Warm executor worker: the same core binary, kept alive between
+        // commands by the MCP worker pool or the resident CLI host.
+        let code = std::thread::Builder::new()
+            .name("cua-exec-worker".into())
+            .stack_size(16 * 1024 * 1024)
+            .spawn(exec_worker::serve_stdio)
+            .map(|handle| handle.join().unwrap_or(1))
+            .unwrap_or(1);
+        std::process::exit(code);
+    }
     win::dpi_aware();
     win::set_handle_resolver(host::resolve_handle_hwnd);
     // Long-lived hosts own their children: when this process dies the job
@@ -2204,6 +2216,12 @@ pub(crate) fn run_cli_argv(argv: &[String]) -> i32 {
     guard::clear_mode();
     util::set_brief(false);
     let mut raw = argv.to_vec();
+    // Same pre-parse surface as main(): group aliases, `--args-json` (including
+    // `-` from stdin), `--rid`, help. A pooled worker must behave like a fresh
+    // CLI, and its stdin is already redirected to the request's piped text/NUL.
+    if let Some(code) = surface::intercept(&mut raw) {
+        return code;
+    }
     surface::rewrite_group(&mut raw);
     let cli = match Cli::try_parse_from(&raw) {
         Ok(cli) => cli,
