@@ -74,11 +74,12 @@ pub(crate) struct ControlOverlay {
 }
 
 impl ControlOverlay {
-    pub(crate) fn new(hinstance: HINSTANCE, below: HWND) -> Option<Self> {
-        // Work area, not the raw screen: a taskbar sits on top of every
-        // WS_EX_TOPMOST overlay here, so drawing the bottom rim at
-        // SM_CYSCREEN hid it completely behind the taskbar.
-        let (sx, sy, w, h) = crate::pointer::control_area();
+    pub(crate) fn new(
+        hinstance: HINSTANCE,
+        below: HWND,
+        screen: (i32, i32, i32, i32),
+    ) -> Option<Self> {
+        let (_, _, w, h) = screen;
         if w <= 0 || h <= 0 {
             return None;
         }
@@ -88,14 +89,14 @@ impl ControlOverlay {
         // Build both surfaces even when one switch is currently off: the
         // settings window can flip a switch while this host is still alive,
         // and paint() shows/hides them per packet.
-        let border = match unsafe { BorderLayers::new((sx, sy, w, h), scale, hinstance, below) } {
+        let border = match unsafe { BorderLayers::new(screen, scale, hinstance, below) } {
             Some(b) => Some(b),
             None => {
                 eprintln!("control: edge glow windows init failed");
                 return None;
             }
         };
-        let tip = match unsafe { TipWindow::new((sx, sy, w, h), scale, hinstance) } {
+        let tip = match unsafe { TipWindow::new(screen, scale, hinstance) } {
             Some(t) => Some(t),
             None => {
                 eprintln!("control: status tip init failed");
@@ -134,7 +135,7 @@ impl ControlOverlay {
             hook_failed: false,
             hook_on: false,
             hinstance,
-            screen: (sx, sy, w, h),
+            screen,
             border_visible: false,
             tip_visible: false,
         })

@@ -760,8 +760,6 @@ pub fn serve() -> i32 {
 
 #[cfg(windows)]
 pub(crate) use host::INTERRUPT_PENDING;
-#[cfg(windows)]
-pub(crate) use host::control_area;
 
 #[cfg(windows)]
 mod host {
@@ -769,10 +767,10 @@ mod host {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
     use windows::Win32::Graphics::Gdi::{
-        CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW,
-        MonitorFromPoint, ReleaseDC, SelectObject, HDC, HBITMAP, HGDIOBJ, BITMAPINFO,
+        CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC,
+        ReleaseDC, SelectObject, HDC, HBITMAP, HGDIOBJ, BITMAPINFO,
         BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, BLENDFUNCTION, GdiFlush, GetDeviceCaps,
-        LOGPIXELSX, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+        LOGPIXELSX,
     };
     use windows::Win32::Graphics::GdiPlus::{
         GdipCreateBitmapFromScan0, GdipCreateFont, GdipCreateFontFamilyFromName,
@@ -871,27 +869,6 @@ mod host {
         // user is looking at, not on the midpoint of a multi-monitor desktop
         unsafe {
             (0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
-        }
-    }
-
-    /// Primary monitor work area: the screen minus the taskbar / appbars.
-    /// The control frame must stay inside this rectangle, otherwise its bottom
-    /// edge is drawn under the taskbar even though every layer is topmost.
-    pub(crate) fn control_area() -> (i32, i32, i32, i32) {
-        unsafe {
-            let pt = POINT { x: 0, y: 0 };
-            let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
-            let mut info = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if GetMonitorInfoW(mon, &mut info).as_bool() {
-                let r = info.rcWork;
-                let w = (r.right - r.left).max(1);
-                let h = (r.bottom - r.top).max(1);
-                return (r.left, r.top, w, h);
-            }
-            control_screen()
         }
     }
 
@@ -2509,10 +2486,10 @@ mod host {
 
                 // (re)build the full-screen surface lazily and after a display
                 // mode / resolution change; the DIB dimensions are physical px.
-                let wanted_control = control_area();
+                // Include the taskbar so the rim follows the physical screen edges.
                 let wanted_screen = control_screen();
                 if let Some(c) = control_ui.as_ref() {
-                    if c.screen() != wanted_control {
+                    if c.screen() != wanted_screen {
                         control_ui = None;
                         control_failed = false;
                     }
@@ -2530,6 +2507,7 @@ mod host {
                     control_ui = crate::control_overlay::ControlOverlay::new(
                         hinstance,
                         ui.hwnd,
+                        wanted_screen,
                     );
                     if control_ui.is_none() {
                         control_failed = true;

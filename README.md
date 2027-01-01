@@ -858,9 +858,9 @@ mouse-up after the paused pill moves under the cursor cannot turn a stop into a 
 depth and highlight width scale with monitor DPI and screen width, and the hook runs on its own
 message thread so pointer input is never serialized behind the overlay renderer. The frame is
 action-scoped and truthful: `state`/`shot`/`wait` do not arm it, every CLI control command and
-every Python host mutation releases it with a 700 ms anti-strobe tail, and it is laid out against
-the primary monitor's work area (then re-stacked above the taskbar) so an auto-hidden taskbar or
-bottom app bar cannot cover the bottom rim.
+every Python host mutation releases it with a 700 ms anti-strobe tail. The frame follows the
+outer edges of the entire primary screen, including the taskbar area. Its click-through windows
+are stacked above the taskbar.
 
 ## Known limits
 
