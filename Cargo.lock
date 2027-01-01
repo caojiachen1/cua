@@ -2781,6 +2781,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "des",
+ "fast_image_resize",
  "hex",
  "ironrdp-blocking",
  "ironrdp-connector",
@@ -4387,6 +4388,21 @@ dependencies = [
  "bit-set 0.8.0",
  "regex-automata",
  "regex-syntax",
+]
+
+[[package]]
+name = "fast_image_resize"
+version = "6.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e9c50201dc184ba6553da1695aac20a042efffbe2d84542cee31917c86c3ab1e"
+dependencies = [
+ "bytemuck",
+ "cfg-if",
+ "document-features",
+ "image",
+ "num-traits",
+ "rayon",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

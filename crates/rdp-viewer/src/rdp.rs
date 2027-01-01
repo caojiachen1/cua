@@ -35,10 +35,10 @@ pub const WM_APP_FRAME: u32 = 0x8000 + 1;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RdpCodec {
-    /// EGFX H.264 4:4:4: sharp text, around 27 fps on this transport.
+    /// Prefer EGFX H.264 4:4:4 for sharp text on the RDP fallback.
     #[default]
     Clear,
-    /// Bitmap RemoteFX: about 60 fps, but visibly lossy.
+    /// Use bitmap RemoteFX on the RDP fallback.
     Smooth,
 }
 
@@ -466,10 +466,8 @@ fn run_session(
     );
 
     let mut framed = ironrdp_blocking::Framed::new(LoggedStream { inner: tls_stream });
-    // Clear mode keeps the EGFX H.264 4:4:4 path: roughly 27 fps, but the only
-    // path that keeps text genuinely sharp. Smooth mode deliberately skips
-    // EGFX and uses bitmap RemoteFX for 60 fps; it stays available because
-    // motion tracking is materially better even though the image is lossy.
+    // Maintain the negotiated RDP picture even while local capture is live.
+    // This allows immediate fallback if the agent or its desktop goes away.
     let use_egfx = codec == RdpCodec::Clear;
     let h264: Option<Box<dyn H264Decoder>> = if use_egfx {
         match OpenH264Decoder::new() {

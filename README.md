@@ -172,6 +172,14 @@ the same session preserves manual resizing. Resizing changes the local view only
 `--width` and `--height` set the remote resolution when creating a session.
 Reopening `cua viewer` reuses a running native viewer unless you supply a pipe.
 
+When the local desktop is visible, the viewer prefers uncompressed pixels from
+the matching child agent. At 1:1 it displays the source pixels directly. Smaller
+windows filter fine lines and text before scaling. Hiding or minimizing the
+viewer stops this capture. RDP stays connected for input and as a fallback.
+In `cua session status`, check `video_source` for `local-bgrx` and `fps` for the
+rate of new pictures painted. Static desktops may show zero. The refresh rate
+of the child desktop and the rendering workload both affect the result.
+
 Choose **接管** or `cua session takeover` to maximize the preview and control
 the child. Input requires a visible, focused foreground window with a usable
 frame. Switching away,

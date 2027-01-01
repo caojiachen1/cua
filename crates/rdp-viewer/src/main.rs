@@ -3,6 +3,7 @@
 mod appfocus;
 mod childagent;
 mod childsession;
+mod desktop;
 mod credential_dialog;
 mod hostpipe;
 mod cursorpipe;

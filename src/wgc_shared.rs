@@ -702,13 +702,51 @@ fn run_printwindow(
     let _ = stride;
 }
 
-struct DeskDuplication {
+// A two-level texture lets the GPU combine each 2x2 block before readback.
+// The source dimensions are fixed for the lifetime of a desktop stream.
+struct HalfSize {
+    texture: ID3D11Texture2D,
+    view: windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView,
+}
+
+impl HalfSize {
+    fn new(device: &ID3D11Device, mut desc: D3D11_TEXTURE2D_DESC) -> Result<Self> {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
+            D3D11_RESOURCE_MISC_GENERATE_MIPS, D3D11_USAGE_DEFAULT,
+        };
+        desc.MipLevels = 2;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32;
+        desc.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32;
+        desc.CPUAccessFlags = 0;
+        let mut texture = None;
+        let mut view = None;
+        unsafe {
+            device.CreateTexture2D(&desc, None, Some(&mut texture))?;
+            let texture = texture.context("missing mip texture")?;
+            device.CreateShaderResourceView(&texture, None, Some(&mut view))?;
+            Ok(Self { texture, view: view.context("missing mip view")? })
+        }
+    }
+}
+
+struct AcquiredFrame(IDXGIOutputDuplication);
+
+impl Drop for AcquiredFrame {
+    fn drop(&mut self) {
+        unsafe { let _ = self.0.ReleaseFrame(); }
+    }
+}
+
+pub(crate) struct DeskDuplication {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     duplication: IDXGIOutputDuplication,
     output_rect: windows::Win32::Foundation::RECT,
     staging: Option<ID3D11Texture2D>,
     staging_size: (u32, u32, u32),
+    half: Option<HalfSize>,
 }
 
 impl DeskDuplication {
@@ -727,6 +765,7 @@ impl DeskDuplication {
                 output_rect,
                 staging: None,
                 staging_size: (0, 0, 0),
+                half: None,
             })
         }
     }
@@ -790,18 +829,46 @@ impl DeskDuplication {
         }
     }
 
+    pub(crate) fn primary(width: i32, height: i32) -> Result<Self> {
+        let device = create_device()?;
+        let capture = Self::new(&device.d3d, 0, 0)?;
+        let r = capture.output_rect;
+        if (r.left, r.top, r.right, r.bottom) != (0, 0, width, height) {
+            bail!("primary output dimensions changed");
+        }
+        Ok(capture)
+    }
+
+    /// The destination is one exclusively owned tightly packed BGRX slot.
+    pub(crate) fn desktop_frame(&mut self, dst: &mut [u8], half: bool) -> Result<bool> {
+        let w = self.output_rect.right as u32;
+        let h = self.output_rect.bottom as u32;
+        if dst.len() != w as usize * h as usize * 4 {
+            bail!("desktop slot size mismatch");
+        }
+        let divisor = if half { 2 } else { 1 };
+        self.acquire(0, 0, w / divisor, h / divisor, dst.as_mut_ptr(), true)
+    }
+
     fn grab(&mut self, origin_x: i32, origin_y: i32, width: u32, height: u32, dst: *mut u8) -> Result<bool> {
+        unsafe { self.follow(origin_x, origin_y) };
+        self.acquire(origin_x, origin_y, width, height, dst, false)
+    }
+
+    fn acquire(
+        &mut self, origin_x: i32, origin_y: i32, width: u32, height: u32, dst: *mut u8, desktop: bool,
+    ) -> Result<bool> {
         unsafe {
-            self.follow(origin_x, origin_y);
+            let timeout = if desktop { 80 } else { 1 };
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource: Option<IDXGIResource> = None;
-            match self.duplication.AcquireNextFrame(1, &mut info, &mut resource) {
+            match self.duplication.AcquireNextFrame(timeout, &mut info, &mut resource) {
                 Ok(()) => {}
                 Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(false),
                 Err(error) => return Err(error).context("AcquireNextFrame"),
             }
-            let result = self.copy_frame(origin_x, origin_y, width, height, dst, resource);
-            let _ = self.duplication.ReleaseFrame();
+            let frame = AcquiredFrame(self.duplication.clone());
+            let result = self.copy_frame(origin_x, origin_y, width, height, dst, resource, desktop, frame);
             result?;
             Ok(true)
         }
@@ -815,12 +882,27 @@ impl DeskDuplication {
         height: u32,
         dst: *mut u8,
         resource: Option<IDXGIResource>,
+        desktop: bool,
+        frame: AcquiredFrame,
     ) -> Result<()> {
         unsafe {
             let resource = resource.ok_or_else(|| anyhow!("duplication returned no resource"))?;
             let texture: ID3D11Texture2D = resource.cast().context("cast ID3D11Texture2D")?;
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             texture.GetDesc(&mut desc);
+            let half = desktop && width * 2 == desc.Width && height * 2 == desc.Height;
+            if desktop {
+                if desc.Width != self.output_rect.right as u32 || desc.Height != self.output_rect.bottom as u32
+                    || desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM || desc.MipLevels != 1
+                {
+                    bail!("unsupported desktop texture");
+                }
+                if half && self.half.is_none() {
+                    self.half = Some(HalfSize::new(&self.device, desc)?);
+                }
+                desc.Width = width;
+                desc.Height = height;
+            }
             let key = (desc.Width, desc.Height, desc.Format.0 as u32);
             if self.staging.is_none() || self.staging_size != key {
                 let mut staging_desc = desc;
@@ -843,7 +925,17 @@ impl DeskDuplication {
                 .staging
                 .as_ref()
                 .ok_or_else(|| anyhow!("staging texture unavailable"))?;
-            self.context.CopyResource(staging, &texture);
+            if half {
+                let mip = self.half.as_ref().context("missing half-size texture")?;
+                self.context.CopySubresourceRegion(&mip.texture, 0, 0, 0, 0, &texture, 0, None);
+                self.context.GenerateMips(&mip.view);
+                self.context.CopySubresourceRegion(staging, 0, 0, 0, 0, &mip.texture, 1, None);
+            } else {
+                self.context.CopyResource(staging, &texture);
+            }
+            // Let the compositor prepare the next desktop while we wait for
+            // the GPU readback and copy this one into the shared slot.
+            drop(frame);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context
                 .Map(
@@ -859,6 +951,10 @@ impl DeskDuplication {
                     bail!("mapped staging is null");
                 }
                 let pitch = mapped.RowPitch as usize;
+                if desktop && pitch == width as usize * 4 {
+                    ptr::copy_nonoverlapping(mapped.pData.cast::<u8>(), dst, pitch * height as usize);
+                    return Ok(());
+                }
                 let left = origin_x - self.output_rect.left;
                 let top = origin_y - self.output_rect.top;
                 let src_width = desc.Width as i32;
@@ -871,6 +967,9 @@ impl DeskDuplication {
                             .add(left as usize * 4);
                         let out_row = (dst as *mut u8).add(row * width as usize * 4);
                         ptr::copy_nonoverlapping(src_row, out_row, width as usize * 4);
+                    }
+                    if desktop {
+                        return Ok(()); // BGRX has no alpha channel to normalize.
                     }
                     let pixels = (dst as *mut u8).cast::<u32>();
                     for index in 0..width as usize * height as usize {

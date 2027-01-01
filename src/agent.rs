@@ -23,6 +23,8 @@ use windows::Win32::System::Pipes::{
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 
+mod desktop;
+
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_MESSAGE: usize = 32 * 1024 * 1024;
 
@@ -152,6 +154,10 @@ fn handle_request(request: &Value, session_id: u32, session_tag: &str, data_dir:
         "ping" => json!({ "ok": true, "session_id": session_id, "agent": "cua" }),
         "stop" => json!({ "ok": true, "stopping": true }),
         "foreground" => foreground_window(),
+        "desktop_stream_v1" => match desktop::start(request) {
+            Ok(info) => info,
+            Err(e) => json!({ "ok": false, "error": e.to_string() }),
+        },
         "wgc_start" => {
             let hwnd = request["hwnd"].as_i64().unwrap_or(0);
             let fps = request["fps"].as_u64().unwrap_or(30).min(60) as u32;

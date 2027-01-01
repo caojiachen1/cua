@@ -33,6 +33,32 @@ The working order is:
 `vendor/ironrdp-blocking` carries the X.224-after-CredSSP step; upstream IronRDP
 does not issue it for this transport.
 
+## Local video
+
+The normal desktop view also requests `desktop_stream_v1` from the local agent
+after verifying the pipe server's session ID. The agent captures its active
+desktop into a pagefile-backed, anonymous BGRX section and signals an event on
+changes. Three slots let the viewer keep its current picture while the producer
+publishes the newest one. Each side exchanges ownership through one atomic word.
+No frames travel in JSON. Capture stops on hide, minimize or loss of the consumer.
+
+The RDP decoder keeps the fallback surface current. The viewer uses it on
+startup, on capture failure, with an older agent or with an explicit pipe.
+APP and VNC retain their own sources. The scaler caches the filtered picture
+until the image or dimensions change. Native-size frames bypass filtering.
+At up to 1920 × 1080 pixels the agent writes directly into shared DIBs with GDI.
+For larger desktops it first tries DXGI desktop duplication. If the source has
+even dimensions and the preview fits at half size, D3D11 filters 2 × 2 pixels
+before readback. Each slot records its own scale so a resize can safely display
+the previous frame. Input coordinates always use the original desktop size.
+
+The host reports `video_source` (`local-bgrx`, `rdp`, `wgc` or `vnc`), local
+`capture_us`, `paint_us` and the latest publication-to-paint `frame_age_ms`
+(unavailable for WGC). `fps` counts picture revisions painted by the window.
+`rx_fps` counts RDP updates, including partial updates. For display benchmarks,
+measure distinct frame IDs on the visible output at the same source resolution,
+viewer size and Windows refresh settings. Neither counter measures scanout.
+
 ## Requirements
 
 - Windows 10/11 with Child Sessions enabled (`cua session setup`, then sign out
@@ -60,6 +86,7 @@ Options:
 --height <px>      remote desktop height (default 800)
 --title <text>     window title
 --pipe <path>      attach to an existing child-session pipe
+--codec <mode>     RDP fallback codec, clear (H.264) or smooth (RemoteFX)
 --username <name>  override child-session credential
 --password <pass>  override child-session credential
 --domain <domain>  override credential domain

@@ -84,6 +84,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 mod pip;
+mod scale;
 mod settings_window;
 
 use crate::childsession::{
@@ -335,7 +336,7 @@ impl Args {
                          --domain <domain>  override credential domain\n\
                          --host-pipe <name> named pipe used by `cua session ...`\n\
                          --data-dir <path>  directory holding session.json\n\
-                         --codec <mode>     clear (H.264 4:4:4, default) or smooth (RemoteFX 60 fps)\n\
+                         --codec <mode>     RDP fallback: clear (H.264 4:4:4, default) or smooth (RemoteFX)\n\
                          --interactive      start with foreground keyboard and mouse control\n\
                          --no-cursor        hide the child agent pointer overlay\n\
                          --read-only        observe without sending mouse or keyboard (default)\n\
@@ -562,6 +563,10 @@ struct ViewerApp {
     rdp: Option<RdpHandle>,
     closer: Option<PipeCloser>,
     frame: Option<Frame>,
+    desktop: crate::desktop::Desktop,
+    scaler: scale::Scaler,
+    picture_revision: u64,
+    painted_revision: u64,
     status: String,
     error: Option<String>,
     connected: bool,
@@ -573,9 +578,6 @@ struct ViewerApp {
     frames_rx_since: u32,
     last_frame_age_ms: u64,
     paint_us: u64,
-    wgc_fps: f32,
-    wgc_fps_at: Instant,
-    wgc_frames_since: u32,
     dpi: u32,
     ui_scale: f32,
     font_title: HFONT,
@@ -750,6 +752,7 @@ struct GlowSurface {
     haze_f: Vec<u8>,
     rim_f: Vec<u8>,
     band: Vec<u32>,
+    composed_tick: Option<u64>,
 }
 
 fn glow_clamp01(value: f64) -> f64 {
@@ -820,6 +823,7 @@ impl GlowSurface {
             haze_f: Vec::new(),
             rim_f: Vec::new(),
             band: Vec::new(),
+            composed_tick: None,
         })
     }
 
@@ -937,6 +941,10 @@ impl ViewerApp {
             rdp: None,
             closer: None,
             frame: None,
+            desktop: Default::default(),
+            scaler: Default::default(),
+            picture_revision: 0,
+            painted_revision: 0,
             status: "Starting local child session".to_owned(),
             error: None,
             connected: false,
@@ -948,9 +956,6 @@ impl ViewerApp {
             frames_rx_since: 0,
             last_frame_age_ms: 0,
             paint_us: 0,
-            wgc_fps: 0.0,
-            wgc_fps_at: Instant::now(),
-            wgc_frames_since: 0,
             dpi: 96,
             ui_scale: 1.0,
             font_title: HFONT(ptr::null_mut()),
@@ -1113,6 +1118,15 @@ impl ViewerApp {
         let frame = self.frame.as_ref();
         let width = frame.map(|f| f.width()).unwrap_or(self.args.width);
         let height = frame.map(|f| f.height()).unwrap_or(self.args.height);
+        let video_source = if self.desktop.active() {
+            "local-bgrx"
+        } else if self.view_mode == ViewMode::Vnc {
+            "vnc"
+        } else if self.app_mode && self.wgc_frame.is_some() {
+            "wgc"
+        } else {
+            "rdp"
+        };
         let (input_latency_us, bitmap_copy_us) = frame
             .map(|f| {
                 (
@@ -1149,13 +1163,15 @@ impl ViewerApp {
             "viewer_height": outer.bottom - outer.top,
             "viewer_mode": if self.view_mode == ViewMode::Vnc { "vnc" } else { "rdp" },
             "codec": self.args.codec.as_str(),
+            "video_source": video_source,
+            "capture_us": self.desktop.capture_us(),
             "settings_open": self.settings_visible(),
             "read_only": self.args.read_only,
             "viewer_input_enabled": self.accepts_input(),
             "connected": self.connected,
             "fps": self.fps,
             "rx_fps": self.rx_fps,
-            "frame_age_ms": self.last_frame_age_ms,
+            "frame_age_ms": self.wgc_frame.is_none().then_some(self.last_frame_age_ms),
             "paint_us": self.paint_us,
             "input_latency_us": input_latency_us,
             "bitmap_copy_us": bitmap_copy_us,
@@ -1716,7 +1732,9 @@ impl ViewerApp {
             return;
         }
         self.observe();
+        self.picture_revision = self.picture_revision.wrapping_add(1);
         if mode == ViewMode::Vnc {
+            self.desktop.stop();
             if self.app_mode {
                 self.toggle_app_mode();
             }
@@ -1822,7 +1840,7 @@ impl ViewerApp {
         let _ = std::thread::Builder::new()
             .name("cua-wgc-start".to_owned())
             .spawn(move || {
-                let result = crate::appfocus::start_wgc(hwnd, 30)
+                let result = crate::appfocus::start_wgc(hwnd, 60)
                     .map(|info| {
                         (
                             info.path,
@@ -1869,6 +1887,7 @@ impl ViewerApp {
                         self.wgc_stream = Some(info);
                         self.wgc_reader = Some(reader);
                         self.wgc_frame = None;
+                        self.picture_revision = self.picture_revision.wrapping_add(1);
                         self.wgc_error = None;
                         self.app_error = None;
                         self.app_message = None;
@@ -1896,7 +1915,9 @@ impl ViewerApp {
         self.wgc_starting = false;
         self.wgc_target = None;
         self.wgc_reader = None;
-        self.wgc_frame = None;
+        if self.wgc_frame.take().is_some() {
+            self.picture_revision = self.picture_revision.wrapping_add(1);
+        }
         self.wgc_stream = None;
         self.wgc_error = None;
         crate::appfocus::stop_wgc();
@@ -1910,7 +1931,7 @@ impl ViewerApp {
             return false;
         };
         self.wgc_frame = Some(frame);
-        self.wgc_frames_since = self.wgc_frames_since.wrapping_add(1);
+        self.picture_revision = self.picture_revision.wrapping_add(1);
         true
     }
 
@@ -2065,60 +2086,55 @@ impl ViewerApp {
         }
         let Some(surface) = self.glow.as_mut() else { return };
 
-        let phase = self.started_at.elapsed().as_millis() as f64;
-        let breathe_t = (phase % 2800.0) / 2800.0;
-        let tint_t = (phase % 9000.0) / 9000.0;
-        // CSS keyframes: 0/100% dim, 50% brightest. A full cosine period keeps
-        // the loop seamless instead of sawtoothing back to the dim value.
-        let ease = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * breathe_t.clamp(0.0, 1.0)).cos();
-        let opacity = 0.38 + 0.62 * ease;
-        let brightness = 0.85 + 0.40 * ease;
-        let (tr, tg, tb) = glow_tint(tint_t, brightness);
-
-        surface.compose(tr, tg, tb, opacity);
-
-        let saved = unsafe { SaveDC(memdc) };
-        let damage = intersect(clip, content);
-        if damage.right > damage.left && damage.bottom > damage.top {
-            let _ = unsafe { IntersectClipRect(memdc, damage.left, damage.top, damage.right, damage.bottom) };
+        // The mask animates at 30 Hz independently of the video cadence.
+        let tick = self.started_at.elapsed().as_millis() as u64 / 33;
+        if surface.composed_tick != Some(tick) {
+            let phase = (tick * 33) as f64;
+            let breathe_t = (phase % 2800.0) / 2800.0;
+            let tint_t = (phase % 9000.0) / 9000.0;
+            let ease = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * breathe_t).cos();
+            let (tr, tg, tb) = glow_tint(tint_t, 0.85 + 0.40 * ease);
+            surface.compose(tr, tg, tb, 0.38 + 0.62 * ease);
+            surface.composed_tick = Some(tick);
         }
+
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
             BlendFlags: 0,
             SourceConstantAlpha: 255,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
-        let _ = unsafe {
-            AlphaBlend(
-                memdc,
-                content.left,
-                content.top,
-                w,
-                h,
-                surface.dc,
-                0,
-                0,
-                w,
-                h,
-                blend,
-            )
-        };
-        if saved != 0 {
-            let _ = unsafe { RestoreDC(memdc, saved) };
+        // Do not blend the transparent center or blend a corner twice.
+        for band in Self::edge_bands(content, tint + 2) {
+            let r = intersect(band, clip);
+            let (bw, bh) = (r.right - r.left, r.bottom - r.top);
+            if bw > 0 && bh > 0 {
+                let _ = unsafe {
+                    AlphaBlend(
+                        memdc, r.left, r.top, bw, bh, surface.dc,
+                        r.left - content.left, r.top - content.top, bw, bh, blend,
+                    )
+                };
+            }
         }
     }
 
-    /// Border bands the breathing frame repaints each tick. Only the edge is
-    /// invalidated, so a 30 fps glow does not re-blit a full 2560x1280 frame.
-    fn glow_strips(&self, content: RECT) -> Vec<RECT> {
-        let (_, _, _, _, _, tint) = self.glow_geometry(content);
-        let depth = tint + 2;
-        vec![
-            RECT { left: content.left, top: content.top, right: content.right, bottom: content.top + depth },
-            RECT { left: content.left, top: content.bottom - depth, right: content.right, bottom: content.bottom },
-            RECT { left: content.left, top: content.top, right: content.left + depth, bottom: content.bottom },
-            RECT { left: content.right - depth, top: content.top, right: content.right, bottom: content.bottom },
+    fn edge_bands(content: RECT, depth: i32) -> [RECT; 4] {
+        let top = (content.top + depth).min(content.bottom);
+        let bottom = (content.bottom - depth).max(top);
+        let left = (content.left + depth).min(content.right);
+        let right = (content.right - depth).max(left);
+        [
+            RECT { bottom: top, ..content },
+            RECT { top: bottom, ..content },
+            RECT { top, bottom, right: left, ..content },
+            RECT { top, bottom, left: right, ..content },
         ]
+    }
+
+    fn glow_strips(&self, content: RECT) -> [RECT; 4] {
+        let (_, _, _, _, _, tint) = self.glow_geometry(content);
+        Self::edge_bands(content, tint + 2)
     }
 
     fn disarm_shield(&mut self) {
@@ -2196,8 +2212,7 @@ impl ViewerApp {
                 damage = union_rect(damage, content);
             }
         }
-        // The control mask breathes at 30 fps. Only the edge bands are
-        // invalidated, so the animation never re-blits a full remote frame.
+        // A static desktop still needs its animated border refreshed.
         let glow_on = self.glow_active()
             && unsafe {
                 IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool()
@@ -2284,17 +2299,12 @@ impl ViewerApp {
                 }
                 RdpEvent::Frame(frame) => {
                     self.frames_rx_since += 1;
-                    self.last_frame_age_ms = frame
-                        .created_at
-                        .elapsed()
-                        .as_millis()
-                        .min(u128::from(u64::MAX)) as u64;
                     // Under a fast stream, painting every queued frame adds
                     // latency without improving what the user sees. Keep only
                     // the newest frame for this tick; the full repaint picks up
                     // damage from the skipped ones.
                     if Some(index) != last_frame {
-                        if self.view_mode == ViewMode::Rdp {
+                        if self.view_mode == ViewMode::Rdp && !self.desktop.active() && self.wgc_frame.is_none() {
                             full_repaint = true;
                         }
                         self.rdp_frame = Some(frame);
@@ -2302,6 +2312,10 @@ impl ViewerApp {
                     }
                     self.rdp_frame = Some(frame.clone());
                     if self.view_mode != ViewMode::Rdp {
+                        continue;
+                    }
+                    if self.desktop.active() || self.wgc_frame.is_some() {
+                        self.frame = Some(frame);
                         continue;
                     }
                     if self.frame.as_ref().is_none_or(|f| {
@@ -2323,7 +2337,7 @@ impl ViewerApp {
                             }
                         }
                         self.frame = Some(frame);
-                        self.frames_since += 1;
+                        self.picture_revision = self.picture_revision.wrapping_add(1);
                         if first || self.settings_inline || dirty.is_none() {
                             full_repaint = true;
                         }
@@ -2428,7 +2442,7 @@ impl ViewerApp {
                             .unwrap_or(true)
                     {
                         self.frame = Some(frame);
-                        self.frames_since += 1;
+                        self.picture_revision = self.picture_revision.wrapping_add(1);
                         full_repaint = true;
                     }
                 }
@@ -2542,6 +2556,23 @@ impl ViewerApp {
             }
         }
 
+        let visible = unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() };
+        let target = if visible && self.connected && self.agent_ready && !self.app_mode
+            && self.view_mode == ViewMode::Rdp && self.args.pipe.is_none()
+        {
+            self.session_id.zip(self.frame.as_ref()).map(|(id, f)| (id, f.width(), f.height()))
+        } else {
+            None
+        };
+        let was_local = self.desktop.active();
+        if self.desktop.update(self.hwnd, target) {
+            self.picture_revision = self.picture_revision.wrapping_add(1);
+            if was_local != self.desktop.active() {
+                full_repaint = true;
+            } else if let Some(content) = self.content_rect() {
+                damage = union_rect(damage, content);
+            }
+        }
         if self.last_fps_at.elapsed() >= Duration::from_secs(1) {
             let next_fps = self.frames_since as f32 / self.last_fps_at.elapsed().as_secs_f32();
             if (next_fps - self.fps).abs() >= 0.05 {
@@ -2550,15 +2581,6 @@ impl ViewerApp {
             }
             self.frames_since = 0;
             self.last_fps_at = Instant::now();
-        }
-        if self.wgc_fps_at.elapsed() >= Duration::from_secs(1) {
-            let next_fps = self.wgc_frames_since as f32 / self.wgc_fps_at.elapsed().as_secs_f32();
-            if (next_fps - self.wgc_fps).abs() >= 0.05 {
-                self.wgc_fps = next_fps;
-                full_repaint = true;
-            }
-            self.wgc_frames_since = 0;
-            self.wgc_fps_at = Instant::now();
         }
         if self.last_rx_fps_at.elapsed() >= Duration::from_secs(1) {
             self.rx_fps = self.frames_rx_since as f32 / self.last_rx_fps_at.elapsed().as_secs_f32();
@@ -2570,7 +2592,7 @@ impl ViewerApp {
         self.sync_host_state(false);
         // Keep consuming transport events while hidden, but defer painting
         // until show/restore, which always invalidates the entire surface.
-        if !unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() } {
+        if !visible {
             return;
         }
         if full_repaint {
@@ -2960,10 +2982,12 @@ impl ViewerApp {
         let dst_h = (fit.bottom - fit.top).max(1) as f32;
         let scale_x = dst_w / i32::from(frame.width()).max(1) as f32;
         let scale_y = dst_h / i32::from(frame.height()).max(1) as f32;
-        let x0 = fit.left + ((left - src_x) as f32 * scale_x).floor() as i32 - 2;
-        let y0 = fit.top + ((top - src_y) as f32 * scale_y).floor() as i32 - 2;
-        let x1 = fit.left + ((right - src_x) as f32 * scale_x).ceil() as i32 + 2;
-        let y1 = fit.top + ((bottom - src_y) as f32 * scale_y).ceil() as i32 + 2;
+        // Include the convolution kernel on both sides of a dirty region.
+        let pad = (scale_x.max(scale_y).max(1.0) * 3.0).ceil() as i32;
+        let x0 = fit.left + ((left - src_x) as f32 * scale_x).floor() as i32 - pad;
+        let y0 = fit.top + ((top - src_y) as f32 * scale_y).floor() as i32 - pad;
+        let x1 = fit.left + ((right - src_x) as f32 * scale_x).ceil() as i32 + pad;
+        let y1 = fit.top + ((bottom - src_y) as f32 * scale_y).ceil() as i32 + pad;
         let rect = RECT {
             left: x0.clamp(fit.left, fit.right),
             top: y0.clamp(fit.top, fit.bottom),
@@ -3032,6 +3056,15 @@ impl ViewerApp {
             let hdc = BeginPaint(self.hwnd, &mut ps);
             self.paint_to(hdc, ps.rcPaint);
             let _ = EndPaint(self.hwnd, &ps);
+            if (self.frame.is_some() || self.wgc_frame.is_some())
+                && self.painted_revision != self.picture_revision
+            {
+                self.last_frame_age_ms = self.desktop.frame_age_ms().unwrap_or_else(|| {
+                    self.frame.as_ref().map_or(0, |f| f.created_at.elapsed().as_millis() as u64)
+                });
+                self.painted_revision = self.picture_revision;
+                self.frames_since += 1;
+            }
         }
     }
 
@@ -3062,7 +3095,6 @@ impl ViewerApp {
                 && damage.bottom >= height;
             let damage_chrome = damage.top < header || damage.bottom > height - footer;
             if !had_backbuffer || damage_full || damage_chrome || self.settings_inline {
-                fill(memdc, RECT { left: 0, top: 0, right: width, bottom: height }, rgb(0, 0, 0));
                 if header > 0 {
                     self.draw_header(memdc, width);
                 }
@@ -3335,7 +3367,7 @@ impl ViewerApp {
         );
     }
 
-    fn draw_wgc_frame(&self, memdc: HDC, dst: RECT, clip: RECT) -> bool {
+    fn draw_wgc_frame(&mut self, memdc: HDC, dst: RECT, clip: RECT) -> bool {
         let Some(frame) = &self.wgc_frame else {
             return false;
         };
@@ -3381,14 +3413,17 @@ impl ViewerApp {
                 );
             }
         } else {
-            let mode = if (dst_w as f32 / src_w.max(1) as f32 - 1.0).abs() < 0.2
-                && (dst_h as f32 / src_h.max(1) as f32 - 1.0).abs() < 0.2
-            {
-                COLORONCOLOR
-            } else {
-                HALFTONE
-            };
-            let _ = unsafe { SetStretchBltMode(memdc, mode) };
+            let scaled = self.scaler.image(
+                self.picture_revision,
+                &frame.bgra,
+                (frame.width, frame.height),
+                (dst_w as u32, dst_h as u32),
+            );
+            if scaled.is_some() {
+                bmi.bmiHeader.biWidth = dst_w;
+                bmi.bmiHeader.biHeight = -dst_h;
+            }
+            let _ = unsafe { SetStretchBltMode(memdc, COLORONCOLOR) };
             unsafe {
                 StretchDIBits(
                     memdc,
@@ -3398,9 +3433,9 @@ impl ViewerApp {
                     dst_h,
                     0,
                     0,
-                    src_w,
-                    src_h,
-                    Some(frame.bgra.as_ptr() as *const c_void),
+                    bmi.bmiHeader.biWidth,
+                    -bmi.bmiHeader.biHeight,
+                    Some(scaled.unwrap_or(&frame.bgra).as_ptr().cast()),
                     &bmi,
                     DIB_RGB_COLORS,
                     SRCCOPY,
@@ -3480,7 +3515,6 @@ impl ViewerApp {
                     biCompression: BI_RGB.0,
                     ..Default::default()
                 };
-                let pixels = frame.surface.pixels();
                 let fit = self.fitted_rect(
                     content,
                     frame.width() as i32,
@@ -3498,34 +3532,34 @@ impl ViewerApp {
                 let _ = unsafe {
                     IntersectClipRect(memdc, clip.left, clip.top, clip.right, clip.bottom)
                 };
-                // GDI HALFTONE resamples every changed pixel with a slow
-                // dithering path. On a 2560×1440 RDP surface downscaled to
-                // ~1480 px it dominates the paint time. COLORONCOLOR is the
-                // deliberate motion-first path here; chrome and text are still
-                // ClearType, only the live video frame is resampled quickly.
-                let mode = if self.view_mode == ViewMode::Rdp {
-                    COLORONCOLOR
-                } else if dst_w == frame.width() as i32 && dst_h == frame.height() as i32 {
-                    COLORONCOLOR
+                // Downsample on the GPU before readback only if the entire
+                // window fits at half resolution. Keep input in desktop coordinates.
+                self.desktop.request_half(
+                    full_w * 2 <= i32::from(frame.width()) && full_h * 2 <= i32::from(frame.height()),
+                );
+                let remote;
+                let (pixels, divisor) = if let Some(local) = self.desktop.pixels() {
+                    local
                 } else {
-                    HALFTONE
+                    remote = frame.surface.pixels();
+                    (remote.as_slice(), 1)
                 };
-                let _ = unsafe { SetStretchBltMode(memdc, mode) };
+                let src = (u32::from(frame.width()) / divisor, u32::from(frame.height()) / divisor);
+                bmi.bmiHeader.biWidth = src.0 as i32;
+                bmi.bmiHeader.biHeight = -(src.1 as i32);
+                let scaled = self.scaler.image(
+                    self.picture_revision, pixels, src, (full_w as u32, full_h as u32),
+                );
+                if scaled.is_some() {
+                    bmi.bmiHeader.biWidth = full_w;
+                    bmi.bmiHeader.biHeight = -full_h;
+                }
                 unsafe {
+                    SetStretchBltMode(memdc, COLORONCOLOR);
                     StretchDIBits(
-                        memdc,
-                        origin_x,
-                        origin_y,
-                        full_w,
-                        full_h,
-                        0,
-                        0,
-                        frame.width() as i32,
-                        frame.height() as i32,
-                        Some(pixels.as_ptr() as *const c_void),
-                        &bmi,
-                        DIB_RGB_COLORS,
-                        SRCCOPY,
+                        memdc, origin_x, origin_y, full_w, full_h, 0, 0,
+                        bmi.bmiHeader.biWidth, -bmi.bmiHeader.biHeight,
+                        Some(scaled.unwrap_or(pixels).as_ptr().cast()), &bmi, DIB_RGB_COLORS, SRCCOPY,
                     );
                 }
                 if saved != 0 {
@@ -3578,9 +3612,7 @@ impl ViewerApp {
         let left_status = if let Some(error) = &self.error {
             format!("  {}", short_error(error, 92))
         } else {
-            let rate = if self.app_mode && self.wgc_reader.is_some() && self.wgc_frame.is_some() {
-                format!("{:.0} fps", self.wgc_fps)
-            } else if self.fps >= 0.5 {
+            let rate = if self.fps >= 0.5 {
                 format!("{:.0} fps", self.fps)
             } else if self.connected {
                 "idle".to_owned()
@@ -3626,7 +3658,7 @@ impl ViewerApp {
         let right = if !self.gfx_label.is_empty() {
             format!(
                 "{}  ·  {}  ·  UI {:.0}%",
-                self.gfx_label,
+                if self.desktop.active() { "本地无损" } else { &self.gfx_label },
                 if self.args.read_only { "只读" } else { "可控" },
                 self.ui_scale * 100.0,
             )
@@ -3749,7 +3781,7 @@ impl ViewerApp {
 
         draw_text(
             memdc,
-            "编码",
+            "回退",
             RECT {
                 left: panel.left + self.s(270),
                 top: panel.top + self.s(62),
@@ -4185,6 +4217,8 @@ impl ViewerApp {
 
     fn toggle_app_mode(&mut self) {
         self.observe();
+        self.desktop.stop();
+        self.picture_revision = self.picture_revision.wrapping_add(1);
         self.app_mode = !self.app_mode;
         self.cursor_rect = None;
         if self.app_mode {
@@ -4416,10 +4450,10 @@ impl ViewerApp {
         self.args.codec = codec;
         save_viewer_codec(codec);
         let detail = match codec {
-            RdpCodec::Clear => "清晰优先：H.264 4:4:4，约 27fps",
-            RdpCodec::Smooth => "高帧优先：RemoteFX，约 60fps，文字会有损",
+            RdpCodec::Clear => "H.264 4:4:4",
+            RdpCodec::Smooth => "RemoteFX",
         };
-        self.settings_notice = Some(format!("已切换为{detail}，正在重连…"));
+        self.settings_notice = Some(format!("RDP 回退编码已切换为 {detail}，正在重连…"));
         self.reconnect();
     }
 
@@ -4528,6 +4562,7 @@ impl ViewerApp {
     }
 
     fn stop_transport(&mut self) {
+        self.desktop.stop();
         self.release_inputs();
         if let Some(rdp) = self.rdp.take() {
             rdp.stop.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -6871,8 +6906,8 @@ fn settings_codec_buttons(
             active,
         ));
     };
-    add(322, 146, SettingsAction::CodecClear, "清晰 H.264", codec == RdpCodec::Clear);
-    add(478, 128, SettingsAction::CodecSmooth, "高帧 RFX", codec == RdpCodec::Smooth);
+    add(322, 146, SettingsAction::CodecClear, "H.264 4:4:4", codec == RdpCodec::Clear);
+    add(478, 128, SettingsAction::CodecSmooth, "RemoteFX", codec == RdpCodec::Smooth);
     result
 }
 
