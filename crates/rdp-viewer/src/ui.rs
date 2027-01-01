@@ -43,7 +43,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, GetDpiForWindow,
-    SetProcessDpiAwarenessContext,
+    GetDpiForMonitor, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetCapture, GetFocus, GetKeyState, MapVirtualKeyW, ReleaseCapture, SetCapture, SetFocus,
@@ -58,7 +58,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, GetCursorPos, GetForegroundWindow, GWL_EXSTYLE, GWL_STYLE, HICON, HTCLIENT, HTCAPTION,
     HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
     HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, ICON_BIG, IsIconic, IsWindowVisible, IsZoomed,
-    ICON_SMALL, IDC_ARROW, IMAGE_ICON, KillTimer, LR_SHARED, LoadCursorW, LoadImageW,
+    ICON_SMALL, IDC_ARROW, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE,
+    IMAGE_ICON, KillTimer, LR_SHARED, LoadCursorW, LoadImageW, SetCursor, WM_SETCURSOR,
     MF_CHECKED, MF_GRAYED, MF_OWNERDRAW, MF_STRING, MINMAXINFO, MSG,
     MIM_BACKGROUND, MIM_APPLYTOSUBMENUS, MENUINFO, SetMenuInfo,
     MessageBoxW, MB_YESNO, MB_ICONWARNING, MB_DEFBUTTON2, IDYES,
@@ -73,7 +74,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_CREATE, WM_CAPTURECHANGED, WM_DESTROY, WM_DPICHANGED,
     WM_DRAWITEM, WM_MEASUREITEM, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
     WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCMOUSEMOVE,
     WM_NCCREATE, WM_NCDESTROY, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT,
     WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETICON,
     WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_SYSCOMMAND, WM_TIMER, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW,
@@ -81,6 +82,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
+
+mod pip;
+mod settings_window;
 
 use crate::childsession::{
     ChildCredential, PipeCloser, create_child_session_transport, load_child_credential,
@@ -127,7 +131,6 @@ fn windowed_style() -> WINDOW_STYLE {
 
 const HEADER_H: i32 = 32;
 const FOOTER_H: i32 = 26;
-const CONTENT_CHROME_H: i32 = HEADER_H + FOOTER_H;
 const MIN_CLIENT_W: i32 = 360;
 const MIN_CLIENT_H: i32 = 220;
 // Keep this clear of WM_APP_FRAME (0x8001), which the RDP client posts for
@@ -323,8 +326,8 @@ impl Args {
                          --height <px>      remote desktop height (default: console height)\n\
                          --maximize         start maximized (default: restored window)\n\
                          --fit-desktop      size remote desktop to initial window content\n\
-                         --window-width <px>  viewer window width (default 1280)\n\
-                         --window-height <px> viewer window height (default 900)\n\
+                         --window-width <px>  override initial viewer width\n\
+                         --window-height <px> override initial viewer height\n\
                          --title <text>     window title\n\
                          --pipe <path>      attach to an existing child-session pipe\n\
                          --username <name>  override child-session credential\n\
@@ -424,8 +427,6 @@ pub fn run(args: Args) -> Result<()> {
     let window_width_explicit = args.window_width_explicit;
     let start_hidden = args.start_hidden;
     let read_only = args.read_only;
-    let remote_width = i32::from(args.width).max(1);
-    let remote_height = i32::from(args.height).max(1);
     force_dark_menu_theme();
     // The viewer owns the child session for its whole lifetime. Keep the
     // system out of idle sleep; the guard is released when run() returns.
@@ -460,22 +461,19 @@ pub fn run(args: Args) -> Result<()> {
             let rect = RECT { left: x, top: y, right: x.saturating_add(w), bottom: y.saturating_add(h) };
             monitor_work_area(rect)
         }).unwrap_or_else(work_area);
-        let scale = (GetDpiForSystem() as f32 / 96.0).clamp(1.0, 2.5);
-        let dip = |v: i32| (v as f32 * scale).round() as i32;
-        let work_width = (work.right - work.left).max(1);
-        let work_height = (work.bottom - work.top).max(1);
-        let bounds = if let Some(bounds) = saved {
-            bounds
-        } else if window_width_explicit {
-            (work.left + (work_width - window_width) / 2,
-             work.top + (work_height - window_height) / 2, window_width, window_height)
+        let monitor = MonitorFromRect(&work, MONITOR_DEFAULTTONEAREST);
+        let (mut dpi, mut dpi_y) = (0, 0);
+        if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y).is_err() {
+            dpi = GetDpiForSystem();
+        }
+        let scale = (dpi as f32 / 96.0).clamp(1.0, 2.5);
+        let (x, y, fitted_width, fitted_height) = if window_width_explicit {
+            let x = work.left + (work.right - work.left - window_width) / 2;
+            let y = work.top + (work.bottom - work.top - window_height) / 2;
+            constrain_bounds(work, (x, y, window_width, window_height), scale)
         } else {
-            let width = (work_width * 32 / 100).clamp(dip(440), dip(800));
-            let height = (width as f64 * remote_height as f64 / remote_width as f64).round() as i32
-                + dip(CONTENT_CHROME_H);
-            (work.right - width - dip(24), work.bottom - height - dip(24), width, height)
+            initial_pip_bounds(work, saved, scale)
         };
-        let (x, y, fitted_width, fitted_height) = constrain_bounds(work, bounds, scale);
 
         // Create hidden even for an immediate show. WS_VISIBLE can activate
         // the observation window before its first WM_MOUSEACTIVATE.
@@ -615,6 +613,9 @@ struct ViewerApp {
     /// popup window has no normal placement, so SW_RESTORE otherwise falls
     /// back to a Windows default size and destroys the saved geometry.
     pip_bounds: Option<RECT>,
+    pip_bar: pip::HoverBar,
+    was_maximized: bool,
+    drag_started: bool,
     resize_hit: Option<u32>,
     resize_origin: Option<(i32, i32, RECT)>,
     tray_added: bool,
@@ -645,8 +646,8 @@ struct ViewerApp {
     headless_auto_disable: bool,
     gfx_label: String,
     hover_action: Option<HeaderAction>,
-    settings_open: bool,
-    before_settings: Option<RECT>,
+    settings_inline: bool,
+    settings_window: HWND,
     settings_hover: Option<SettingsAction>,
     settings_notice: Option<String>,
     settings_position: Option<(i32, i32)>,
@@ -984,6 +985,9 @@ impl ViewerApp {
             middle_down: false,
             always_on_top: false,
             pip_bounds: None,
+            pip_bar: Default::default(),
+            was_maximized: false,
+            drag_started: false,
             resize_hit: None,
             resize_origin: None,
             tray_added: false,
@@ -1014,8 +1018,8 @@ impl ViewerApp {
             headless_auto_disable,
             gfx_label: String::new(),
             hover_action: None,
-            settings_open: false,
-            before_settings: None,
+            settings_inline: false,
+            settings_window: HWND::default(),
             settings_hover: None,
             settings_notice: None,
             settings_position: None,
@@ -1145,7 +1149,7 @@ impl ViewerApp {
             "viewer_height": outer.bottom - outer.top,
             "viewer_mode": if self.view_mode == ViewMode::Vnc { "vnc" } else { "rdp" },
             "codec": self.args.codec.as_str(),
-            "settings_open": self.settings_open,
+            "settings_open": self.settings_visible(),
             "read_only": self.args.read_only,
             "viewer_input_enabled": self.accepts_input(),
             "connected": self.connected,
@@ -1362,6 +1366,7 @@ impl ViewerApp {
         self.viewer_shown = true;
         unsafe {
             if maximize {
+                self.remember_pip_bounds();
                 let _ = ShowWindow(self.hwnd, SW_MAXIMIZE);
             } else if self.args.read_only {
                 let how = if IsIconic(self.hwnd).as_bool() { SW_SHOWNOACTIVATE } else { SW_SHOWNA };
@@ -1385,10 +1390,14 @@ impl ViewerApp {
     }
 
     fn hide_to_tray(&mut self) {
+        self.pip_bar.hide();
         self.set_settings_open(false);
         self.observe();
         if self.resizing() {
-            self.finish_resize();
+            self.cancel_resize();
+            if unsafe { GetCapture() } == self.hwnd {
+                let _ = unsafe { ReleaseCapture() };
+            }
         }
         self.mouse_inside = false;
         self.mouse_local = None;
@@ -1913,7 +1922,7 @@ impl ViewerApp {
     }
 
     fn draw_shield(&self, memdc: HDC, content: RECT) {
-        if content.right <= content.left || content.bottom <= content.top {
+        if self.is_pip() || content.right <= content.left || content.bottom <= content.top {
             return;
         }
         let color = self.shield_color();
@@ -2016,7 +2025,7 @@ impl ViewerApp {
     /// per-pixel composition as the ActiveX host had, so the two viewers look
     /// identical.
     fn glow_active(&self) -> bool {
-        self.args.read_only && self.connected
+        self.args.read_only && self.connected && !self.is_pip()
     }
 
     fn glow_geometry(&self, content: RECT) -> (i32, i32, i32, i32, i32, i32) {
@@ -2162,13 +2171,15 @@ impl ViewerApp {
             match rx.try_recv() {
                 Ok(summary) => {
                     self.edge_status = summary;
+                    self.repaint_settings_window();
                     self.edge_pending = None;
-                    full_repaint = self.settings_open;
+                    full_repaint = self.settings_inline;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.edge_status = "读取浏览器状态失败".into();
+                    self.repaint_settings_window();
                     self.edge_pending = None;
-                    full_repaint = self.settings_open;
+                    full_repaint = self.settings_inline;
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
@@ -2179,7 +2190,7 @@ impl ViewerApp {
                 damage = union_rect(damage, content);
             }
         }
-        if self.app_mode && self.shield && self.shield_at.elapsed() >= Duration::from_millis(140) {
+        if self.app_mode && self.shield && !self.is_pip() && self.shield_at.elapsed() >= Duration::from_millis(140) {
             self.shield_at = Instant::now();
             if let Some(content) = self.content_rect() {
                 damage = union_rect(damage, content);
@@ -2232,6 +2243,10 @@ impl ViewerApp {
             .iter()
             .rposition(|event| matches!(event, RdpEvent::VncFrame(_)));
         for (index, event) in events.into_iter().enumerate() {
+            if matches!(&event, RdpEvent::Connected { .. } | RdpEvent::Disconnected
+                | RdpEvent::AgentReady(_) | RdpEvent::ChildStarted(_) | RdpEvent::Error(_)) {
+                self.repaint_settings_window();
+            }
             match event {
                 RdpEvent::Status(status) => {
                     self.status = status;
@@ -2295,12 +2310,12 @@ impl ViewerApp {
                         let first = self.frame.as_ref().is_none_or(|f| {
                             !Arc::ptr_eq(&f.surface, &frame.surface)
                         });
-                        let dirty = if first || self.settings_open {
+                        let dirty = if first || self.settings_inline {
                             None
                         } else {
                             frame.dirty
                         };
-                        if !first && !self.settings_open {
+                        if !first && !self.settings_inline {
                             if let Some(rect) = self.remote_damage_client_rect(&frame, dirty) {
                                 damage = union_rect(damage, rect);
                             } else if frame.dirty.is_some() {
@@ -2309,7 +2324,7 @@ impl ViewerApp {
                         }
                         self.frame = Some(frame);
                         self.frames_since += 1;
-                        if first || self.settings_open || dirty.is_none() {
+                        if first || self.settings_inline || dirty.is_none() {
                             full_repaint = true;
                         }
                     }
@@ -2456,14 +2471,14 @@ impl ViewerApp {
                         Err(error) => {
                             tracing::warn!(%error, "child agent launch failed");
                             self.agent_ready = false;
-                            if self.settings_open {
+                            if self.settings_visible() {
                                 self.settings_notice =
                                     Some(format!("子会话代理启动失败：{error}"));
                             }
                         }
                     }
                     self.sync_host_state(true);
-                    if self.settings_open && result.is_ok() {
+                    if self.settings_visible() && result.is_ok() {
                         self.refresh_edge_status();
                     }
                     full_repaint = true;
@@ -2677,7 +2692,7 @@ impl ViewerApp {
             let current = *rect;
             let min_h = self.header_height() + self.s(120).max(60);
             let mut width = (current.right - current.left).max(MIN_CLIENT_W);
-            let chrome = self.s(CONTENT_CHROME_H);
+            let chrome = self.header_height() + self.footer_height();
             let mut height = ((width as f64) * f64::from(source_h) / f64::from(source_w))
                 .round() as i32
                 + chrome;
@@ -2709,7 +2724,7 @@ impl ViewerApp {
             if unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) } < 0 {
                 self.update_resize();
             } else {
-                self.finish_resize();
+                self.finish_resize(None);
             }
         }
     }
@@ -2725,6 +2740,7 @@ impl ViewerApp {
         }
         self.resize_hit = Some(hit);
         self.resize_origin = Some((point.x, point.y, rect));
+        self.drag_started = hit != HTCAPTION;
     }
 
     fn resizing(&self) -> bool {
@@ -2746,6 +2762,17 @@ impl ViewerApp {
         };
         let dx = point.x - origin_x;
         let dy = point.y - origin_y;
+        if !self.drag_started && hit == HTCAPTION {
+            if dx.abs() < self.s(4) && dy.abs() < self.s(4) {
+                return;
+            }
+            self.drag_started = true;
+            self.pip_bar.pressed = None;
+            if unsafe { IsZoomed(self.hwnd) }.as_bool() {
+                self.restore_for_drag(start, origin_x, origin_y, point);
+                return;
+            }
+        }
         let min_w = self.s(MIN_CLIENT_W).max(320);
         let min_h = self.s(MIN_CLIENT_H).max(220);
         let mut rect = start;
@@ -2803,21 +2830,29 @@ impl ViewerApp {
         };
     }
 
-    fn finish_resize(&mut self) {
+    fn finish_resize(&mut self, release: Option<(HWND, LPARAM)>) {
+        let moved = self.drag_started;
+        let click = self.pip_bar.released_action(self.ui_scale, release);
         self.cancel_resize();
         if unsafe { GetCapture() } == self.hwnd {
             let _ = unsafe { ReleaseCapture() };
         }
-        self.save_bounds();
+        if moved {
+            self.save_bounds();
+        } else if let Some(action) = click {
+            self.perform_header_action(action);
+        }
     }
 
     fn cancel_resize(&mut self) {
         self.resize_hit = None;
         self.resize_origin = None;
+        self.drag_started = false;
+        self.pip_bar.pressed = None;
     }
 
     fn save_bounds(&self) {
-        if self.is_fullscreen || self.settings_open || unsafe { IsZoomed(self.hwnd).as_bool() || IsIconic(self.hwnd).as_bool() } {
+        if self.is_fullscreen || self.settings_inline || unsafe { IsZoomed(self.hwnd).as_bool() || IsIconic(self.hwnd).as_bool() } {
             return;
         }
         save_viewer_geometry(self.hwnd);
@@ -2853,17 +2888,15 @@ impl ViewerApp {
     }
 
     fn header_height(&self) -> i32 {
-        if self.is_fullscreen {
+        if self.is_fullscreen || self.is_pip() {
             0
         } else {
-            // Keep the caption height identical restored/maximized; native
-            // Windows apps do not grow the title bar when zoomed.
             self.s(HEADER_H).max(30)
         }
     }
 
     fn footer_height(&self) -> i32 {
-        if self.is_fullscreen { 0 } else { self.s(FOOTER_H).max(18) }
+        if self.is_fullscreen || self.is_pip() { 0 } else { self.s(FOOTER_H).max(18) }
     }
 
     fn mouse_over_titlebar(&self) -> bool {
@@ -3028,22 +3061,27 @@ impl ViewerApp {
                 && damage.right >= width
                 && damage.bottom >= height;
             let damage_chrome = damage.top < header || damage.bottom > height - footer;
-            if !had_backbuffer || damage_full || damage_chrome || self.settings_open {
+            if !had_backbuffer || damage_full || damage_chrome || self.settings_inline {
                 fill(memdc, RECT { left: 0, top: 0, right: width, bottom: height }, rgb(0, 0, 0));
                 if header > 0 {
                     self.draw_header(memdc, width);
                 }
                 fill(memdc, content, rgb(0, 0, 0));
                 self.draw_content(memdc, content, content);
-                self.draw_glow(memdc, content, damage);
+                self.draw_glow(memdc, content, content);
                 if footer > 0 {
                     self.draw_footer(memdc, width, height);
                 }
-                if self.settings_open {
-                    self.draw_settings(memdc, content);
+                if self.settings_inline {
+                    let panel = self.current_settings_panel(content);
+                    draw_soft_shadow(memdc, panel, self.s(18).max(8), 0.42);
+                    self.draw_settings(memdc, panel);
                 }
                 let _ = BitBlt(hdc, 0, 0, width, height, memdc, 0, 0, SRCCOPY);
             } else {
+                // StretchDIBits only replaces the fitted image. Reset the black
+                // bars too, or each animation tick blends over the last glow.
+                fill(memdc, damage, rgb(0, 0, 0));
                 self.draw_content(memdc, content, damage);
                 self.draw_glow(memdc, content, damage);
                 let _ = BitBlt(
@@ -3383,15 +3421,11 @@ impl ViewerApp {
         if self.app_mode && self.wgc_reader.is_some() && self.wgc_frame.is_some() {
             let frame = self.wgc_frame.as_ref();
             if let Some(frame) = frame {
-                let mut fit = self.fitted_rect(
+                let fit = self.fitted_rect(
                     content,
                     frame.width as i32,
                     frame.height as i32,
                 );
-                if self.app_mode {
-                    fit.top = content.top;
-                    fit.bottom = fit.top + (fit.bottom - fit.top).min(content.bottom - content.top);
-                }
                 if self.draw_wgc_frame(memdc, fit, clip) {
                     self.cursor_rect = None;
                     if self.shield {
@@ -3615,11 +3649,9 @@ impl ViewerApp {
         );
     }
 
-    fn draw_settings(&self, memdc: HDC, content: RECT) {
+    fn draw_settings(&self, memdc: HDC, panel: RECT) {
         let s = self.ui_scale;
-        let panel = self.current_settings_panel(content);
         let radius = self.s(14).max(7);
-        draw_soft_shadow(memdc, panel, self.s(18).max(8), 0.42);
         fill_round_rect(memdc, panel, radius, rgb(48, 48, 48), None);
         let inner = RECT {
             left: panel.left + 1,
@@ -3861,40 +3893,35 @@ impl ViewerApp {
     }
 
     fn set_settings_open(&mut self, open: bool) {
-        if self.settings_open == open {
+        if open && !self.settings_window.is_invalid() {
+            let _ = unsafe { SetForegroundWindow(self.settings_window) };
+            return;
+        }
+        if self.settings_visible() == open {
             return;
         }
         self.release_inputs();
         self.settings_hover = None;
-        self.settings_open = open;
-        // The settings panel has a fixed layout. Temporarily make room
-        // for it without changing the user's saved small-window bounds.
-        unsafe {
-            if !self.is_fullscreen && !IsZoomed(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() {
-                if open {
-                    let mut r = RECT::default();
-                    if GetWindowRect(self.hwnd, &mut r).is_ok() {
-                        let w = (r.right - r.left).max(self.s(SETTINGS_W + 24));
-                        let h = (r.bottom - r.top).max(self.s(SETTINGS_H + CONTENT_CHROME_H + 24));
-                        if w > r.right - r.left || h > r.bottom - r.top {
-                            self.before_settings = Some(r);
-                            let work = monitor_work_area(r);
-                            let (x, y, w, h) = constrain_bounds(work, (r.left, r.top, w, h), self.ui_scale);
-                            let _ = SetWindowPos(self.hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
-                        }
-                    }
-                } else if let Some(r) = self.before_settings.take() {
-                    let _ = SetWindowPos(self.hwnd, None, r.left, r.top, r.right - r.left,
-                        r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
-                }
-            }
-            let _ = InvalidateRect(self.hwnd, None, false);
-        }
         if open {
+            self.pip_bar.hide();
+            if !self.is_fullscreen && !unsafe { IsZoomed(self.hwnd).as_bool() } {
+                if let Err(error) = self.show_settings_window() {
+                    tracing::error!(?error, "failed to create settings window");
+                    return;
+                }
+            } else {
+                self.settings_inline = true;
+            }
             self.refresh_edge_status();
         } else {
-            self.before_settings = None;
+            self.settings_inline = false;
+            self.end_settings_drag();
+            if !self.settings_window.is_invalid() {
+                let hwnd = std::mem::take(&mut self.settings_window);
+                let _ = unsafe { DestroyWindow(hwnd) };
+            }
         }
+        let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
     }
 
     fn current_settings_panel(&self, content: RECT) -> RECT {
@@ -3915,7 +3942,7 @@ impl ViewerApp {
     }
 
     fn begin_settings_drag(&mut self, x: i32, y: i32, panel: RECT) -> bool {
-        if !self.settings_open
+        if !self.settings_inline
             || x < panel.left
             || x >= panel.right
             || y < panel.top
@@ -3970,6 +3997,10 @@ impl ViewerApp {
     fn settings_hit(&self, x: i32, y: i32) -> Option<SettingsAction> {
         let content = self.content_rect()?;
         let panel = self.current_settings_panel(content);
+        self.settings_panel_hit(panel, x, y)
+    }
+
+    fn settings_panel_hit(&self, panel: RECT, x: i32, y: i32) -> Option<SettingsAction> {
         if x < panel.left || x >= panel.right || y < panel.top || y >= panel.bottom {
             return None;
         }
@@ -4053,7 +4084,7 @@ impl ViewerApp {
             HeaderAction::Mode => self.show_mode_menu(),
             HeaderAction::Edge => self.open_edge(),
             HeaderAction::Fit => self.fit_window_to_content(),
-            HeaderAction::Settings => self.set_settings_open(!self.settings_open),
+            HeaderAction::Settings => self.set_settings_open(!self.settings_inline),
             HeaderAction::Minimize => {
                 // Normal app semantics: minimize keeps the taskbar button,
                 // so the user can restore from the taskbar. Closing (or the
@@ -4065,10 +4096,7 @@ impl ViewerApp {
                 self.set_settings_open(false);
                 let maximized = unsafe { IsZoomed(self.hwnd) }.as_bool();
                 if !maximized {
-                    let mut rect = RECT::default();
-                    if unsafe { GetWindowRect(self.hwnd, &mut rect) }.is_ok() {
-                        self.pip_bounds = Some(rect);
-                    }
+                    self.remember_pip_bounds();
                     let _ = unsafe { ShowWindow(self.hwnd, SW_MAXIMIZE) };
                 } else {
                     let how = if self.args.read_only { SW_SHOWNOACTIVATE } else { SW_RESTORE };
@@ -4086,7 +4114,9 @@ impl ViewerApp {
                             )
                         };
                     }
-                    self.save_bounds();
+                    if !self.resizing() {
+                        self.save_bounds();
+                    }
                 }
                 // SW_RESTORE leaves a previously topmost small window in the
                 // normal z-order on some shells; old HostForm stayed topmost.
@@ -4111,6 +4141,12 @@ impl ViewerApp {
             self.toggle_app_mode();
         }
         self.set_settings_open(false);
+        // Keep an observation window passive even when control was requested
+        // from its floating caption or the tray.
+        if self.is_pip() {
+            self.remember_pip_bounds();
+            let _ = unsafe { ShowWindow(self.hwnd, SW_MAXIMIZE) };
+        }
         self.set_read_only(false);
         self.show_viewer();
     }
@@ -4140,22 +4176,10 @@ impl ViewerApp {
 
     fn toggle_pin(&mut self) {
         self.always_on_top = !self.always_on_top;
-        let insert_after = if self.always_on_top {
-            HWND_TOPMOST
-        } else {
-            HWND_NOTOPMOST
-        };
-        let _ = unsafe {
-            SetWindowPos(
-                self.hwnd,
-                insert_after,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            )
-        };
+        self.apply_topmost();
+        if self.pip_bar.visible() {
+            let _ = unsafe { InvalidateRect(self.pip_bar.hwnd, None, false) };
+        }
         let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
     }
 
@@ -4193,6 +4217,8 @@ impl ViewerApp {
     }
 
     fn toggle_fullscreen(&mut self) {
+        self.set_settings_open(false);
+        self.pip_bar.hide();
         unsafe {
             if self.is_fullscreen {
                 let style = self.windowed_style as isize;
@@ -4523,7 +4549,7 @@ impl ViewerApp {
         let title = wide("cua 子会话");
         unsafe {
             MessageBoxW(
-                self.hwnd,
+                self.settings_owner(),
                 PCWSTR::from_raw(text.as_ptr()),
                 PCWSTR::from_raw(title.as_ptr()),
                 MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
@@ -4726,12 +4752,6 @@ impl ViewerApp {
                     self.exit_viewer();
                 }
             }
-            SettingsAction::CloseWindow => {
-                // Old SessionSettingsForm's 关闭窗口 only closed the settings
-                // dialog; it never hid the viewer.  Do the same here: dismiss
-                // the in-window panel and leave the observation window as-is.
-                self.set_settings_open(false);
-            }
             SettingsAction::Headless => {
                 self.headless_auto_disable = !self.headless_auto_disable;
                 write_headless_setting(self.headless_auto_disable);
@@ -4740,16 +4760,17 @@ impl ViewerApp {
                     if self.headless_auto_disable { "开" } else { "关" }
                 ));
             }
-            SettingsAction::Dismiss => {
+            SettingsAction::CloseWindow | SettingsAction::Dismiss => {
                 self.set_settings_open(false);
             }
         }
+        self.repaint_settings_window();
         let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
     }
 
     fn open_credentials_dialog(&mut self) {
         self.status = "正在等待自动登录凭据".to_owned();
-        let result = crate::credential_dialog::show(self.hwnd);
+        let result = crate::credential_dialog::show(self.settings_owner());
         match result {
             Ok(crate::credential_dialog::CredentialOutcome::Saved) => {
                 if let Some(credential) = crate::childsession::load_saved_child_credential() {
@@ -4896,7 +4917,7 @@ impl ViewerApp {
         };
 
         let outer_w = source_w;
-        let outer_h = source_h + CONTENT_CHROME_H;
+        let outer_h = source_h + self.header_height() + self.footer_height();
         let work = work_area();
         let width = outer_w.min(work.right - work.left);
         let height = outer_h.min(work.bottom - work.top);
@@ -5040,7 +5061,7 @@ impl ViewerApp {
         if self.update_settings_drag(x, y) {
             return;
         }
-        if self.settings_open {
+        if self.settings_inline {
             let hover = self.settings_hit(x, y);
             if hover != self.settings_hover {
                 self.settings_hover = hover;
@@ -5099,7 +5120,7 @@ impl ViewerApp {
     }
 
     fn accepts_input(&self) -> bool {
-        !self.args.read_only && !self.shield && !self.settings_open && !self.resizing()
+        !self.args.read_only && !self.shield && !self.settings_visible() && !self.resizing()
             && self.frame.is_some()
             && match self.view_mode {
                 ViewMode::Rdp => self.connected,
@@ -5444,7 +5465,7 @@ impl ViewerApp {
         // Observation uses the local Windows pointer. Drawing the delayed
         // remote pointer on top of it produces two cursors and makes the
         // window feel as if it has grabbed the mouse.
-        if !self.mouse_inside || self.mouse_over_titlebar() || self.settings_open {
+        if !self.mouse_inside || self.mouse_over_titlebar() || self.settings_inline {
             self.cursor_rect = None;
             return false;
         }
@@ -5783,6 +5804,18 @@ unsafe extern "system" fn wndproc(
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
         }
+        WM_SETCURSOR => {
+            // The borderless popup has custom sizing grips on all eight sides.
+            let cursor = match (lparam.0 & 0xffff) as u32 {
+                HTLEFT | HTRIGHT => IDC_SIZEWE,
+                HTTOP | HTBOTTOM => IDC_SIZENS,
+                HTTOPLEFT | HTBOTTOMRIGHT => IDC_SIZENWSE,
+                HTTOPRIGHT | HTBOTTOMLEFT => IDC_SIZENESW,
+                _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
+            };
+            let _ = SetCursor(LoadCursorW(None, cursor).unwrap_or_default());
+            LRESULT(1)
+        }
         WM_NCLBUTTONDOWN => {
             if let Some(app) = app {
                 let hit = wparam.0 as u32;
@@ -5799,17 +5832,15 @@ unsafe extern "system" fn wndproc(
         }
         WM_NCHITTEST => {
             if let Some(app) = app {
-                if app.is_fullscreen || app.settings_open || IsZoomed(hwnd).as_bool() {
+                if app.is_fullscreen || app.settings_inline || IsZoomed(hwnd).as_bool() {
                     return LRESULT(HTCLIENT as isize);
                 }
                 let x = (lparam.0 & 0xffff) as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
                 let mut point = POINT { x, y };
                 let _ = ScreenToClient(hwnd, &mut point);
-                // Fitts' law: the caption targets, especially Close, must win
-                // over the resize border. Otherwise the outer 8px ring turns
-                // the top-right corner into HTTOPRIGHT and eats the most
-                // valuable pixels of the close button.
+                // The floating PiP caption has its own HWND, leaving the
+                // whole picture perimeter available for resizing.
                 if app.caption_hit(point.x, point.y).is_some() {
                     return LRESULT(HTCLIENT as isize);
                 }
@@ -5837,13 +5868,27 @@ unsafe extern "system" fn wndproc(
         }
         WM_SIZE => {
             if let Some(app) = app {
-                if IsIconic(hwnd).as_bool() {
+                let maximized = IsZoomed(hwnd).as_bool();
+                if IsIconic(hwnd).as_bool() || (app.was_maximized && !maximized && !app.is_fullscreen) {
                     app.observe();
                 }
+                if (maximized && !app.settings_window.is_invalid())
+                    || (app.was_maximized && !maximized && app.settings_inline)
+                {
+                    app.set_settings_open(false);
+                }
+                app.was_maximized = maximized;
                 app.update_scale();
                 app.apply_topmost();
+                app.position_pip_bar();
             }
             let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_MOVE => {
+            if let Some(app) = app {
+                app.position_pip_bar();
+            }
             LRESULT(0)
         }
         WM_SIZING => {
@@ -5862,6 +5907,7 @@ unsafe extern "system" fn wndproc(
         WM_TIMER => {
             if let Some(app) = app {
                 app.track_drag();
+                app.check_pip_hover();
                 app.on_timer();
             }
             LRESULT(0)
@@ -5872,6 +5918,12 @@ unsafe extern "system" fn wndproc(
             }
             LRESULT(0)
         }
+        WM_NCMOUSEMOVE => {
+            if let Some(app) = app {
+                app.show_pip_bar();
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_MOUSEMOVE => {
             if let Some(app) = app {
                 if app.resizing() {
@@ -5881,6 +5933,7 @@ unsafe extern "system" fn wndproc(
                 let x = lparam.0 as i16 as i32;
                 let y = (lparam.0 >> 16) as i16 as i32;
                 app.note_mouse_enter();
+                app.show_pip_bar();
                 app.on_mouse_move(x, y);
             }
             LRESULT(0)
@@ -5898,14 +5951,16 @@ unsafe extern "system" fn wndproc(
                 let on_header = !app.is_fullscreen
                     && y >= 0
                     && y < app.header_height()
-                    && !app.settings_open;
-                if on_header && app.hit_header(x, y).is_none() {
-                    app.perform_header_action(HeaderAction::Maximize);
+                    && !app.settings_inline;
+                if on_header || app.is_pip() {
+                    if app.hit_header(x, y).is_none() {
+                        app.perform_header_action(HeaderAction::Maximize);
+                    }
                     return LRESULT(0);
                 }
                 if !app.is_fullscreen
                     && app.args.read_only
-                    && !app.settings_open
+                    && !app.settings_inline
                     && !app.app_mode
                     && app
                         .content_rect()
@@ -5923,7 +5978,7 @@ unsafe extern "system" fn wndproc(
                 // The second press of a remote double-click arrives as
                 // WM_LBUTTONDBLCLK, not WM_LBUTTONDOWN. Forward it or the
                 // child session only ever sees a single click.
-                if !app.settings_open {
+                if !app.settings_inline {
                     app.on_mouse_button(MouseButton::Left, true, x, y);
                 }
             }
@@ -5933,7 +5988,7 @@ unsafe extern "system" fn wndproc(
         | WM_MBUTTONUP => {
             if let Some(app) = app {
                 if msg == WM_LBUTTONUP && app.resizing() {
-                    app.finish_resize();
+                    app.finish_resize(Some((hwnd, lparam)));
                     return LRESULT(0);
                 }
                 if msg == WM_LBUTTONUP && app.end_settings_drag() {
@@ -5948,11 +6003,17 @@ unsafe extern "system" fn wndproc(
                 };
                 let down = matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN);
                 if down && matches!(button, MouseButton::Left) {
+                    if app.is_pip() {
+                        // The entire passive picture, including black bars and
+                        // the app-only shield, is a local drag target.
+                        app.begin_resize(HTCAPTION);
+                        return LRESULT(0);
+                    }
                     if let Some(action) = app.hit_header(x, y) {
                         app.perform_header_action(action);
                         return LRESULT(0);
                     }
-                    if app.settings_open {
+                    if app.settings_inline {
                         if let Some(action) = app.settings_hit(x, y) {
                             app.apply_settings_action(action);
                         } else if let Some(content) = app.content_rect() {
@@ -5984,21 +6045,8 @@ unsafe extern "system" fn wndproc(
                             }
                         }
                     }
-                    let caption = y < app.header_height();
-                    let picture = app.args.read_only && !app.app_mode
-                        && app.content_rect().is_some_and(|r| x >= r.left && x < r.right
-                            && y >= r.top && y < r.bottom);
-                    if !app.is_fullscreen && (caption || picture) {
-                        if !IsZoomed(hwnd).as_bool() {
-                            app.begin_resize(HTCAPTION);
-                        } else if caption {
-                            // The shell implements drag-to-restore for maximized windows.
-                            let mut point = POINT { x, y };
-                            let _ = ClientToScreen(hwnd, &mut point);
-                            let packed = ((point.y as isize) << 16) | (point.x as isize & 0xffff);
-                            let _ = SendMessageW(hwnd, WM_NCLBUTTONDOWN,
-                                WPARAM(HTCAPTION as usize), LPARAM(packed));
-                        }
+                    if !app.is_fullscreen && y < app.header_height() {
+                        app.begin_resize(HTCAPTION);
                         return LRESULT(0);
                     }
                 }
@@ -6027,7 +6075,7 @@ unsafe extern "system" fn wndproc(
                         return LRESULT(0);
                     }
                     if vk == u32::from(VK_ESCAPE.0) {
-                        if app.settings_open {
+                        if app.settings_visible() {
                             app.apply_settings_action(SettingsAction::Dismiss);
                             return LRESULT(0);
                         }
@@ -6948,6 +6996,17 @@ fn viewer_ex_style(read_only: bool) -> WINDOW_EX_STYLE {
     if read_only { WS_EX_APPWINDOW | WS_EX_NOACTIVATE } else { WS_EX_APPWINDOW }
 }
 
+fn initial_pip_bounds(
+    work: RECT, saved: Option<(i32, i32, i32, i32)>, scale: f32,
+) -> (i32, i32, i32, i32) {
+    let dip = |v: i32| (v as f32 * scale).round() as i32;
+    let (w, h) = (dip(MIN_CLIENT_W), dip(MIN_CLIENT_H));
+    // Remember the position without restoring an enlarged preview on startup.
+    let (x, y) = saved.map(|(x, y, _, _)| (x, y))
+        .unwrap_or((work.right - w - dip(24), work.bottom - h - dip(24)));
+    constrain_bounds(work, (x, y, w, h), scale)
+}
+
 fn constrain_bounds(work: RECT, (x, y, w, h): (i32, i32, i32, i32), scale: f32) -> (i32, i32, i32, i32) {
     let fit = |n: i32, min: i32, available: i32| {
         n.max((min as f32 * scale).round() as i32).min(available.max(1))
@@ -7477,6 +7536,16 @@ mod tests {
     }
 
     #[test]
+    fn preview_starts_at_minimum_even_after_manual_resize() {
+        let work = RECT { left: 0, top: 0, right: 2560, bottom: 1368 };
+        let saved = Some((1024, 439, 1365, 784));
+        assert_eq!(initial_pip_bounds(work, saved, 1.5), (1024, 439, 540, 330));
+        assert_eq!(initial_pip_bounds(work, None, 1.0), (2176, 1124, 360, 220));
+        assert_eq!(initial_pip_bounds(work, Some((2500, 1300, 650, 400)), 2.0),
+                   (1840, 928, 720, 440));
+    }
+
+    #[test]
     fn small_window_fits_negative_coordinates_and_removed_monitors() {
         let work = RECT { left: -1920, top: -100, right: 0, bottom: 940 };
         assert_eq!(constrain_bounds(work, (-870, 100, 640, 400), 1.5), (-870, 100, 640, 400));
@@ -7494,6 +7563,179 @@ mod tests {
             let leftmost = caption.iter().map(|b| b.1.left).min().unwrap();
             assert!(buttons[0].1.left >= (100.0 * scale) as i32);
             assert!(buttons.last().unwrap().1.right < leftmost);
+        }
+    }
+
+    #[test]
+    #[ignore = "Shows a maximized HWND. Run on an isolated desktop with temporary LOCALAPPDATA."]
+    fn viewer_maximize_and_drag_restore() {
+        unsafe {
+            let instance = HINSTANCE(GetModuleHandleW(None).unwrap().0);
+            let class = w!("CuaViewerZoomTest");
+            let wc = WNDCLASSW {
+                hInstance: instance, lpszClassName: class, lpfnWndProc: Some(wndproc),
+                style: CS_DBLCLKS, ..Default::default()
+            };
+            assert_ne!(RegisterClassW(&wc), 0);
+            let app = Box::new(ViewerApp::with_session(args(&[]), false, None, None, None, false, false));
+            let hwnd = CreateWindowExW(viewer_ex_style(true), class, class, windowed_style(),
+                180, 180, 960, 560, None, None, instance,
+                Some(Box::into_raw(app) as *const c_void)).unwrap();
+            let app = app_from_window(hwnd).unwrap();
+            app.show_viewer_shielded();
+            let bounds = || {
+                let mut r = RECT::default();
+                GetWindowRect(hwnd, &mut r).unwrap();
+                r
+            };
+            let initial = bounds();
+            for (x, y, hit) in [
+                (0, 0, HTTOPLEFT), (480, 0, HTTOP), (959, 0, HTTOPRIGHT),
+                (0, 280, HTLEFT), (959, 280, HTRIGHT),
+                (0, 559, HTBOTTOMLEFT), (480, 559, HTBOTTOM), (959, 559, HTBOTTOMRIGHT),
+            ] {
+                let pos = LPARAM(((initial.left + x) | ((initial.top + y) << 16)) as isize);
+                assert_eq!(SendMessageW(hwnd, WM_NCHITTEST, WPARAM(0), pos).0, hit as isize);
+            }
+            app.show_pip_bar();
+            let bar = app.pip_bar.hwnd;
+            let mut caption = RECT::default();
+            GetWindowRect(bar, &mut caption).unwrap();
+            assert_eq!(caption.bottom, initial.top);
+            let pin_x = caption.right - caption.left - app.s(234);
+            let pin_y = (caption.bottom - caption.top) / 2;
+            let pin = LPARAM((pin_x | (pin_y << 16)) as isize);
+            let release = LPARAM((pin_x | ((-pin_y & 0xffff) << 16)) as isize);
+            // A captured mouse-up is expressed in owner client coordinates,
+            // above the picture, so its y coordinate is negative.
+            SendMessageW(bar, WM_LBUTTONDOWN, WPARAM(0), pin);
+            assert_eq!(app.pip_bar.pressed, Some(HeaderAction::Pin));
+            SendMessageW(hwnd, WM_LBUTTONUP, WPARAM(0), release);
+            assert!(app.always_on_top);
+            SendMessageW(bar, WM_LBUTTONDOWN, WPARAM(0), pin);
+            SendMessageW(bar, WM_LBUTTONUP, WPARAM(0), pin);
+            assert!(!app.always_on_top);
+
+            // Avoid starting a browser status query during the offline test.
+            let (_browser_tx, browser_rx) = mpsc::channel();
+            app.edge_pending = Some(browser_rx);
+            let settings = LPARAM(((pin_x + app.s(100)) | (pin_y << 16)) as isize);
+            SendMessageW(bar, WM_LBUTTONDOWN, WPARAM(0), settings);
+            SendMessageW(bar, WM_LBUTTONUP, WPARAM(0), settings);
+            let dialog = app.settings_window;
+            assert!(!dialog.is_invalid() && IsWindowVisible(dialog).as_bool());
+            assert!(app.is_pip() && !app.settings_inline && app.settings_visible());
+            assert_eq!(bounds(), initial);
+            let _ = UpdateWindow(dialog);
+            app.perform_header_action(HeaderAction::Settings);
+            assert_eq!(app.settings_window, dialog);
+            let mut rect = RECT::default();
+            GetWindowRect(dialog, &mut rect).unwrap();
+            let client_pos = |dx: i32, dy: i32| {
+                let x = dx * (rect.right - rect.left) / SETTINGS_W;
+                let y = dy * (rect.bottom - rect.top) / SETTINGS_H;
+                LPARAM(((x & 0xffff) | (y << 16)) as isize)
+            };
+            let title_pt = LPARAM((((rect.left + 40) & 0xffff) | ((rect.top + 15) << 16)) as isize);
+            assert_eq!(SendMessageW(dialog, WM_NCHITTEST, WPARAM(0), title_pt).0, HTCAPTION as isize);
+            SendMessageW(dialog, WM_MOUSEMOVE, WPARAM(0), client_pos(500, 400));
+            assert_eq!(app.settings_hover, Some(SettingsAction::CloseWindow));
+            SendMessageW(dialog, WM_LBUTTONDOWN, WPARAM(0), client_pos(500, 400));
+            assert!(!app.settings_visible() && !IsWindowVisible(dialog).as_bool());
+            assert_eq!(bounds(), initial);
+            app.perform_header_action(HeaderAction::Settings);
+            SendMessageW(app.settings_window, WM_KEYDOWN, WPARAM(VK_ESCAPE.0 as usize), LPARAM(0));
+            assert!(app.is_pip() && !app.settings_visible());
+            assert_eq!(bounds(), initial);
+            app.show_pip_bar();
+            let title = LPARAM(40 | (15 << 16));
+            SendMessageW(bar, WM_LBUTTONDBLCLK, WPARAM(0), title);
+            assert!(IsZoomed(hwnd).as_bool() && !app.pip_bar.visible());
+            app.perform_header_action(HeaderAction::Settings);
+            assert!(app.settings_inline && app.settings_window.is_invalid());
+            app.set_settings_open(false);
+            SendMessageW(hwnd, WM_LBUTTONDBLCLK, WPARAM(0), title);
+            assert!(app.is_pip());
+            assert_eq!(bounds(), initial);
+            SendMessageW(hwnd, WM_LBUTTONDBLCLK, WPARAM(0), LPARAM(300 | (200 << 16)));
+            assert!(IsZoomed(hwnd).as_bool());
+            let full = bounds();
+            SendMessageW(hwnd, WM_LBUTTONDOWN, WPARAM(0), title);
+            app.resize_origin = Some((full.left + 40, full.top + 15, full));
+            app.resize_to(POINT { x: full.left + 41, y: full.top + 15 });
+            assert!(IsZoomed(hwnd).as_bool());
+            app.resize_to(POINT { x: 340, y: 200 });
+            assert!(app.is_pip() && app.resizing() && app.pip_bar.visible());
+            let moved = bounds();
+            assert_eq!((moved.right - moved.left, moved.bottom - moved.top), (960, 560));
+            app.resize_to(POINT { x: 360, y: 190 });
+            assert_eq!((bounds().left, bounds().top), (moved.left + 20, moved.top - 10));
+            app.finish_resize(None);
+            let take = LPARAM(((pin_x + app.s(50)) | (pin_y << 16)) as isize);
+            SendMessageW(bar, WM_LBUTTONDOWN, WPARAM(0), take);
+            SendMessageW(bar, WM_LBUTTONUP, WPARAM(0), take);
+            assert!(IsZoomed(hwnd).as_bool() && !app.args.read_only);
+            app.perform_header_action(HeaderAction::Maximize);
+            assert!(app.is_pip() && app.args.read_only && !app.accepts_input());
+            DestroyWindow(hwnd).unwrap();
+        }
+    }
+
+    #[test]
+    fn glow_is_continuous_across_letterbox_after_partial_repaints() {
+        use windows::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
+        unsafe {
+            let instance = HINSTANCE(GetModuleHandleW(None).unwrap().0);
+            let class = w!("CuaViewerGlowTest");
+            let wc = WNDCLASSW {
+                hInstance: instance, lpszClassName: class, lpfnWndProc: Some(wndproc),
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassW(&wc), 0);
+            let mut app = Box::new(ViewerApp::with_session(args(&[]), false, None, None, None, false, false));
+            app.connected = true;
+            app.is_fullscreen = true;
+            let hwnd = CreateWindowExW(viewer_ex_style(true), class, class, windowed_style(),
+                -26000, -26000, 960, 560, None, None, instance,
+                Some(Box::into_raw(app) as *const c_void)).unwrap();
+            let app = app_from_window(hwnd).unwrap();
+            let dc = GetDC(hwnd);
+            let r = app.content_rect().unwrap();
+            let (w, h) = (r.right, r.bottom);
+            for (sw, sh, horizontal) in [(640, 480, true), (1600, 640, false)] {
+                // Equal black pixels on both sides of the video boundary should
+                // yield identical colors no matter how often the glow animates.
+                app.frame = Some(Frame {
+                    surface: Arc::new(crate::rdp::FrameSurface::new(sw, sh)),
+                    dirty: None, seq: 1, created_at: Instant::now(),
+                });
+                let fit = app.fitted_rect(r, sw.into(), sh.into());
+                let strips = app.glow_strips(r);
+                app.paint_to(dc, r);
+                for _ in 0..4 {
+                    for strip in &strips { app.paint_to(dc, *strip); }
+                }
+                let pixel = |x, y| GetPixel(app.back_dc, x, y);
+                if horizontal {
+                    assert!(fit.left > 40);
+                    for y in [6, h - 7] {
+                        assert_ne!(pixel(w / 2, y), rgb(0, 0, 0));
+                        for x in [fit.left - 1, fit.left, fit.right - 1, fit.right] {
+                            assert_eq!(pixel(x, y), pixel(w / 2, y));
+                        }
+                    }
+                } else {
+                    assert!(fit.top > 40);
+                    for x in [6, w - 7] {
+                        assert_ne!(pixel(x, h / 2), rgb(0, 0, 0));
+                        for y in [fit.top - 1, fit.top, fit.bottom - 1, fit.bottom] {
+                            assert_eq!(pixel(x, y), pixel(x, h / 2));
+                        }
+                    }
+                }
+            }
+            ReleaseDC(hwnd, dc);
+            DestroyWindow(hwnd).unwrap();
         }
     }
 
@@ -7533,6 +7775,44 @@ mod tests {
             let activate = SendMessageW(hwnd, WM_MOUSEACTIVATE, WPARAM(0), LPARAM(0));
             assert_eq!(activate.0, MA_NOACTIVATE as isize);
             let r = app.content_rect().unwrap();
+            assert_eq!((r.left, r.top, r.right, r.bottom), (0, 0, 700, 700));
+            assert!(!app.glow_active() && !app.pip_bar.visible());
+            let fit = app.fitted_rect(r, 800, 400);
+            assert_eq!((fit.left, fit.top, fit.right, fit.bottom), (0, 175, 700, 525));
+            app.frame.as_ref().unwrap().surface.pixels().fill(180);
+            let _ = UpdateWindow(hwnd);
+            let pixel = windows::Win32::Graphics::Gdi::GetPixel;
+            assert_eq!(pixel(app.back_dc, 350, 174), rgb(0, 0, 0));
+            assert_eq!(pixel(app.back_dc, 350, 175), rgb(180, 180, 180));
+            assert_eq!(pixel(app.back_dc, 350, 525), rgb(0, 0, 0));
+            SendMessageW(hwnd, WM_MOUSEMOVE, WPARAM(0), LPARAM(150 | (300 << 16)));
+            assert!(app.pip_bar.visible());
+            assert_eq!(app.content_rect().unwrap(), r);
+            assert_ne!(GetForegroundWindow(), hwnd);
+            let bar = app.pip_bar.hwnd;
+            let mut bar_rect = RECT::default();
+            GetClientRect(bar, &mut bar_rect).unwrap();
+            let close = LPARAM(((bar_rect.right - 10) | (10 << 16)) as isize);
+            SendMessageW(bar, WM_LBUTTONDOWN, WPARAM(0), close);
+            assert_eq!(app.pip_bar.pressed, Some(HeaderAction::Close));
+            let (_, _, initial) = app.resize_origin.unwrap();
+            app.resize_origin = Some((10, 10, initial));
+            app.resize_to(POINT { x: 11, y: 11 });
+            assert!(!app.drag_started);
+            app.resize_to(POINT { x: 90, y: 110 });
+            assert!(app.drag_started && app.pip_bar.pressed.is_none());
+            app.cancel_resize();
+            let _ = ReleaseCapture();
+            app.check_pip_hover();
+            assert!(!app.pip_bar.visible());
+            // Both the letterbox and the image start a local move gesture.
+            for y in [100, 300] {
+                let pos = LPARAM(150 | (y << 16));
+                SendMessageW(hwnd, WM_LBUTTONDOWN, WPARAM(0), pos);
+                assert_eq!(app.resize_hit, Some(HTCAPTION));
+                SendMessageW(hwnd, WM_LBUTTONUP, WPARAM(0), pos);
+                assert!(!app.resizing());
+            }
             assert!(app.map_mouse(150, r.top + 1).is_none());
             assert!(app.map_mouse(150, (r.top + r.bottom) / 2).is_some());
             app.on_mouse_move(150, 300);

@@ -154,15 +154,27 @@ graded `status` (`captured` / `suspected_black` / `no_pixels` / `capture_failed`
 ### Child-session viewer
 
 `cua session start` normally stays hidden. Open it with `cua session view` or
-the tray icon. The native viewer opens as a read-only window without requesting
-foreground focus. Drag its title bar or the read-only picture, resize from an
-edge or corner, and double-click the title bar to maximize or restore. The
-minimum size is 360 × 220 logical pixels. Resizing changes the local view only.
+the tray icon. The viewer opens in read-only mode without requesting foreground
+focus. The small window shows only the picture, centered at its original aspect
+ratio with black bars as needed. Hover to reveal a compact title bar above the
+picture. Near the top of the monitor, the bar appears inside the window.
+In the small window, **设置** opens a separate, movable settings window.
+Opening and closing it leaves the preview in place and at the same size.
+
+Drag anywhere on the picture or its floating bar to move the window. Dragging
+a button moves the window without activating it. Drag any edge or corner to
+resize. Double-click the picture or a blank part of the title bar to maximize
+or restore. Dragging the maximized title bar restores the small window under
+the pointer. Returning to the small window releases control of the child.
+By default each new viewer starts at the minimum size of 360 × 220 logical
+pixels and remembers its previous position. Maximizing and restoring within
+the same session preserves manual resizing. Resizing changes the local view only.
 `--width` and `--height` set the remote resolution when creating a session.
 Reopening `cua viewer` reuses a running native viewer unless you supply a pipe.
 
-Choose **接管** or `cua session takeover` to control the child. Input requires a
-visible, focused foreground window with a usable frame. Switching away,
+Choose **接管** or `cua session takeover` to maximize the preview and control
+the child. Input requires a visible, focused foreground window with a usable
+frame. Switching away,
 minimizing, hiding or losing the connection returns to observation. Check
 `viewer_input_enabled` in `cua session status` for actual input availability.
 Minimize keeps the taskbar button. Closing parks the viewer in the tray.
